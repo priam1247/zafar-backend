@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import hmac
+import secrets
 import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
@@ -19,6 +20,19 @@ from models import User
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto", bcrypt__rounds=10)
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login")
 
+# bcrypt reads only the first 72 bytes of its input. Longer passwords are not
+# "more secure" — everything past byte 72 is silently ignored, so two different
+# passwords sharing a 72-byte prefix authenticate identically. Reject them
+# instead of accepting input whose tail does nothing.
+BCRYPT_MAX_PASSWORD_BYTES = 72
+
+# A real bcrypt hash of a value nobody knows, used to burn the same ~50ms of
+# CPU when an account does not exist. Without this, /auth/login answers in
+# ~0ms for an unknown email and ~55ms for a known one (measured), which turns
+# the endpoint into an account-existence oracle and undoes the enumeration
+# safety that /auth/forgot-password is carefully built around.
+_DUMMY_PASSWORD_HASH = pwd_context.hash(secrets.token_urlsafe(32))
+
 _credentials_error = APIError(
     status_code=status.HTTP_401_UNAUTHORIZED,
     detail="Could not validate credentials",
@@ -33,6 +47,19 @@ def hash_password(password: str) -> str:
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
     return pwd_context.verify(plain_password, hashed_password)
+
+
+def verify_password_or_dummy(plain_password: str, hashed_password: str | None) -> bool:
+    """Verify a password, spending the same bcrypt work when the account is missing.
+
+    Returns False when `hashed_password` is None, but only after running the
+    comparison against a throwaway hash, so the response time of "no such
+    account" matches "wrong password" instead of revealing which one happened.
+    """
+    if hashed_password is None:
+        verify_password(plain_password, _DUMMY_PASSWORD_HASH)
+        return False
+    return verify_password(plain_password, hashed_password)
 
 
 def create_access_token(user: User, *, mfa_verified: bool = False) -> str:

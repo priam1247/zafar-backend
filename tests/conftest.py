@@ -122,3 +122,96 @@ def verified_user_token(client, db_session):
         data={"email": "student@gmail.com", "password": "hunter22"},
     )
     return resp.json()["access_token"]
+
+
+def make_admin_user(db_session, *, email, role="owner", totp=False, suspended=False):
+    """Create a verified admin directly in the DB. Returns (user_id, totp_secret)."""
+    from admin_security import encrypt_totp_secret, new_totp_secret
+    from auth import hash_password
+    from models import User
+
+    db = db_session()
+    secret = new_totp_secret() if totp else None
+    user = User(
+        email=email,
+        username=email.split("@", 1)[0],
+        name=email.split("@", 1)[0].title(),
+        hashed_password=hash_password("strong-password"),
+        is_verified=True,
+        role=role,
+        suspended=suspended,
+        signup_method="email",
+        admin_totp_secret=encrypt_totp_secret(secret) if secret else None,
+        admin_totp_enabled=totp,
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    user_id = user.id
+    db.close()
+    return user_id, secret
+
+
+def _admin_token(user_id, db_session, *, mfa=False):
+    from auth import create_access_token
+    from models import User
+
+    db = db_session()
+    token = create_access_token(
+        db.query(User).filter_by(id=user_id).one(), mfa_verified=mfa
+    )
+    db.close()
+    return token
+
+
+def totp_code(secret, step=None):
+    """RFC 6238 code for `secret` at a given 30s step (defaults to now)."""
+    import base64
+    import hashlib
+    import hmac
+    import struct
+    import time as _time
+
+    current = int((_time.time() if step is None else step))
+    key = base64.b32decode(secret + "=" * ((8 - len(secret) % 8) % 8))
+    digest = hmac.new(key, struct.pack(">Q", current), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    binary = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
+    return f"{binary % 1_000_000:06d}"
+
+
+@pytest.fixture()
+def admin_client(client):
+    """The normal test client, named to make admin-contract tests self-describing."""
+    return client
+
+
+@pytest.fixture()
+def admin_token(client, db_session):
+    """Bearer token for a verified owner with TOTP enrolled (MFA-verified claims)."""
+    user_id, _secret = make_admin_user(db_session, email="owner@gmail.com", role="owner", totp=True)
+    return _admin_token(user_id, db_session, mfa=True)
+
+
+@pytest.fixture()
+def owner_factory(client, db_session):
+    """Owner whose plaintext TOTP secret is available so a test can drive /auth/login.
+
+    Returns a dict with email, password and `totp_for_step(step)`, since /auth/login
+    requires a fresh, non-replayed code.
+    """
+    import time as _time
+
+    user_id, secret = make_admin_user(db_session, email="ownerlogin@gmail.com", role="owner", totp=True)
+
+    def totp_for_step(step):
+        return totp_code(secret, step)
+
+    return {
+        "id": user_id,
+        "email": "ownerlogin@gmail.com",
+        "password": "strong-password",
+        "secret": secret,
+        "totp_for_step": totp_for_step,
+        "current_step": lambda: int(_time.time() // 30),
+    }
