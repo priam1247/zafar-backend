@@ -11,7 +11,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from admin_security import decrypt_totp_secret, totp_step
-from auth import create_access_token, get_current_user, hash_password, verify_password
+from auth import (
+    create_access_token,
+    get_current_user,
+    hash_password,
+    verify_password_or_dummy,
+)
 from config import settings
 from database import get_db
 from email_utils import deliver_reset_code, deliver_verification_code
@@ -182,7 +187,7 @@ def register(request: Request, payload: UserRegister, db: Session = Depends(get_
     code = _new_code()
     expires = datetime.now(timezone.utc) + timedelta(minutes=CODE_TTL_MINUTES)
 
-    db.add(User(
+    user = User(
         email=email,
         name=payload.name.strip(),
         username=_generate_username(db, email),
@@ -191,8 +196,32 @@ def register(request: Request, payload: UserRegister, db: Session = Depends(get_
         is_verified=False,
         verification_code=code,
         code_expires_at=expires,
-    ))
-    db.commit()
+    )
+    db.add(user)
+    try:
+        db.commit()
+    except IntegrityError:
+        # Two simultaneous registrations for the same address both pass the
+        # SELECT above, then race on the unique index on `email` (or on
+        # `username`, for two addresses with the same local part). Without this
+        # the loser escaped as an unhandled 500 — measured as 6x 500 from 8
+        # concurrent requests — and had already burned an SMTP send slot.
+        # Re-read and answer with the same 409 codes the sequential path uses.
+        db.rollback()
+        existing = db.query(User).filter(User.email == email).first()
+        if existing and existing.is_verified:
+            raise APIError(status_code=409, detail="An account with this email already exists", code="verified")
+        if existing:
+            raise APIError(
+                status_code=409,
+                detail="An account exists but its email is not verified. Enter the code or request a new one.",
+                code="unverified",
+            )
+        raise APIError(
+            status_code=409,
+            detail="Registration could not be completed. Please try again.",
+            code="register_conflict",
+        )
     deliver_verification_code(db, email, code)
     return RegisterOut(message="Code sent to your Gmail", email=email)
 
@@ -274,6 +303,12 @@ def login(
     their old username in this same field.
     """
     identifier = email.strip().lower()
+    # Account-keyed only, deliberately. Every auth flow disables the shared-IP
+    # bucket (see tests/test_shared_ip_auth_limits.py): Malawian schools put many
+    # students behind one NAT, so an IP ceiling would lock out a whole classroom
+    # to slow down one attacker. The trade-off is that a single connection can
+    # walk an email list at 10 attempts/minute per address — accepted knowingly,
+    # because adding one here would re-break the shared-NAT case.
     limit_request(request, "auth-login", identifier, limit=10, window=60, ip_limit=0)
     # Emails are always stored lowercased (register/verify/resend all
     # .lower()), so a direct equality compare keeps the unique index
@@ -283,7 +318,9 @@ def login(
         .filter((User.email == identifier) | (User.username == identifier))
         .first()
     )
-    if not user or not verify_password(password, user.hashed_password):
+    # Never branch on "no such user" before bcrypt runs: that made an unknown
+    # email answer in ~0ms and a known one in ~55ms, an account-existence oracle.
+    if not verify_password_or_dummy(password, user.hashed_password if user else None):
         raise APIError(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect email or password",

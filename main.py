@@ -138,6 +138,81 @@ app = FastAPI(
 # Paper/book list JSON compresses ~85% — a real win on slow mobile connections.
 app.add_middleware(GZipMiddleware, minimum_size=1024)
 
+# Cap request bodies before anything parses them. Every endpoint here takes a
+# small JSON or form body (the rewritten frontend sends a few hundred bytes), so
+# 64 KB is far above legitimate use. Without this, an unauthenticated request
+# could hand an arbitrarily large multipart or JSON body to the parser — the
+# multipart parser in the previously pinned python-multipart had several
+# unbounded-allocation advisories, and limit_concurrency=50 bounds concurrency
+# but not per-request memory.
+MAX_REQUEST_BODY_BYTES = 64 * 1024
+# 413 sits outside the app's 4xx conventions but is the correct status for this,
+# and the frontend shows a generic "something went wrong" for unknown codes.
+_BODY_TOO_LARGE = JSONResponse(
+    status_code=413,
+    content={"detail": "Request body is too large"},
+    headers={"X-Error-Code": "body_too_large", "Cache-Control": "no-store"},
+)
+
+
+class RequestSizeLimitMiddleware:
+    """Reject oversized bodies before they are read into memory."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        for name, value in scope.get("headers") or []:
+            if name == b"content-length":
+                try:
+                    declared = int(value)
+                except (TypeError, ValueError):
+                    await _BODY_TOO_LARGE(scope, receive, send)
+                    return
+                # A negative Content-Length is malformed, and a chunked body
+                # (no Content-Length) is bounded by the stream guard below.
+                if declared < 0 or declared > MAX_REQUEST_BODY_BYTES:
+                    await _BODY_TOO_LARGE(scope, receive, send)
+                    return
+                break
+
+        received = 0
+        response_started = False
+
+        async def guarded_receive():
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > MAX_REQUEST_BODY_BYTES:
+                    raise _BodyTooLarge
+            return message
+
+        async def guarded_send(message):
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, guarded_receive, guarded_send)
+        except _BodyTooLarge:
+            # Only send our own response if the app has not started one; if it
+            # has, the connection is already committed and must be dropped.
+            if not response_started:
+                await _BODY_TOO_LARGE(scope, receive, send)
+
+
+class _BodyTooLarge(Exception):
+    """Internal signal that a streamed body crossed MAX_REQUEST_BODY_BYTES."""
+
+
+app.add_middleware(RequestSizeLimitMiddleware)
+
 # Browser origins are deployment configuration; the canonical production
 # origin is https://studymw.netlibrary.dpdns.org. Bearer tokens do not use cookies.
 app.add_middleware(

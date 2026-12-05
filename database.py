@@ -3,12 +3,28 @@ from sqlalchemy.orm import sessionmaker, declarative_base
 
 from config import settings
 
-# Three backends, picked by DATABASE_URL:
+# Two supported backends, picked by DATABASE_URL:
 #   "d1"            -> Cloudflare D1 over its REST API (see d1_dbapi.py)
 #   "sqlite:///..." -> local SQLite file (WAL mode, for a server with a disk)
-#   "postgresql://" -> Postgres such as Neon (the original setup)
-IS_D1 = settings.database_url == "d1"
-is_sqlite = settings.database_url.startswith("sqlite")
+#
+# Postgres is deliberately NOT supported. This app's data layer depends on
+# SQLite/D1 semantics in three places that do not port: cursor.lastrowid for the
+# quota reservation, `ON CONFLICT ... DO UPDATE ... WHERE` in the email counter,
+# and the D1 atomic batch used for audited admin mutations. D1 is documented as
+# the production database (docs/DEPLOY_D1.md). Accepting a postgresql:// URL
+# used to fail silently at request time — and on the download path it failed
+# *open*, handing out unlimited downloads. Refuse it at import so a misconfigured
+# deploy refuses to boot instead of quietly mis-accounting quotas.
+_DATABASE_URL = settings.database_url.strip()
+IS_D1 = _DATABASE_URL == "d1"
+is_sqlite = _DATABASE_URL.startswith("sqlite")
+
+if not (IS_D1 or is_sqlite):
+    scheme = _DATABASE_URL.split(":", 1)[0] or "(empty)"
+    raise RuntimeError(
+        f"DATABASE_URL scheme '{scheme}' is not supported. "
+        "Use 'd1' for Cloudflare D1 or 'sqlite:///path/to/file.db'."
+    )
 
 if IS_D1:
     import d1_dbapi
@@ -22,17 +38,12 @@ if IS_D1:
     )
 else:
     engine = create_engine(
-        settings.database_url,
-        connect_args=(
-            {"check_same_thread": False, "timeout": 15} if is_sqlite
-            # Postgres/psycopg2's default TCP connect timeout can run to a
-            # minute or more on some networks — which is exactly why a dead
-            # route to Supabase (network restriction, regional outage, etc.)
-            # made requests hang for "many seconds" before finally failing.
-            # Capped here so a real outage surfaces in ~5s, not a minute+.
-            else {"connect_timeout": 5}
-        ),
-        pool_pre_ping=not is_sqlite,
+        _DATABASE_URL,
+        # check_same_thread=False so FastAPI's threadpool workers can share the
+        # connection; timeout/busy_timeout make a concurrent writer wait for the
+        # lock instead of raising "database is locked".
+        connect_args={"check_same_thread": False, "timeout": 15},
+        pool_pre_ping=False,
     )
 
 if is_sqlite:

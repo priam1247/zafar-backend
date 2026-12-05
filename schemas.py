@@ -2,6 +2,20 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
+# bcrypt only reads 72 bytes. Anything longer is accepted today but its tail is
+# ignored, so "same first 72 bytes" + anything authenticates. Bounds are on
+# UTF-8 bytes, not characters, because that is the limit bcrypt actually applies.
+BCRYPT_MAX_PASSWORD_BYTES = 72
+
+
+def _password_bytes_within_limit(value: str) -> str:
+    if len(value.encode("utf-8")) > BCRYPT_MAX_PASSWORD_BYTES:
+        raise ValueError(
+            f"Password must be at most {BCRYPT_MAX_PASSWORD_BYTES} bytes "
+            "(use a shorter password or fewer accented characters)"
+        )
+    return value
+
 
 class UserRegister(BaseModel):
     """Registration is Gmail-only because verification uses Gmail SMTP.
@@ -13,6 +27,11 @@ class UserRegister(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     email: EmailStr
     password: str = Field(min_length=6, max_length=128)
+
+    @field_validator("password")
+    @classmethod
+    def password_fits_bcrypt(cls, v: str) -> str:
+        return _password_bytes_within_limit(v)
 
     @field_validator("email")
     @classmethod
@@ -48,6 +67,11 @@ class ResetPassword(BaseModel):
     email: EmailStr
     code: str = Field(min_length=6, max_length=6, pattern=r"^\d{6}$")
     new_password: str = Field(min_length=6, max_length=128)
+
+    @field_validator("new_password")
+    @classmethod
+    def password_fits_bcrypt(cls, v: str) -> str:
+        return _password_bytes_within_limit(v)
 
 
 class UserOut(BaseModel):

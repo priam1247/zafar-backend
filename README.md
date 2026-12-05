@@ -5,6 +5,27 @@ frontend origin is **`https://studymw.netlibrary.dpdns.org`**. Configure that
 exact origin in `ALLOWED_ORIGINS` and in the download Worker. See [the deployment
 notes](docs/FRONTEND_DEPLOYMENT.md).
 
+The frontend was rewritten as a Next.js 16 static export (App Router, React 19,
+Tailwind v4) and calls this API directly from the browser. Every endpoint,
+field name, status code and custom header it relies on is locked by
+[`tests/test_frontend_contract.py`](tests/test_frontend_contract.py) — that file
+is the contract, so change it and the frontend together. Its source of truth is
+`priam1247/zafar-frontend` at `main` (`7e25a17`).
+
+## Supported databases
+
+Only two `DATABASE_URL` values are accepted:
+
+- `d1` — Cloudflare D1 over its REST API (production; see
+  [deployment notes](docs/DEPLOY_D1.md))
+- `sqlite:///path/to/file.db` — local SQLite (development/tests)
+
+Any other scheme (including `postgresql://`) now raises at import, so a
+misconfigured deployment refuses to boot instead of failing at request time. The
+data layer depends on SQLite/D1 semantics in three places that do not port:
+`RETURNING`-based id retrieval for the quota reservation, `ON CONFLICT ... WHERE`
+for the email counter, and D1's atomic batch for audited admin mutations.
+
 ## Required deployment settings
 
 The service intentionally fails during startup if any of these are blank:
@@ -78,4 +99,12 @@ frontend has not yet added intake forms for these endpoints.
 ```bash
 pip install -r requirements.txt -r requirements-dev.txt
 pytest
+
+# Cloudflare Worker suites (no install step; they import the sources directly)
+node --test \
+  cloudflare-worker/api-proxy/api-proxy.test.mjs \
+  cloudflare-worker/download-proxy/worker.test.mjs
 ```
+
+Both run in CI (`.github/workflows/tests.yml`) on every push and pull request,
+alongside a `ruff` errors-only check and a non-blocking `pip-audit`.

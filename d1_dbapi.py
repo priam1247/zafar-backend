@@ -291,6 +291,14 @@ class Connection:
             raise InterfaceError("connection is closed")
 
 
+_RETURNING = re.compile(r"\bRETURNING\b", re.IGNORECASE)
+
+
+def _has_returning(sql: str) -> bool:
+    """True for a DML statement with a RETURNING clause (SQLite 3.35+, Postgres, D1)."""
+    return bool(_RETURNING.search(sql))
+
+
 def _is_select(sql: str) -> bool:
     head = sql.lstrip()[:6].upper()
     return head.startswith("SELECT") or head.startswith("WITH")
@@ -348,7 +356,7 @@ class Cursor:
         self._rows = [(value,)]
         self.rowcount = -1
 
-    def _apply(self, result: dict, select_columns=None) -> None:
+    def _apply(self, result: dict, select_columns=None, returns_rows: bool = False) -> None:
         meta = result.get("meta") or {}
         rows = result.get("results") or []
         changes = meta.get("changes") or 0
@@ -363,6 +371,20 @@ class Cursor:
         elif select_columns:
             # A SELECT with no rows still has columns; SQLAlchemy needs them.
             self.description = tuple((c, None, None, None, None, None, None) for c in select_columns)
+            self._rows = []
+        elif returns_rows and changes > 0:
+            # An INSERT/UPDATE ... RETURNING that matched a row but produced no
+            # result set. SQLAlchemy must still treat this as row-returning, or a
+            # caller doing `result.scalar_one_or_none()` gets ResourceClosedError
+            # instead of the id. An empty description is enough for that: it says
+            # "this statement returns rows" (there are simply none).
+            self.description = ()
+            self._rows = []
+        elif returns_rows:
+            # Nothing matched the conditional write, so there is deliberately no
+            # row to return — but the statement still *does* return rows as far as
+            # the DB-API contract goes. Report zero columns changed, no rows.
+            self.description = ()
             self._rows = []
         else:
             self.description = None
@@ -388,7 +410,7 @@ class Cursor:
         results = self._connection._transport.send({"sql": operation, "params": params})
         if results:
             select_columns = _select_column_names(operation) if _is_select(operation) else None
-            self._apply(results[0], select_columns)
+            self._apply(results[0], select_columns, _has_returning(operation))
         else:
             self._reset()
         return self
