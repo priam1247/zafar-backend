@@ -11,7 +11,9 @@ What this driver does NOT give you:
     batch endpoint, which is atomic for that one batch. rollback() cannot
     undo writes that already happened; it logs a warning when it is called
     after writes.
-  * Low latency. Every statement is one HTTPS request to Cloudflare.
+  * Low latency. Every statement is one HTTPS request to Cloudflare. The
+    transport keeps one connection alive (HTTP/1.1 keep-alive) and retries
+    idempotent-safe failures, but a round trip is a round trip.
 
 Config (read by database.py when DATABASE_URL=d1):
     CLOUDFLARE_ACCOUNT_ID, D1_DATABASE_ID, CLOUDFLARE_API_TOKEN
@@ -20,12 +22,14 @@ Config (read by database.py when DATABASE_URL=d1):
 from __future__ import annotations
 
 import datetime as _dt
+import http.client
 import json
 import logging
+import random
 import re
 import sys
-import urllib.error
-import urllib.request
+import threading
+import time
 from urllib.parse import quote, urlsplit
 
 try:  # used only to name the columns of zero-row SELECTs; see _select_column_names
@@ -167,39 +171,95 @@ class D1HTTPTransport(_Transport):
         )
         self._timeout = timeout
 
+        self._lock = threading.Lock()
+        self._connection: http.client.HTTPConnection | None = None
+
+    # Every statement is an HTTPS round trip, so reconnecting per statement was
+    # paying a full TLS handshake (several RTTs, hundreds of ms from Africa to
+    # Cloudflare) for each one -- and get_current_user alone costs 2-3
+    # statements. Keep the socket alive and reuse it.
+    def _connect(self) -> http.client.HTTPConnection:
+        parsed = urlsplit(self._url)
+        if parsed.scheme == "https":
+            return http.client.HTTPSConnection(parsed.netloc, timeout=self._timeout)
+        return http.client.HTTPConnection(parsed.netloc, timeout=self._timeout)
+
+    def _drop_connection(self) -> None:
+        if self._connection is not None:
+            try:
+                self._connection.close()
+            except Exception:  # noqa: BLE001 - closing must never mask the real error
+                pass
+        self._connection = None
+
+    def close(self) -> None:
+        with self._lock:
+            self._drop_connection()
+
     def post(self, body: dict) -> dict:
         if not (self._account_id and self._database_id and self._api_token):
             raise InterfaceError(
                 "D1 is not configured: set CLOUDFLARE_ACCOUNT_ID, D1_DATABASE_ID "
                 "and CLOUDFLARE_API_TOKEN"
             )
+        path = urlsplit(self._url).path
         data = json.dumps(body).encode("utf-8")
-        request = urllib.request.Request(
-            self._url,
-            data=data,
-            method="POST",
-            headers={
-                "Authorization": f"Bearer {self._api_token}",
-                "Content-Type": "application/json",
-            },
-        )
-        try:
-            # The URL host is restricted above to Cloudflare or a loopback test host.
-            with urllib.request.urlopen(request, timeout=self._timeout) as response:  # nosec B310
-                raw = response.read()
-        except urllib.error.HTTPError as exc:
-            # Cloudflare returns JSON error bodies (bad token, bad SQL, ...).
-            try:
-                return json.loads(exc.read())
-            except ValueError as parse_exc:
-                raise OperationalError(f"D1 returned HTTP {exc.code}") from parse_exc
-        except OSError as exc:  # URLError, timeouts, connection refused
-            raise OperationalError(f"D1 unreachable: {exc}") from exc
+        headers = {
+            "Authorization": f"Bearer {self._api_token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
 
-        try:
-            return json.loads(raw)
-        except ValueError as exc:
-            raise OperationalError("D1 returned invalid JSON") from exc
+        # Cloudflare answers 429 (rate limit) and 5xx (their bad day) with a
+        # retryable failure; a 4xx is our SQL's fault and must not be retried.
+        # A stale pooled connection surfaces as a protocol/OS error on first
+        # write, which is exactly why the retry recreates it.
+        attempts = 5
+        last_error: Exception | None = None
+        for attempt in range(attempts):
+            try:
+                with self._lock:
+                    if self._connection is None:
+                        self._connection = self._connect()
+                    connection = self._connection
+                    try:
+                        connection.request("POST", path, body=data, headers=headers)
+                        response = connection.getresponse()
+                        raw = response.read()
+                        status = response.status
+                    except Exception:
+                        # Never reuse a socket that failed mid-request.
+                        self._drop_connection()
+                        raise
+                if status in (429, 500, 502, 503, 504) and attempt + 1 < attempts:
+                    last_error = OperationalError(f"D1 returned HTTP {status}")
+                    self._backoff(attempt)
+                    continue
+                if status >= 400:
+                    try:
+                        return json.loads(raw)
+                    except ValueError as parse_exc:
+                        raise OperationalError(f"D1 returned HTTP {status}") from parse_exc
+            except (OSError, http.client.HTTPException) as exc:  # socket errors, resets, timeouts
+                last_error = exc
+                if attempt + 1 < attempts:
+                    self._backoff(attempt)
+                    continue
+                raise OperationalError(f"D1 unreachable: {exc}") from exc
+
+            try:
+                return json.loads(raw)
+            except ValueError as exc:
+                raise OperationalError("D1 returned invalid JSON") from exc
+
+        raise OperationalError(f"D1 unreachable: {last_error}") from last_error
+
+    @staticmethod
+    def _backoff(attempt: int) -> None:
+        # Exponential with jitter: without the jitter, every worker that hit the
+        # same 429 retries in lockstep and re-triggers it.
+        delay = min(2.0, 0.25 * (2 ** attempt)) * (0.5 + random.random())
+        time.sleep(delay)
 
 
 # --- Connection and cursor ------------------------------------------------

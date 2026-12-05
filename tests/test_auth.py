@@ -1,5 +1,7 @@
 from datetime import datetime, timedelta, timezone
 
+from conftest import auth_headers, delivered_code, sent_codes
+
 
 def test_register_creates_unverified_user(client, db_session):
     resp = client.post("/auth/register", json={"name": "Test Student", "email": "new@gmail.com", "password": "hunter22"})
@@ -11,7 +13,10 @@ def test_register_creates_unverified_user(client, db_session):
     user = db.query(User).filter(User.email == "new@gmail.com").first()
     assert user is not None
     assert user.is_verified is False
+    # Stored as a digest, never the spendable six digits (L-7).
     assert user.verification_code is not None
+    assert user.verification_code.startswith("sha256:")
+    assert len(user.verification_code) > 32
     db.close()
 
 
@@ -34,11 +39,38 @@ def test_register_existing_verified_email_rejected(client, db_session):
     assert resp.headers["x-error-code"] == "verified"
 
 
-def test_register_existing_unverified_email_returns_machine_code(client):
-    client.post("/auth/register", json={"name": "Test Student", "email": "retry@gmail.com", "password": "first-pass"})
-    response = client.post("/auth/register", json={"name": "Test Student", "email": "retry@gmail.com", "password": "second-pass"})
-    assert response.status_code == 409
-    assert response.headers["x-error-code"] == "unverified"
+def test_register_existing_unverified_email_is_indistinguishable(client, db_session):
+    """H5-1: re-registering a pending address must not reveal that it exists.
+
+    It used to answer 409/unverified while a new signup answered 201, which made
+    /auth/register a free account-existence oracle and undid the enumeration-safe
+    design of /auth/forgot-password. Now both say "Code sent", and the real owner
+    still gets a working code.
+    """
+    fresh = client.post(
+        "/auth/register", json={"name": "Test Student", "email": "retry@gmail.com", "password": "first-pass"}
+    )
+    again = client.post(
+        "/auth/register", json={"name": "Test Student", "email": "retry@gmail.com", "password": "second-pass"}
+    )
+    assert again.status_code == fresh.status_code == 201
+    assert again.json() == fresh.json()
+    assert "x-error-code" not in again.headers
+
+    # Still exactly one account, still pending: re-registering is not a reset.
+    from models import User
+    db = db_session()
+    rows = db.query(User).filter(User.email == "retry@gmail.com").all()
+    assert len(rows) == 1
+    assert rows[0].is_verified is False
+    db.close()
+
+    # And the resend actually went out, so the owner is not stuck.
+    delivered = sent_codes["retry@gmail.com"]
+    assert len(delivered) == 2
+    assert client.post(
+        "/auth/verify", json={"email": "retry@gmail.com", "code": delivered[-1]}
+    ).status_code == 200
 
 
 def test_verify_wrong_code_rejected(client):
@@ -59,7 +91,7 @@ def test_verify_expired_code_does_not_500(client, db_session):
     from models import User
     db = db_session()
     user = db.query(User).filter(User.email == "expired@gmail.com").first()
-    code = user.verification_code
+    code = delivered_code(user.email)
     # Simulate what SQLite actually hands back: a naive datetime, in the past.
     user.code_expires_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=1)
     db.commit()
@@ -75,7 +107,7 @@ def test_verify_then_login_succeeds(client, db_session):
     from models import User
     db = db_session()
     user = db.query(User).filter(User.email == "login@gmail.com").first()
-    code = user.verification_code
+    code = delivered_code(user.email)
     db.close()
 
     client.post("/auth/verify", json={"email": "login@gmail.com", "code": code})
@@ -111,7 +143,10 @@ def test_resend_issues_new_code(client, db_session):
     from models import User
     db = db_session()
     user = db.query(User).filter(User.email == "resend@gmail.com").first()
+    # Stored as a digest, never the spendable six digits (L-7).
     assert user.verification_code is not None
+    assert user.verification_code.startswith("sha256:")
+    assert len(user.verification_code) > 32
     assert user.code_expires_at is not None
     db.close()
 
@@ -143,11 +178,16 @@ def test_login_token_contains_stable_user_claims(client, db_session):
     db.close()
 
     response = client.post("/auth/login", data={"email": "claims@gmail.com", "password": "hunter22"})
-    claims = jwt.decode(response.json()["access_token"], config.settings.jwt_secret_key, algorithms=[config.settings.jwt_algorithm])
+    token = response.json()["access_token"]
+    claims = jwt.decode(token, config.settings.jwt_secret_key, algorithms=[config.settings.jwt_algorithm])
     assert claims["sub"] == username
     assert claims["uid"] == user_id
-    assert claims["name"] == user_name
-    assert claims["email"] == "claims@gmail.com"
+    # L-8: no PII in a bearer token; /auth/me is where display fields live.
+    assert "name" not in claims
+    assert "email" not in claims
+    me = client.get("/auth/me", headers=auth_headers(token)).json()
+    assert me["name"] == user_name
+    assert me["email"] == "claims@gmail.com"
 
 
 def test_wrong_verification_code_includes_remaining_attempts(client):
@@ -163,3 +203,188 @@ def test_wrong_verification_code_includes_remaining_attempts(client):
     assert response.headers["access-control-expose-headers"] == (
         "X-Error-Code, X-Attempts-Remaining, Retry-After, X-Total-Count"
     )
+
+
+def test_register_spends_bcrypt_work_even_for_existing_accounts(client, monkeypatch):
+    """L-17/H5-1: the timing channel, not just the status code.
+
+    A missing account used to skip hash_password() entirely and answer ~50ms
+    faster than a new one — an oracle that survived fixing the status code.
+    """
+    import auth as auth_module
+    import routers.auth as auth_router
+
+    calls = {"n": 0}
+    real_hash = auth_module.hash_password
+
+    def counting_hash(password):
+        calls["n"] += 1
+        return real_hash(password)
+
+    monkeypatch.setattr(auth_router, "hash_password", counting_hash)
+
+    client.post("/auth/register", json={"name": "T", "email": "timing@gmail.com", "password": "hunter22"})
+    assert calls["n"] == 1  # new account hashed
+    client.post("/auth/register", json={"name": "T", "email": "timing@gmail.com", "password": "hunter22"})
+    assert calls["n"] == 2  # existing account still hashed
+
+
+def test_verification_and_reset_codes_are_never_stored_in_cleartext(client, db_session):
+    """L-7: a DB read must not hand out spendable codes."""
+    client.post("/auth/register", json={"name": "T", "email": "clear@gmail.com", "password": "hunter22"})
+    verification = delivered_code("clear@gmail.com")
+
+    from models import User
+    db = db_session()
+    user = db.query(User).filter_by(email="clear@gmail.com").one()
+    assert user.verification_code != verification
+    assert verification not in (user.verification_code or "")
+    db.close()
+
+    # Reset codes only go to verified accounts, so verify first.
+    assert client.post(
+        "/auth/verify", json={"email": "clear@gmail.com", "code": verification}
+    ).status_code == 200
+    client.post("/auth/forgot-password", json={"email": "clear@gmail.com"})
+    reset = delivered_code("clear@gmail.com")
+    assert reset != verification
+    db = db_session()
+    user = db.query(User).filter_by(email="clear@gmail.com").one()
+    assert user.reset_code != reset
+    assert reset not in (user.reset_code or "")
+    db.close()
+
+    # Both digests still verify, so hashing did not break the flows.
+    assert client.post("/auth/reset-password", json={
+        "email": "clear@gmail.com", "code": reset, "new_password": "brand-new-pass",
+    }).status_code == 200
+
+
+def test_legacy_cleartext_code_still_verifies(client, db_session):
+    """Deploying the hash must not strand anyone with a code already emailed."""
+    client.post("/auth/register", json={"name": "T", "email": "legacy@gmail.com", "password": "hunter22"})
+
+    from models import User
+    db = db_session()
+    user = db.query(User).filter_by(email="legacy@gmail.com").one()
+    user.verification_code = "424242"  # what a pre-migration row looks like
+    db.commit()
+    db.close()
+
+    assert client.post(
+        "/auth/verify", json={"email": "legacy@gmail.com", "code": "424242"}
+    ).status_code == 200
+
+
+def test_expired_code_is_burned_not_left_as_a_valid_target(client, db_session):
+    """L-22: the right code, too late, must not stay live.
+
+    It used to raise "expired" and leave the stored code untouched, so the TTL
+    ended the window for a *user* but not the lifetime of a leaked secret.
+    """
+    client.post("/auth/register", json={"name": "T", "email": "burn@gmail.com", "password": "hunter22"})
+    code = delivered_code("burn@gmail.com")
+
+    from models import User
+    db = db_session()
+    user = db.query(User).filter_by(email="burn@gmail.com").one()
+    user.code_expires_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=1)
+    db.commit()
+    db.close()
+
+    expired = client.post("/auth/verify", json={"email": "burn@gmail.com", "code": code})
+    assert expired.status_code == 400
+    assert expired.headers["x-error-code"] == "code_expired"
+
+    db = db_session()
+    user = db.query(User).filter_by(email="burn@gmail.com").one()
+    assert user.verification_code is None
+    db.close()
+
+    # Retrying the same (formerly correct) code gets nowhere: the code is gone
+    # AND the attempt budget is spent, so it cannot even be used as a probe.
+    again = client.post("/auth/verify", json={"email": "burn@gmail.com", "code": code})
+    assert again.status_code == 429
+    assert again.headers["x-error-code"] == "too_many_attempts"
+
+    # A resend is the intended recovery and restores a usable code.
+    assert client.post("/auth/resend", json={"email": "burn@gmail.com"}).status_code == 200
+    assert client.post(
+        "/auth/verify", json={"email": "burn@gmail.com", "code": delivered_code("burn@gmail.com")}
+    ).status_code == 200
+
+
+def test_expired_reset_code_is_burned(client, db_session):
+    client.post("/auth/register", json={"name": "T", "email": "burnreset@gmail.com", "password": "hunter22"})
+    client.post("/auth/verify", json={"email": "burnreset@gmail.com", "code": delivered_code("burnreset@gmail.com")})
+    client.post("/auth/forgot-password", json={"email": "burnreset@gmail.com"})
+    reset = delivered_code("burnreset@gmail.com")
+
+    from models import User
+    db = db_session()
+    user = db.query(User).filter_by(email="burnreset@gmail.com").one()
+    user.reset_code_expires_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=1)
+    db.commit()
+    db.close()
+
+    expired = client.post("/auth/reset-password", json={
+        "email": "burnreset@gmail.com", "code": reset, "new_password": "brand-new-pass",
+    })
+    assert expired.status_code == 400
+    db = db_session()
+    user = db.query(User).filter_by(email="burnreset@gmail.com").one()
+    assert user.reset_code is None
+    db.close()
+
+
+def test_access_token_lifetime_is_hours_not_a_week(client):
+    """H5-3: a stateless 7-day bearer token on a shared lab PC is a liability."""
+    from config import settings
+
+    # A developer's .env may pin the old value; the default must be the safe one.
+    from config import Settings
+    assert Settings.model_fields["jwt_expire_minutes"].default <= 720
+    assert settings.jwt_expire_minutes <= 720, "access tokens must not live for days"
+    client.post("/auth/register", json={"name": "T", "email": "ttl@gmail.com", "password": "hunter22"})
+    client.post("/auth/verify", json={"email": "ttl@gmail.com", "code": delivered_code("ttl@gmail.com")})
+    token = client.post("/auth/login", data={"email": "ttl@gmail.com", "password": "hunter22"}).json()["access_token"]
+
+    from jose import jwt
+    claims = jwt.get_unverified_claims(token)
+    lifetime_minutes = (claims["exp"] - claims["iat"]) / 60
+    assert round(lifetime_minutes) == settings.jwt_expire_minutes
+
+
+def test_refresh_is_only_allowed_late_in_a_tokens_life(client, db_session):
+    """A stolen token must not be refreshable into an endless session."""
+    client.post("/auth/register", json={"name": "T", "email": "refresh@gmail.com", "password": "hunter22"})
+    client.post("/auth/verify", json={"email": "refresh@gmail.com", "code": delivered_code("refresh@gmail.com")})
+    token = client.post("/auth/login", data={"email": "refresh@gmail.com", "password": "hunter22"}).json()["access_token"]
+
+    early = client.post("/auth/refresh", headers=auth_headers(token))
+    assert early.status_code == 400
+    assert early.headers["x-error-code"] == "refresh_not_due"
+
+    # Age the token past the refresh threshold by re-minting it with an old iat.
+    from datetime import timedelta
+    from jose import jwt
+    from config import settings  # noqa: F811 - local import shadowing module-level use
+    from models import User
+    db = db_session()
+    user = db.query(User).filter_by(email="refresh@gmail.com").one()
+    old_iat = datetime.now(timezone.utc) - timedelta(
+        minutes=settings.jwt_refresh_after_minutes + 5
+    )
+    aged = jwt.encode(
+        {"sub": user.username, "uid": user.id, "iat": old_iat.timestamp(),
+         "exp": datetime.now(timezone.utc) + timedelta(minutes=60)},
+        settings.jwt_secret_key, algorithm=settings.jwt_algorithm,
+    )
+    db.close()
+
+    late = client.post("/auth/refresh", headers=auth_headers(aged))
+    assert late.status_code == 200
+    renewed = jwt.get_unverified_claims(late.json()["access_token"])
+    assert renewed["uid"] == user.id
+    # The new token starts its own (short) life rather than inheriting the old exp.
+    assert renewed["iat"] > old_iat.timestamp()

@@ -5,16 +5,28 @@ import pytest
 
 # Must be set before `config` (and anything importing it) loads, since
 # pydantic-settings reads the environment at import time.
-os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
-os.environ.setdefault("JWT_SECRET_KEY", "test-secret-do-not-use-in-prod")
-os.environ.setdefault("DRIVE_ROOT_FOLDER_ID", "root-folder-id")
-os.environ.setdefault("GOOGLE_SERVICE_ACCOUNT_JSON", "{}")
-os.environ.setdefault("DOWNLOAD_PROXY_BASE_URL", "https://downloads.example.test")
-os.environ.setdefault("DOWNLOAD_SIGNING_SECRET", "test-download-signing-secret")
-os.environ.setdefault("SMTP_USER", "test@gmail.com")
-os.environ.setdefault("SMTP_PASS", "test-smtp-password")
-os.environ.setdefault("DAILY_PAPER_LIMIT", "3")
-os.environ.setdefault("DAILY_BOOK_LIMIT", "2")
+#
+# These are assigned, not `setdefault`: the suite must behave identically on a
+# developer machine, in CI, and in a PaaS shell that already exports real
+# settings. With setdefault, an inherited DATABASE_URL=postgresql://... made
+# `import database` raise at collection ("scheme not supported") — the documented
+# `pytest` command has to work out of the box, not only on a clean machine.
+TEST_ENV = {
+    "DATABASE_URL": "sqlite:///:memory:",
+    "JWT_SECRET_KEY": "test-secret-do-not-use-in-prod",
+    "DRIVE_ROOT_FOLDER_ID": "root-folder-id",
+    "GOOGLE_SERVICE_ACCOUNT_JSON": "{}",
+    "DOWNLOAD_PROXY_BASE_URL": "https://downloads.example.test",
+    "DOWNLOAD_SIGNING_SECRET": "test-download-signing-secret",
+    "SMTP_USER": "test@gmail.com",
+    "SMTP_PASS": "test-smtp-password",
+    "DAILY_PAPER_LIMIT": "3",
+    "DAILY_BOOK_LIMIT": "2",
+    # Cleared so tests exercise the real fallback; suites that need it set it
+    # explicitly via monkeypatch.
+    "PUBLIC_BASE_URL": "",
+}
+os.environ.update(TEST_ENV)
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -52,14 +64,26 @@ def db_session(monkeypatch):
     database.Base.metadata.drop_all(bind=engine)
 
 
+# Verification/reset codes are stored as digests (L-7), so tests can no longer
+# read them out of the database. They are captured where a real user sees them
+# instead: the outbound email. `sent_codes[email]` is the single source of truth
+# for "what code did this account just receive", in registration order.
+sent_codes: dict[str, list[str]] = {}
+
+
 @pytest.fixture()
 def client(db_session, monkeypatch):
     import main  # imported here so it binds to the patched engine/session
     import email_utils
     from database import get_db
 
-    monkeypatch.setattr(email_utils, "send_code", lambda email, code: None)
-    monkeypatch.setattr(email_utils, "send_reset_code", lambda email, code: None)
+    sent_codes.clear()
+
+    def _capture_email(email, code):
+        sent_codes.setdefault(email, []).append(code)
+
+    monkeypatch.setattr(email_utils, "send_code", _capture_email)
+    monkeypatch.setattr(email_utils, "send_reset_code", _capture_email)
 
     def _override_get_db():
         db = db_session()
@@ -109,13 +133,7 @@ def fake_drive_tree(monkeypatch):
 def verified_user_token(client, db_session):
     """Registers + verifies a user, returns a valid bearer token string."""
     client.post("/auth/register", json={"name": "Test Student", "email": "student@gmail.com", "password": "hunter22"})
-
-    from models import User
-    db = db_session()
-    user = db.query(User).filter(User.email == "student@gmail.com").first()
-    code = user.verification_code
-    db.close()
-
+    code = delivered_code("student@gmail.com")
     client.post("/auth/verify", json={"email": "student@gmail.com", "code": code})
     resp = client.post(
         "/auth/login",
@@ -162,6 +180,13 @@ def _admin_token(user_id, db_session, *, mfa=False):
     )
     db.close()
     return token
+
+
+def delivered_code(email, index=-1):
+    """The most recent (or `index`-th) code delivered to `email` in this test."""
+    codes = sent_codes.get(email)
+    assert codes, f"no code was delivered to {email}"
+    return codes[index]
 
 
 def totp_code(secret, step=None):

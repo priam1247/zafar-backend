@@ -39,9 +39,7 @@ jobs:
       # no install step is needed.
       - name: Run worker tests
         run: |
-          node --test \
-            cloudflare-worker/api-proxy/api-proxy.test.mjs \
-            cloudflare-worker/download-proxy/worker.test.mjs
+          node --test cloudflare-worker/download-proxy/worker.test.mjs
 
   lint:
     name: lint

@@ -17,8 +17,12 @@ class User(Base):
     name = Column(String, nullable=True)  # display name, e.g. dashboard greeting
     email = Column(String, unique=True, index=True, nullable=True)
     hashed_password = Column(String, nullable=False)
-    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     password_changed_at = Column(DateTime(timezone=True), nullable=True)
+    # Set by POST /auth/logout. Any token issued before this instant is rejected,
+    # which is the only way to end a session with a stateless bearer token: a
+    # leaked 7-day token on a shared lab machine was otherwise usable for a week.
+    tokens_valid_from = Column(DateTime(timezone=True), nullable=True)
     role = Column(String, nullable=True, index=True)  # owner, editor, viewer; NULL = student
     suspended = Column(Boolean, default=False, nullable=False)
     signup_method = Column(String, default="email", nullable=False)
@@ -29,7 +33,7 @@ class User(Base):
 
     is_verified = Column(Boolean, default=False, nullable=False)
     verification_code = Column(String, nullable=True)
-    code_expires_at = Column(DateTime, nullable=True)
+    code_expires_at = Column(DateTime(timezone=True), nullable=True)
     # Brute-force guard on /auth/verify — a bare 6-digit code with no
     # attempt limit is trivially guessable otherwise. Reset to 0 whenever
     # a fresh code is issued (register/resend); locks out at 5 (see
@@ -40,7 +44,7 @@ class User(Base):
     # forgotten password must never touch (or be blocked by) the email
     # verification state of an already-verified account.
     reset_code = Column(String, nullable=True)
-    reset_code_expires_at = Column(DateTime, nullable=True)
+    reset_code_expires_at = Column(DateTime(timezone=True), nullable=True)
     reset_attempts = Column(Integer, default=0, nullable=False)
 
     # lazy="noload": downloads are never accessed via this relationship in
@@ -63,7 +67,7 @@ class DownloadLog(Base):
     file_id = Column(String, nullable=False)       # Google Drive file ID
     file_name = Column(String, nullable=False)
     category = Column(String, nullable=False)      # quota bucket: paper, book, notes, or marking_keys
-    downloaded_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    downloaded_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     # False until the client confirms the bytes actually arrived (see
     # POST /drive/confirm). Quota counting treats an unconfirmed row as
     # "still possibly in flight" only until the signed link's TTL passes —
@@ -146,6 +150,10 @@ class SearchLog(Base):
     q = Column(String, nullable=False)
     results = Column(Integer, nullable=False)
     section = Column(String, nullable=False)
+    # Repeat sightings of the same query are collapsed into one row with a
+    # counter instead of inserted again, so a per-keystroke search box cannot
+    # burn the D1 write budget. NULL means a legacy row (counted as 1).
+    count = Column(Integer, nullable=True)
     at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False, index=True)
 
 

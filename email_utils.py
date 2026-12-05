@@ -1,5 +1,6 @@
 import logging
 import smtplib
+import ssl
 from datetime import datetime, timedelta, timezone
 from email.mime.text import MIMEText
 
@@ -57,7 +58,10 @@ def _send(email: str, subject: str, body: str) -> None:
     msg["To"] = email
     try:
         with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=15) as server:
-            server.starttls()
+            # Explicit context: starttls() with no argument falls back to an
+            # internal stdlib context. Verified certificates and a hostname check
+            # should be deliberate here, not incidental.
+            server.starttls(context=ssl.create_default_context())
             server.login(settings.smtp_user, settings.smtp_pass)
             server.send_message(msg)
     except (smtplib.SMTPException, OSError) as exc:
@@ -83,11 +87,35 @@ def send_reset_code(email: str, code: str) -> None:
     )
 
 
+def release_daily_email_send(db: Session) -> None:
+    """Give a reserved slot back after a send that never happened.
+
+    The counter exists to bound real Gmail sends (500/day on a free Workspace
+    account). Charging it *before* SMTP is correct for concurrency -- two
+    requests cannot both take the last slot -- but if the send then fails, the
+    slot was never used. Without this, a burst of failing sends (bad host, Gmail
+    hiccup, an attacker pointing at invalid addresses via N1) burns the day's
+    budget and locks out every legitimate signup until midnight UTC.
+    """
+    day = datetime.now(timezone.utc).date().isoformat()
+    try:
+        db.execute(
+            text(
+                "UPDATE email_send_counters SET count = MAX(count - 1, 0) WHERE day = :day"
+            ),
+            {"day": day},
+        )
+        db.commit()
+    except Exception:  # noqa: BLE001 — refunding must never turn into a 500
+        logger.warning("Could not refund the daily email slot", exc_info=True)
+
+
 def deliver_verification_code(db: Session, email: str, code: str) -> None:
     reserve_daily_email_send(db)
     try:
         send_code(email, code)
     except EmailDeliveryError as exc:
+        release_daily_email_send(db)
         logger.exception("Verification email delivery failed")
         raise APIError(
             status_code=503,
@@ -104,5 +132,6 @@ def deliver_reset_code(db: Session, email: str, code: str) -> bool:
     except EmailDeliveryError:
         # Public reset remains enumeration-safe. Admin callers may use the
         # boolean to avoid claiming that a failed SMTP send succeeded.
+        release_daily_email_send(db)
         logger.exception("Password reset email delivery failed")
         return False

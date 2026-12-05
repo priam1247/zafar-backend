@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -113,7 +114,8 @@ def test_password_reset_revokes_tokens_issued_before_reset(client, db_session):
     db = db_session()
     user = db.query(User).filter_by(email="reset-session@gmail.com").first()
     user.is_verified = True
-    user.reset_code = "123456"
+    from routers.auth import _hash_code
+    user.reset_code = _hash_code("123456")
     user.reset_code_expires_at = datetime.now(timezone.utc) + timedelta(minutes=10)
     db.commit()
     db.close()
@@ -185,7 +187,9 @@ def test_worker_rejects_html_without_caching_and_forwards_range():
 
     worker = Path("cloudflare-worker/download-proxy/worker.js").read_text()
     assert 'function isHtmlResponse(response)' in worker
-    assert 'errorResponse("Upstream returned a non-file page", 502)' in worker
+    # L-20: a Google scan interstitial is a permanent per-file limit, and the
+    # message must say so instead of looking like a transient upstream outage.
+    assert 'too large for the public download path' in worker
     assert 'request.headers.get("Range")' in worker
     assert 'upstreamHeaders.set("Range", range)' in worker
     assert "cacheEverything: true" not in worker
@@ -248,9 +252,9 @@ def test_email_sends_are_counted_warned_and_capped(client, monkeypatch, caplog):
     monkeypatch.setattr(settings, "email_daily_limit", 2)
     monkeypatch.setattr(settings, "email_daily_warn_threshold", 1)
     with caplog.at_level(logging.WARNING, logger="email_utils"):
-        first = client.post("/auth/register", json={"name": "One", "email": "one-cap@gmail.com", "password": "pass123"})
-        second = client.post("/auth/register", json={"name": "Two", "email": "two-cap@gmail.com", "password": "pass123"})
-        capped = client.post("/auth/register", json={"name": "Three", "email": "three-cap@gmail.com", "password": "pass123"})
+        first = client.post("/auth/register", json={"name": "One", "email": "one-cap@gmail.com", "password": "pass1234"})
+        second = client.post("/auth/register", json={"name": "Two", "email": "two-cap@gmail.com", "password": "pass1234"})
+        capped = client.post("/auth/register", json={"name": "Three", "email": "three-cap@gmail.com", "password": "pass1234"})
     assert first.status_code == second.status_code == 201
     assert "Gmail daily send counter reached" in caplog.text
     assert capped.status_code == 429
@@ -264,7 +268,7 @@ def test_registration_and_resend_return_503_on_smtp_failure(client, monkeypatch)
         raise email_utils.EmailDeliveryError("provider internals should not reach the response")
 
     monkeypatch.setattr(email_utils, "send_code", fail)
-    registered = client.post("/auth/register", json={"name": "SMTP Test", "email": "smtp-fail@gmail.com", "password": "pass123"})
+    registered = client.post("/auth/register", json={"name": "SMTP Test", "email": "smtp-fail@gmail.com", "password": "pass1234"})
     assert registered.status_code == 503
     assert registered.headers["x-error-code"] == "email_delivery_failed"
     resent = client.post("/auth/resend", json={"email": "smtp-fail@gmail.com"})
@@ -273,17 +277,22 @@ def test_registration_and_resend_return_503_on_smtp_failure(client, monkeypatch)
 
 
 def test_register_conflict_codes_distinguish_verified_and_unverified(client, db_session):
-    client.post("/auth/register", json={"name": "Conflict", "email": "conflict@gmail.com", "password": "pass123"})
-    unverified = client.post("/auth/register", json={"name": "Conflict", "email": "conflict@gmail.com", "password": "pass123"})
-    assert unverified.status_code == 409
-    assert unverified.headers["x-error-code"] == "unverified"
+    """Only *verified* accounts get a 409; pending ones stay neutral (H5-1).
+
+    A verified owner already knows they signed up, so telling them so is not a
+    leak. Telling a stranger that an address is mid-verification is.
+    """
+    client.post("/auth/register", json={"name": "Conflict", "email": "conflict@gmail.com", "password": "pass1234"})
+    unverified = client.post("/auth/register", json={"name": "Conflict", "email": "conflict@gmail.com", "password": "pass1234"})
+    assert unverified.status_code == 201
+    assert "x-error-code" not in unverified.headers
 
     from models import User
     db = db_session()
     db.query(User).filter_by(email="conflict@gmail.com").update({"is_verified": True})
     db.commit()
     db.close()
-    verified = client.post("/auth/register", json={"name": "Conflict", "email": "conflict@gmail.com", "password": "pass123"})
+    verified = client.post("/auth/register", json={"name": "Conflict", "email": "conflict@gmail.com", "password": "pass1234"})
     assert verified.status_code == 409
     assert verified.headers["x-error-code"] == "verified"
 
@@ -328,7 +337,7 @@ def test_drive_list_routes_key_budgets_by_user_identifier(client, verified_user_
     import routers.drive as drive_router
 
     # A second account makes two requests from this same TestClient/socket.
-    client.post("/auth/register", json={"name": "Second", "email": "second-list-user@gmail.com", "password": "pass123"})
+    client.post("/auth/register", json={"name": "Second", "email": "second-list-user@gmail.com", "password": "pass1234"})
     from models import User
     from database import SessionLocal
 
@@ -337,7 +346,7 @@ def test_drive_list_routes_key_budgets_by_user_identifier(client, verified_user_
     second_user.is_verified = True
     db.commit()
     db.close()
-    second_login = client.post("/auth/login", data={"email": "second-list-user@gmail.com", "password": "pass123"})
+    second_login = client.post("/auth/login", data={"email": "second-list-user@gmail.com", "password": "pass1234"})
     second_token = second_login.json()["access_token"]
 
     identifiers = []
@@ -357,3 +366,114 @@ def test_drive_list_routes_key_budgets_by_user_identifier(client, verified_user_
     assert identifiers[0] != identifiers[2]
     assert identifiers[1] != identifiers[3]
     assert len(set(identifiers)) == 2
+
+
+def test_failed_send_refunds_the_daily_email_slot(db_session, monkeypatch):
+    """H3/L-23: a failing SMTP must not spend the day's signup budget.
+
+    The counter is charged before the send so two requests cannot both take the
+    last slot, but a send that never happened has to give the slot back —
+    otherwise a burst of failures locks out every real signup until midnight UTC.
+    """
+    import email_utils
+
+    def failing_send(email, code):
+        raise email_utils.EmailDeliveryError("smtp down")
+
+    monkeypatch.setattr(email_utils, "send_code", failing_send)
+
+    # Build the client *after* patching: the `client` fixture installs its own
+    # no-op send_code, so requesting it as a fixture argument would undo this.
+    from fastapi.testclient import TestClient
+    import main
+    from database import get_db
+
+    def _override_get_db():
+        db = db_session()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    main.app.dependency_overrides[get_db] = _override_get_db
+    client = TestClient(main.app)
+
+    from sqlalchemy import text as sql
+
+    # Distinct addresses: a *second* register for an address that is already
+    # pending is deliberately neutral (H5-1) and cannot report a send failure.
+    for index in range(3):
+        response = client.post(
+            "/auth/register",
+            json={"name": "Bounce", "email": f"bounce{index}@gmail.com", "password": "hunter22"},
+        )
+        assert response.status_code == 503, response.text
+        assert response.headers["x-error-code"] == "email_delivery_failed"
+
+    db = db_session()
+    day = __import__("datetime").datetime.now(__import__("datetime").timezone.utc).date().isoformat()
+    count = db.execute(
+        sql("SELECT count FROM email_send_counters WHERE day = :day"), {"day": day}
+    ).scalar()
+    db.close()
+    main.app.dependency_overrides.clear()
+    assert (count or 0) == 0, f"three failed sends left {count} slots spent"
+
+
+def test_username_generation_treats_like_wildcards_as_literals(client, db_session):
+    """L-17: `%`/`_` are legal in an email local part and are LIKE wildcards."""
+    from models import User
+
+    # Register a user whose local part would match the pattern `a_b` as a wildcard.
+    client.post("/auth/register", json={"name": "Axb", "email": "axb@gmail.com", "password": "hunter22"})
+    client.post("/auth/register", json={"name": "Underscore", "email": "a_b@gmail.com", "password": "hunter22"})
+
+    db = db_session()
+    names = {user.email: user.username for user in db.query(User).all()}
+    db.close()
+    # The literal `a_b` is free, so it must be taken as-is rather than being
+    # bumped to `a_b2` because it wildcard-matched the unrelated `axb` account.
+    assert names["a_b@gmail.com"] == "a_b"
+    assert names["axb@gmail.com"] == "axb"
+
+
+def test_expired_drive_tree_is_served_while_it_refreshes(monkeypatch):
+    """M-12: one cold rebuild must not stall every section's listing.
+
+    The tree cache is global with a 6-hour TTL. When it expired, every request
+    queued behind a single lock while the whole tree was walked again — hundreds
+    of sequential Drive calls — and uvicorn started shedding at
+    limit_concurrency=50. An expired-but-recent cache is now served immediately
+    while one background thread refreshes it.
+    """
+    import threading
+
+    import drive_service
+    from config import settings
+
+    calls = {"n": 0}
+    refreshed = threading.Event()
+
+    def slow_children(_parent_id):
+        calls["n"] += 1
+        if calls["n"] > 1:
+            refreshed.set()
+        return [{"id": "f1", "name": "Paper.pdf", "mimeType": "application/pdf"}]
+
+    monkeypatch.setattr(drive_service, "list_children", slow_children)
+    monkeypatch.setattr(settings, "drive_cache_ttl_seconds", 1)
+    drive_service.clear_cache()
+
+    drive_service.list_files_recursive("root")          # cold walk
+    time.sleep(1.2)                                     # TTL expired, inside the stale window
+
+    started = time.monotonic()
+    served = drive_service.list_files_recursive("root")  # must not block
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 0.2, f"expired cache still waited {elapsed:.2f}s for the rebuild"
+    assert len(served) == 1
+    assert refreshed.wait(5), "no background refresh was started"
+    # Exactly one extra walk, no matter how many requests hit the stale window.
+    time.sleep(0.1)
+    assert calls["n"] == 2

@@ -20,7 +20,7 @@ client against an in-memory SQLite database.
 """
 import re
 
-from conftest import auth_headers
+from conftest import auth_headers, delivered_code
 
 
 # ---------------------------------------------------------------------------
@@ -30,10 +30,7 @@ from conftest import auth_headers
 def test_login_accepts_form_body_with_email_field(client, db_session):
     """AuthScreen signs in with x-www-form-urlencoded {email, password}."""
     client.post("/auth/register", json={"name": "Form User", "email": "formuser@gmail.com", "password": "hunter22"})
-    from models import User
-    db = db_session()
-    code = db.query(User).filter(User.email == "formuser@gmail.com").first().verification_code
-    db.close()
+    code = delivered_code("formuser@gmail.com")
     client.post("/auth/verify", json={"email": "formuser@gmail.com", "code": code})
 
     res = client.post(
@@ -248,12 +245,31 @@ def test_admin_settings_shape_matches_adminscreen_limit_fields(admin_client, adm
     assert isinstance(body["announcement"], str)
 
 
-def test_admin_export_returns_an_absolute_url(admin_client, admin_token):
-    """AdminScreen does window.location.href = r.data.url, so it must be absolute."""
+def test_admin_export_returns_an_absolute_https_url(admin_client, admin_token, monkeypatch):
+    """AdminScreen does window.location.href = r.data.url, so it must be absolute.
+
+    It must also be https: this link downloads a CSV of every user's email, name
+    and activity. An earlier version of this test accepted `^https?://`, which
+    blessed exactly the cleartext-export bug it was supposed to catch.
+    """
+    from config import settings
+    monkeypatch.setattr(settings, "public_base_url", "https://api.example.test")
+
     res = admin_client.post("/admin/export/users", json={}, headers=auth_headers(admin_token))
     assert res.status_code == 200
     url = res.json()["url"]
-    assert re.match(r"^https?://.+/admin/export-download\?kind=users&", url)
+    assert re.match(r"^https://api\.example\.test/admin/export-download\?kind=users&", url), url
+    assert not url.startswith("http://")
+
+
+def test_admin_export_refuses_to_emit_a_cleartext_link(admin_client, admin_token, monkeypatch):
+    """Without a configured HTTPS origin, refuse rather than leak PII over http."""
+    from config import settings
+    monkeypatch.setattr(settings, "public_base_url", "")
+
+    res = admin_client.post("/admin/export/users", json={}, headers=auth_headers(admin_token))
+    assert res.status_code == 503
+    assert res.headers["X-Error-Code"] == "admin_export_base_unavailable"
 
 
 def test_admin_delete_returns_204_without_a_body(admin_client, admin_token):
@@ -335,8 +351,10 @@ def test_multibyte_password_limit_is_measured_in_bytes(client):
     assert res.status_code == 422
 
 
-def test_duplicate_registration_race_answers_409_not_500(client, db_session):
-    """Sequential half of the race: the second attempt must be a coded 409."""
+def test_duplicate_registration_race_never_escapes_as_500(client, db_session):
+    """Sequential half of the race: the loser of a duplicate signup re-arms the
+    pending account instead of 500ing, and says nothing about it existing (H5-1).
+    """
     first = client.post(
         "/auth/register",
         json={"name": "Race", "email": "raceuser@gmail.com", "password": "hunter22"},
@@ -346,5 +364,27 @@ def test_duplicate_registration_race_answers_409_not_500(client, db_session):
         "/auth/register",
         json={"name": "Race", "email": "raceuser@gmail.com", "password": "hunter22"},
     )
-    assert second.status_code == 409
-    assert second.headers["X-Error-Code"] == "unverified"
+    assert second.status_code == 201, second.text
+    assert second.json() == first.json()
+
+
+def test_refresh_and_logout_are_part_of_the_frontend_contract(client, db_session):
+    """H5-3: a 12-hour token only works if the client can renew and end sessions."""
+    client.post(
+        "/auth/register",
+        json={"name": "Session", "email": "session@gmail.com", "password": "hunter22"},
+    )
+    client.post("/auth/verify", json={"email": "session@gmail.com", "code": delivered_code("session@gmail.com")})
+    token = client.post(
+        "/auth/login", data={"email": "session@gmail.com", "password": "hunter22"}
+    ).json()["access_token"]
+
+    # A fresh token cannot be extended yet (no infinite-session upgrade path).
+    fresh = client.post("/auth/refresh", headers=auth_headers(token))
+    assert fresh.status_code == 400
+    assert fresh.headers["x-error-code"] == "refresh_not_due"
+
+    assert client.post("/auth/logout", headers=auth_headers(token)).status_code == 200
+    # Every token minted before the logout is dead, on every device.
+    assert client.get("/auth/me", headers=auth_headers(token)).status_code == 401
+    assert client.post("/auth/refresh", headers=auth_headers(token)).status_code == 401

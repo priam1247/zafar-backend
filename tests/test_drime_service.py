@@ -69,7 +69,12 @@ def test_drime_api_lists_mapped_sections_and_nested_marking_keys(monkeypatch):
     books = drime_service.list_section_files("books")
     marking = drime_service.list_section_files("marking-keys")
 
-    assert {item["drime_hash"] for item in papers} == {"mock_hash", "maneb_hash"}
+    # "MANEB Marking Keys" lives under the MANEB roots, which are papers roots.
+    # A mark-scheme-looking *path* must not remove a file from Papers: excluding
+    # it silently hid library content behind a folder name (a folder called
+    # "Biology 2023 Mark Scheme Practice" emptied its papers from the shelf).
+    # It still appears under Marking Keys via the regex.
+    assert {item["drime_hash"] for item in papers} == {"mock_hash", "maneb_hash", "marking_hash"}
     assert {item["drime_hash"] for item in primary} == {"primary_hash"}
     assert {item["drime_hash"] for item in notes} == {"notes_hash"}
     assert {item["drime_hash"] for item in books} == {"book_hash"}

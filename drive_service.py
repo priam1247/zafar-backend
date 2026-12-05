@@ -23,7 +23,18 @@ DRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
 
 _tree_cache: dict[str, tuple[float, list]] = {}
 _tree_lock = threading.Lock()
+# Set while a background rebuild is in flight, so N simultaneous misses start
+# exactly one walk instead of queuing N walkers on _tree_lock.
+_tree_rebuilding: set[str] = set()
 logger = logging.getLogger(__name__)
+
+# How long an expired cache may still be served while a background rebuild runs.
+# Without this, the 6-hour TTL expiring meant every section's listing queued
+# behind one global lock while the tree was walked cold — hundreds of sequential
+# Drive calls at a 20s timeout each — and uvicorn started shedding at
+# limit_concurrency=50. Serving slightly-stale data for a few minutes is a much
+# smaller problem than a cold start that looks like an outage.
+_STALE_SERVE_SECONDS = 60 * 30
 
 
 @lru_cache
@@ -110,39 +121,64 @@ def list_files_recursive(folder_id: str, max_depth: int | None = None, force_ref
     """
     ttl = settings.drive_cache_ttl_seconds
     max_depth = settings.drive_max_depth if max_depth is None else max_depth
+    now = time.time()
     if not force_refresh and ttl > 0:
         hit = _tree_cache.get(folder_id)
-        if hit and time.time() - hit[0] < ttl:
+        if hit and now - hit[0] < ttl:
+            return hit[1]
+        if hit and now - hit[0] < ttl + _STALE_SERVE_SECONDS:
+            # Expired but still recent: answer immediately from the last walk
+            # and refresh in the background. Nobody waits for the cold rebuild.
+            _start_background_rebuild(folder_id, max_depth)
             return hit[1]
 
+    def _walk(fid, folder_name, depth):
+        if depth > max_depth:
+            logger.warning(
+                "Drive tree depth limit reached at folder id %s (depth %s, max %s); descendants omitted",
+                fid,
+                depth,
+                max_depth,
+            )
+            return
+        for item in list_children(fid):
+            if item["mimeType"] == "application/vnd.google-apps.folder":
+                _walk(item["id"], item["name"], depth + 1)
+            else:
+                item["category"] = folder_name
+                results.append(item)
+
+    results = []
     with _tree_lock:  # one thread rebuilds; concurrent requests wait then hit cache
         hit = _tree_cache.get(folder_id)
-        if not force_refresh and ttl > 0 and hit and time.time() - hit[0] < ttl:
+        now = time.time()
+        if not force_refresh and ttl > 0 and hit and now - hit[0] < ttl:
             return hit[1]
-
-        results = []
-
-        def _walk(fid, folder_name, depth):
-            if depth > max_depth:
-                logger.warning(
-                    "Drive tree depth limit reached at folder id %s (depth %s, max %s); descendants omitted",
-                    fid,
-                    depth,
-                    max_depth,
-                )
-                return
-            for item in list_children(fid):
-                if item["mimeType"] == "application/vnd.google-apps.folder":
-                    _walk(item["id"], item["name"], depth + 1)
-                else:
-                    item["category"] = folder_name
-                    results.append(item)
 
         _walk(folder_id, None, 0)
         _tree_cache[folder_id] = (time.time(), results)
         return results
 
 
+def _start_background_rebuild(folder_id: str, max_depth: int) -> None:
+    with _tree_lock:
+        if folder_id in _tree_rebuilding:
+            return  # one in-flight rebuild per folder is enough
+        _tree_rebuilding.add(folder_id)
+
+    def _rebuild():
+        try:
+            list_files_recursive(folder_id, max_depth=max_depth, force_refresh=True)
+        except Exception:  # noqa: BLE001 - a failed refresh keeps the stale copy
+            logger.exception("Background library refresh failed; keeping the cached tree")
+        finally:
+            with _tree_lock:
+                _tree_rebuilding.discard(folder_id)
+
+    threading.Thread(target=_rebuild, name="drive-tree-refresh", daemon=True).start()
+
+
 def clear_cache():
     with _tree_lock:
         _tree_cache.clear()
+        _tree_rebuilding.clear()

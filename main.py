@@ -11,8 +11,10 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 import models  # noqa: F401 — must be imported so create_all sees the tables
+
 from config import settings
 from database import Base, SessionLocal, engine, get_db
+from email_identity import canonical_email
 from models import ApiErrorEvent
 from routers import admin as admin_router
 from routers import auth as auth_router
@@ -20,13 +22,24 @@ from routers import drive as drive_router
 from routers import intake as intake_router
 from site_settings import public_settings
 
+logger = logging.getLogger(__name__)
+
+
+MIGRATION_VERSION = "2026-12-05"  # bump when adding a step below
+
 
 def _run_migrations():
     """
     create_all() only creates tables that don't exist yet — it never alters
     an existing one. This app has no Alembic set up, so every hand-rolled
-    schema change lives here, in one connection / one commit. Safe to run
-    on every startup.
+    schema change lives here, in one connection / one commit.
+
+    This runs on every boot, and on D1 every statement is a billed HTTPS round
+    trip against a 100k-rows-written/day budget. The ~20 DDL/DML statements below
+    used to fire on every deploy even when the schema was already current, and
+    the two history DELETEs re-scanned whole tables to remove nothing. A
+    one-row marker in `schema_meta` records that a version's steps have run, so
+    a second boot in the same release is a single SELECT.
     """
     # inspect() works against SQLite, Postgres, or anything else SQLAlchemy
     # supports — unlike "PRAGMA table_info", which is SQLite-only and
@@ -34,6 +47,19 @@ def _run_migrations():
     inspector = inspect(engine)
     cols = {c["name"] for c in inspector.get_columns("users")}
     dl_cols = {c["name"] for c in inspector.get_columns("download_logs")}
+    table_names = set(inspector.get_table_names())
+
+    if "schema_meta" in table_names:
+        if _schema_is_current(engine):
+            logger.info("Schema already at %s; skipping migrations", MIGRATION_VERSION)
+            return
+    else:
+        with engine.connect() as conn:
+            conn.execute(text(
+                "CREATE TABLE IF NOT EXISTS schema_meta "
+                "(version VARCHAR PRIMARY KEY, applied_at TIMESTAMP)"
+            ))
+            conn.commit()
 
     with engine.connect() as conn:
         if "email" not in cols:
@@ -42,6 +68,8 @@ def _run_migrations():
             conn.execute(text("ALTER TABLE users ADD COLUMN password_changed_at TIMESTAMP"))
         conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_email ON users(email)"))
 
+        if "tokens_valid_from" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN tokens_valid_from TIMESTAMP"))
         if "is_verified" not in cols:
             conn.execute(text("ALTER TABLE users ADD COLUMN is_verified BOOLEAN DEFAULT false"))
             conn.execute(text("UPDATE users SET is_verified = true"))  # grandfather old users
@@ -75,6 +103,17 @@ def _run_migrations():
             # completed, and treating them all as unconfirmed would let
             # every existing user's quota silently reset for free.
             conn.execute(text("UPDATE download_logs SET confirmed = true"))
+
+        # Search repeats are collapsed into a counter instead of re-inserted.
+        # Legacy rows get NULL and are counted as 1.
+        try:
+            search_cols = {
+                row[1] for row in conn.execute(text("PRAGMA table_info(search_log)"))
+            }
+            if search_cols and "count" not in search_cols:
+                conn.execute(text("ALTER TABLE search_log ADD COLUMN count INTEGER"))
+        except Exception:
+            pass  # Postgres/production D1 handled by the ORM's create_all
 
         # Admin additions are nullable/disabled by default. Existing accounts
         # stay ordinary students until an owner is explicitly bootstrapped.
@@ -110,7 +149,92 @@ def _run_migrations():
             text("DELETE FROM search_log WHERE at < :cutoff"),
             {"cutoff": datetime.now(timezone.utc) - timedelta(days=180)},
         )
+        # Collapse Gmail aliases onto the canonical identity. Without this, the
+        # accounts already created with dots or +tags keep their independent
+        # daily quotas, so fixing registration alone would not close the bypass.
+        _canonicalise_existing_gmail_rows(conn)
+        conn.execute(
+            text("DELETE FROM schema_meta WHERE version <> :version"),
+            {"version": MIGRATION_VERSION},
+        )
+        conn.execute(
+            text("INSERT INTO schema_meta (version, applied_at) VALUES (:version, :at)"),
+            {"version": MIGRATION_VERSION, "at": datetime.now(timezone.utc)},
+        )
         conn.commit()  # one commit for everything
+
+
+def _schema_is_current(engine) -> bool:
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(
+                text("SELECT version FROM schema_meta ORDER BY applied_at DESC LIMIT 1")
+            ).first()
+        return bool(row) and row[0] == MIGRATION_VERSION
+    except Exception:  # noqa: BLE001 — a missing/unreadable marker just means "run them"
+        return False
+
+
+def _canonicalise_existing_gmail_rows(conn) -> None:
+    """Rewrite legacy Gmail aliases to their canonical form, merging duplicates.
+
+    A duplicate is only merged when its canonical owner exists and is verified;
+    anything else keeps its row (with the canonical email when free) so no
+    account is ever silently deleted. Where rows do merge, the possibly-unused
+    quota slots of the alias are folded into the survivor by re-pointing its
+    download_logs, which is both the audit trail and the quota record.
+    """
+    rows = conn.execute(text("SELECT id, email, is_verified FROM users WHERE email IS NOT NULL")).all()
+    by_canonical: dict[str, list[tuple[int, str, bool]]] = {}
+    for user_id, email, verified in rows:
+        by_canonical.setdefault(canonical_email(email), []).append(
+            (user_id, email, bool(verified))
+        )
+
+    renames = 0
+    merged: list[tuple[str, int, list[int]]] = []
+    for canonical, group in by_canonical.items():
+        if len(group) == 1:
+            user_id, email, _verified = group[0]
+            if email != canonical:
+                conn.execute(
+                    text("UPDATE users SET email = :new WHERE id = :id"),
+                    {"new": canonical, "id": user_id},
+                )
+                renames += 1
+            continue
+
+        # Several rows for one inbox. Keep a verified account if there is one;
+        # otherwise keep the oldest, which is the one a student is most likely
+        # to still remember the password for.
+        group.sort(key=lambda row: (not row[2], row[0]))
+        survivor_id, _survivor_email, _ = group[0]
+        removed = []
+        for user_id, _email, _verified in group[1:]:
+            conn.execute(
+                text("UPDATE download_logs SET user_id = :keep WHERE user_id = :merge"),
+                {"keep": survivor_id, "merge": user_id},
+            )
+            conn.execute(text("DELETE FROM users WHERE id = :id"), {"id": user_id})
+            removed.append(user_id)
+        conn.execute(
+            text("UPDATE users SET email = :new WHERE id = :id"),
+            {"new": canonical, "id": survivor_id},
+        )
+        merged.append((canonical, survivor_id, removed))
+
+    # This step DELETES rows, so it has to say so. An operator reading the deploy
+    # log can see exactly which accounts were folded together and into what.
+    if renames:
+        logger.warning(
+            "Gmail canonicalisation rewrote %s email address(es) to their canonical form", renames
+        )
+    for canonical, survivor_id, removed in merged:
+        logger.warning(
+            "Gmail canonicalisation merged %s duplicate account(s) %s into id %s (%s); "
+            "their download_logs were re-pointed to the survivor",
+            len(removed), removed, survivor_id, canonical,
+        )
 
 
 @asynccontextmanager
@@ -225,6 +349,11 @@ app.add_middleware(
 )
 
 
+_API_PREFIXES = (
+    "/auth/", "/drive/", "/admin/", "/requests", "/reports", "/site-config", "/health",
+)
+
+
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
     response = await call_next(request)
@@ -241,7 +370,11 @@ async def security_headers(request: Request, call_next):
         response.headers["X-Robots-Tag"] = "noindex, nofollow"
     # Keep a small, real server-side error history for the admin operations
     # view. Never store response bodies, tokens, emails, or query strings.
-    if response.status_code >= 500 and request.url.path.startswith(("/auth/", "/drive/", "/admin/")):
+    #
+    # Every API route is covered. Prefix-matching only /auth, /drive and /admin
+    # silently dropped 5xx from /requests and /reports, which are exactly the
+    # student-facing endpoints an outage shows up in first.
+    if response.status_code >= 500 and request.url.path.startswith(_API_PREFIXES):
         route = request.scope.get("route")
         route_name = getattr(route, "path", request.url.path)
         try:

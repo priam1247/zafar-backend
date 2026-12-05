@@ -37,7 +37,10 @@ def test_google_login_verifies_token_and_creates_verified_account(client, db_ses
     assert response.json()["token_type"] == "bearer"
 
     db = db_session()
-    user = db.query(User).filter_by(email="student.name@gmail.com").one()
+    # Gmail dots are not significant, so the account is keyed on the canonical
+    # form: "Student.Name@gmail.com" would otherwise be a second account with a
+    # second daily quota for the same inbox (see email_identity.py).
+    user = db.query(User).filter_by(email="studentname@gmail.com").one()
     assert user.is_verified is True
     assert user.name == "Google Student"
     assert user.username
@@ -45,7 +48,7 @@ def test_google_login_verifies_token_and_creates_verified_account(client, db_ses
 
     profile = client.get("/auth/me", headers={"Authorization": f"Bearer {response.json()['access_token']}"})
     assert profile.status_code == 200
-    assert profile.json()["email"] == "student.name@gmail.com"
+    assert profile.json()["email"] == "studentname@gmail.com"
 
 
 def test_google_owner_login_uses_totp_code_from_json_body(client, db_session, monkeypatch):

@@ -197,7 +197,19 @@ export default {
     }
 
     if (isHtmlResponse(upstreamResponse)) {
-      return withCors(errorResponse("Upstream returned a non-file page", 502), request, env);
+      // Google serves its virus-scan interstitial as HTML for files it cannot
+      // scan in one pass (large books, unusual types). Reporting that as a
+      // generic 502 made a permanent, per-file limitation look like a transient
+      // outage. Say what it is, so a student gets "use another file" instead of
+      // retrying forever.
+      return withCors(
+        errorResponse(
+          "This file is too large for the public download path. Please report it so it can be served directly.",
+          502,
+        ),
+        request,
+        env,
+      );
     }
     if (upstreamResponse.status !== 200 && upstreamResponse.status !== 206) {
       return withCors(errorResponse("Upstream error fetching file", 502), request, env);

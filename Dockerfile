@@ -14,7 +14,9 @@ RUN addgroup --system app \
 COPY --chown=app:app . .
 USER app
 
-# Koyeb sets $PORT itself and routes traffic to it — app.py reads it.
-EXPOSE 8000
+# Informational only: Koyeb sets $PORT itself and routes traffic to it, and
+# app.py reads that first. Without PORT (KataBump's fixed allocation) the app
+# listens on 20208, so that is what this documents. EXPOSE does not bind anything.
+EXPOSE 20208
 
 CMD ["python", "app.py"]

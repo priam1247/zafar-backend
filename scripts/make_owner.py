@@ -8,6 +8,10 @@ For hosted one-shot consoles that cannot provide stdin, add --non-interactive.
 
 The first form assigns the first owner. The second only enrolls/re-enrolls TOTP;
 an existing owner can then assign that account a role in the admin portal.
+
+The TOTP seed is written to a 0600 file (the path is printed) rather than to
+stdout, because hosted consoles and CI logs retain stdout forever. Pass
+--print-secret only when the terminal really is the operator's own.
 """
 from __future__ import annotations
 
@@ -28,7 +32,29 @@ from database import SessionLocal
 from models import AdminAuditLog, User
 
 
-def enroll(email: str, *, bootstrap_owner: bool, confirm_totp: bool = True) -> None:
+def _write_enrollment_file(email: str, uri: str, secret: str):
+    """Write the provisioning URI + seed to a 0600 file the operator reads."""
+    import os
+    import tempfile
+
+    handle, path = tempfile.mkstemp(prefix="zafar-totp-", suffix=".txt")
+    try:
+        os.fchmod(handle, 0o600)
+        with os.fdopen(handle, "w") as stream:
+            stream.write(f"account: {email}\nprovisioning_uri: {uri}\nsecret: {secret}\n")
+    except Exception:
+        os.close(handle)
+        raise
+    return path
+
+
+def enroll(
+    email: str,
+    *,
+    bootstrap_owner: bool,
+    confirm_totp: bool = True,
+    print_secret: bool = False,
+) -> None:
     normalized = email.strip().lower()
     db = SessionLocal()
     try:
@@ -39,10 +65,20 @@ def enroll(email: str, *, bootstrap_owner: bool, confirm_totp: bool = True) -> N
             raise RuntimeError("An owner already exists; use --enroll to prepare another admin")
 
         secret = new_totp_secret()
-        print("Add this account to an authenticator app now:")
-        print(provisioning_uri(secret, normalized))
-        print("If scanning a QR is unavailable, enter this secret manually:")
-        print(secret)
+        # The seed must reach the operator's eyes, never a log pipeline: Koyeb,
+        # CI and shell transcripts retain stdout, and a logged TOTP seed is a
+        # permanently compromised second factor. Write the enrollment data to a
+        # private file (0600) and print only the path; --print-secret keeps the
+        # old behaviour for a genuinely local terminal, on explicit request.
+        enrollment_path = _write_enrollment_file(normalized, provisioning_uri(secret, normalized), secret)
+        if print_secret:
+            print("Add this account to an authenticator app now:")
+            print(provisioning_uri(secret, normalized))
+            print("If scanning a QR is unavailable, enter this secret manually:")
+            print(secret)
+        else:
+            print("Enrollment written to: " + str(enrollment_path))
+            print("Open it locally, add the account to your authenticator, then delete the file.")
         if confirm_totp:
             code = input("Enter the current six-digit authenticator code to confirm enrollment: ").strip()
             step = totp_step(secret, code)
@@ -98,7 +134,7 @@ def enroll(email: str, *, bootstrap_owner: bool, confirm_totp: bool = True) -> N
         verification = "verified" if confirm_totp else "saved without interactive verification"
         print(f"{message} for {normalized}; TOTP {verification} and encrypted at rest.")
         if not confirm_totp:
-            print("Add the displayed secret to your authenticator before signing in.")
+            print("Add the secret from that file to your authenticator before signing in.")
     except Exception:
         db.rollback()
         raise
@@ -114,12 +150,23 @@ def main() -> None:
         action="store_true",
         help="skip the confirmation prompt for trusted hosted consoles without stdin",
     )
+    parser.add_argument(
+        "--print-secret",
+        action="store_true",
+        help="print the TOTP seed to stdout (only for a genuinely local terminal; "
+             "stdout is retained in hosted consoles and CI logs)",
+    )
     parser.add_argument("email", help="existing verified account email")
     args = parser.parse_args()
     if args.non_interactive and not args.enroll:
         parser.error("--non-interactive can only be used with --enroll")
     try:
-        enroll(args.email, bootstrap_owner=not args.enroll, confirm_totp=not args.non_interactive)
+        enroll(
+            args.email,
+            bootstrap_owner=not args.enroll,
+            confirm_totp=not args.non_interactive,
+            print_secret=args.print_secret,
+        )
     except Exception as exc:
         raise SystemExit(str(exc)) from exc
 

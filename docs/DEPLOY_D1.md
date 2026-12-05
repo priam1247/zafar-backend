@@ -86,19 +86,30 @@ The Koyeb service `zafar-backend` runs on the Free plan in Frankfurt at
    keep the other variables (Drive, SMTP, download signing) as they are.
    ```
    DATABASE_URL=d1
-   CLOUDFLARE_ACCOUNT_ID=cd7a370efb7d93a2cf8406b284cbf471
-   D1_DATABASE_ID=a8dfc286-4f7b-4823-a241-b584db474748
+   CLOUDFLARE_ACCOUNT_ID=<cloudflare account id>
+   D1_DATABASE_ID=<d1 database uuid>
    ```
-   Put these in Koyeb **Secrets**, not plain variables:
+   Put all three account identifiers in Koyeb **Secrets**, not plain variables —
+   together with the API token they are the three inputs a Cloudflare API call
+   needs, and this repository is public:
    - `CLOUDFLARE_API_TOKEN`
+   - `CLOUDFLARE_ACCOUNT_ID`
+   - `D1_DATABASE_ID`
    - `JWT_SECRET_KEY`
+
+   The account ID and database UUID are not secrets on their own, but they are
+   two of the three coordinates of the database, so they live in the secret
+   store with the third rather than in a tracked file.
 3. **Health check.** Set it to `/health`, which doesn't touch the database.
 4. **Redeploy**, then open `/health/db`. It should return
    `{"status": "ok", "db": "reachable"}`.
 
-The Cloudflare Worker at `cloudflare-worker/api-proxy/` has its `ORIGIN` set to
-this Koyeb URL. Redeploy the Worker with `wrangler deploy` so the frontend
-(`VITE_API_URL`) keeps working without changes.
+The frontend calls this Koyeb origin directly (`NEXT_PUBLIC_API_URL` in the
+Next.js build), so there is no API proxy to redeploy: the `api-proxy` Worker was
+deleted because production never routed through it and it hard-coded an origin
+that would silently go stale. The only Worker in this repo is
+`cloudflare-worker/download-proxy/`, which serves file bytes and is configured
+with `DOWNLOAD_PROXY_BASE_URL` / `DOWNLOAD_SIGNING_SECRET`.
 
 Koyeb's Free plan may sleep an idle service, so the first request after a quiet
 period can be slow. D1 itself adds no wake-up delay.

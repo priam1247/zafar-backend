@@ -2,6 +2,8 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
+from email_identity import is_gmail_address
+
 # bcrypt only reads 72 bytes. Anything longer is accepted today but its tail is
 # ignored, so "same first 72 bytes" + anything authenticates. Bounds are on
 # UTF-8 bytes, not characters, because that is the limit bcrypt actually applies.
@@ -26,7 +28,7 @@ class UserRegister(BaseModel):
 
     name: str = Field(min_length=1, max_length=100)
     email: EmailStr
-    password: str = Field(min_length=6, max_length=128)
+    password: str = Field(min_length=8, max_length=128)
 
     @field_validator("password")
     @classmethod
@@ -36,7 +38,9 @@ class UserRegister(BaseModel):
     @field_validator("email")
     @classmethod
     def gmail_only(cls, v: str) -> str:
-        if not v.lower().endswith("@gmail.com"):
+        # googlemail.com is the same mailbox as gmail.com; accepting only one
+        # spelling rejected legitimate Google identities for no reason.
+        if not is_gmail_address(v):
             raise ValueError("Only Gmail addresses are supported")
         return v
 
@@ -66,7 +70,7 @@ class ForgotPassword(BaseModel):
 class ResetPassword(BaseModel):
     email: EmailStr
     code: str = Field(min_length=6, max_length=6, pattern=r"^\d{6}$")
-    new_password: str = Field(min_length=6, max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
 
     @field_validator("new_password")
     @classmethod
