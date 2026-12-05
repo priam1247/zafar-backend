@@ -37,8 +37,9 @@ The service intentionally fails during startup if any of these are blank:
 - `SMTP_USER` and `SMTP_PASS`
 
 `DRIVE_ROOT_FOLDER_ID` defaults to the established Zafar Materials (Sorted)
-folder (`1SWv792HexEVx7tHaSBIZvgxKwgb6-lp4`); override it only if the library
-root folder changes.
+folder (`1sldWsn1yN-bwKKh8jjfoPyk8kYqxhPeF`, "troy website"); override it with `DRIVE_ROOT_FOLDER_ID` only
+if the library root changes. That folder must be shared with the service
+account as Viewer, or every section resolves to nothing.
 
 The optional Drime Cloud source can be enabled with `DRIME_API_KEY`; when
 configured, its PDFs are combined with Google Drive by section. Primary School
@@ -73,6 +74,9 @@ See [`.env.example`](.env.example) for the complete environment reference.
   Google Drive and Drime before pagination. `GET /drive/categories?section=...`
   returns distinct sorted immediate-parent folder names for data-driven chips.
 - A missing item in the cached Drive tree triggers one forced refresh before a 404.
+- The folder contract (the five section names the app looks up, how categories and
+  filter chips are derived, and the current tree with folder IDs) is documented in
+  [`docs/DRIVE_STRUCTURE.md`](docs/DRIVE_STRUCTURE.md).
 - `POST /drive/refresh` is intentionally not exposed to ordinary users.
 - Auth and Drive responses use `Cache-Control: no-store`. All API responses add
   basic browser security headers. API errors preserve their string `detail` and
