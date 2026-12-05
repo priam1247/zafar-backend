@@ -304,31 +304,29 @@ def get_download_url(
             "limit": limit,
         },
     )
-    # `RETURNING id` is supported by SQLite 3.35+ and by Postgres, and it is the
-    # only portable way to learn the new row's id. cursor.lastrowid returns None
+    # `RETURNING id` is the only portable way to learn the new row's id, and it
+    # is supported by SQLite 3.35+, D1 and Postgres. cursor.lastrowid returns None
     # on psycopg2/Postgres (the dialect sets postfetch_lastrowid = False), which
     # used to make this endpoint answer download_id=null — the client then had no
     # id to confirm with, so every download silently left the quota once the link
     # TTL passed and the daily limit was freely bypassable.
+    #
+    # The conditional INSERT either inserts exactly one row (RETURNING hands back
+    # its id) or inserts nothing at all, so "no id" is precisely "the limit was
+    # already reached". Do NOT branch on `rowcount` to double-check: sqlite3 — and
+    # therefore the D1 driver, which relays Cloudflare's meta.changes — can report
+    # 0 for a *successful* INSERT ... RETURNING. Trusting the returned row keeps
+    # the decision identical on SQLite, D1 and Postgres.
+    # See tests/test_d1_download_flow.py.
     download_id = inserted.scalar_one_or_none()
     if download_id is None:
-        # Either the conditional INSERT reserved nothing (limit reached) or the
-        # database did not report the id. Distinguish them so a real limit shows
-        # the friendly 429 instead of a confusing 500.
-        if inserted.rowcount == 0:
-            tomorrow = midnight + timedelta(days=1)
-            retry_after = max(1, int((tomorrow - datetime.now(timezone.utc)).total_seconds()))
-            raise APIError(
-                status_code=429,
-                detail="Daily download limit reached",
-                code="limit_reached",
-                headers={"Retry-After": str(retry_after)},
-            )
-        logger.error("Conditional download INSERT returned no id from %s", db.bind.dialect.name)
+        tomorrow = midnight + timedelta(days=1)
+        retry_after = max(1, int((tomorrow - datetime.now(timezone.utc)).total_seconds()))
         raise APIError(
-            status_code=503,
-            detail="The download could not be recorded. Please try again shortly.",
-            code="download_reservation_unavailable",
+            status_code=429,
+            detail="Daily download limit reached",
+            code="limit_reached",
+            headers={"Retry-After": str(retry_after)},
         )
     db.commit()
 
