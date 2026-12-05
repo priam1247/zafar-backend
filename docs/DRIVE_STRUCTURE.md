@@ -71,6 +71,9 @@ All five section names resolve, so nothing is missing at the top level.
 | Only `application/pdf` is listed | `.docx`, `.xlsx`, and folders holding only those never appear. |
 | Files at a section root get `category = None` | They appear with no usable chip; usually want moving into a subfolder. |
 | `Primary` shares the Papers quota | `SECTION_QUOTA_CATEGORY` maps `primary → paper`: a second shelf, not a second allowance. |
+| Title order is server-side | `GET /drive/papers` sorts **before** slicing `offset`, so pages are stable. Letters A–Z come first, digit/symbol/hash names last, numeric runs compare as numbers (`Paper 2` before `Paper 10`). `?sort=name-asc\|name-desc\|size-desc\|size-asc` matches the frontend's comparator exactly. |
+| Drime files at its section root get `category = None` | Same rule as Google: only files inside a *subfolder* get a chip. |
+| Drime titles prefer `display_name` → `original_name` → `name` | If Drime shows hash names, the fix is in Drime (rename the file), not here. |
 
 ---
 
@@ -81,6 +84,8 @@ All five section names resolve, so nothing is missing at the top level.
   is also the largest single folder, so it dominates the cost of the shared
   `library_index()` walk used by report and download lookups. Splitting it into
   subject subfolders (`MSCE Mock/Mathematics/`, `.../Biology/`, ...) fixes both.
+  (Ordering does *not* depend on this any more: `GET /drive/papers` sorts
+  server-side before paginating — see below.)
 - **Loose files at section roots.** `Notes/` (11), `Books/` (2) and `Primary/` (1)
   hold files directly at the section root. The PDFs among them appear without a
   category chip; the `.docx`/`.xlsx` ones (cover pages, graph paper, syllabus,

@@ -1,4 +1,5 @@
 import logging
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -224,6 +225,59 @@ def drive_health(current_user: User = Depends(get_current_user)):
     }
 
 
+# --- Library ordering -------------------------------------------------------
+# The frontend (ShelfScreen) sorts what it has loaded, but pagination slices
+# server-side, so ordering must also happen *here* — otherwise page 1 of a
+# 1,000-file shelf is whatever order Drive and Drime happened to return, and a
+# student paging through sees `1Bp DN-1Bp DN`-style hash names before the A-Z
+# titles. This mirrors src/lib/utils.ts compareShelfTitles exactly: strip .pdf,
+# treat "_" as a space, letters before digits/symbols, natural numeric order,
+# case-insensitive.
+
+_LEADING_LETTER = re.compile(r"^[A-Za-z]")
+_NATURAL_PART = re.compile(r"(\d+)")
+
+
+def _shelf_title(name: str) -> str:
+    return re.sub(r"\.pdf$", "", str(name or ""), flags=re.IGNORECASE).replace("_", " ").strip()
+
+
+def _title_parts(title: str) -> tuple:
+    """Natural-sort key: text runs casefolded, digit runs compared as numbers."""
+    return tuple(
+        int(part) if part.isdigit() else part.casefold()
+        for part in _NATURAL_PART.split(title)
+    )
+
+
+def _paper_sort_key(item: dict) -> tuple:
+    title = _shelf_title(item.get("name"))
+    # 0 = starts with a letter (A-Z first); 1 = digits/symbols/hashes last.
+    bucket = 0 if _LEADING_LETTER.match(title) else 1
+    return (bucket, _title_parts(title), str(item.get("id") or ""))
+
+
+def _sorted_papers(files: list[dict], sort: str) -> list[dict]:
+    letters = [f for f in files if _paper_sort_key(f)[0] == 0]
+    others = [f for f in files if _paper_sort_key(f)[0] != 0]
+    if sort == "name-desc":
+        # Letters still come first, Z -> A; hash/numeric names stay at the end.
+        return (
+            sorted(letters, key=_paper_sort_key, reverse=True)
+            + sorted(others, key=_paper_sort_key, reverse=True)
+        )
+    if sort in {"size-desc", "size-asc"}:
+        def _size(item):
+            try:
+                return int(item.get("size") or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        reverse = sort == "size-desc"
+        return sorted(files, key=lambda f: (_size(f), _paper_sort_key(f)), reverse=reverse)
+    return sorted(files, key=_paper_sort_key)
+
+
 @router.get("/papers", response_model=list[PaperOut])
 def list_papers(
     request: Request,
@@ -231,6 +285,7 @@ def list_papers(
     section: str = "papers",
     category: str | None = None,
     q: str | None = None,
+    sort: str = Query("name-asc", pattern="^(name-asc|name-desc|size-desc|size-asc)$"),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     current_user: User = Depends(get_current_user),
@@ -273,6 +328,10 @@ def list_papers(
         files = [f for f in files if ql in f["name"].lower()]
 
     pdf_files = [f for f in files if f.get("mimeType") == "application/pdf"]
+    # Sort *before* slicing: offset/limit is meaningless on an unordered list,
+    # and page boundaries would otherwise differ between requests as the Drive
+    # and Drime caches refresh independently.
+    pdf_files = _sorted_papers(pdf_files, sort)
     total_count = len(pdf_files)
     # Keep real, server-side zero-result search terms for the admin upload
     # queue. Store no account identity or token; the query is bounded.
