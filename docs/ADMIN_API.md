@@ -3,8 +3,9 @@
 The portal contract is in the frontend repository at `docs/admin-portal.md`.
 This API is mounted at `/admin`; every route re-reads the user's role from the
 `users` row. A role claim in a JWT is never used as authorization. `NULL` role
-means ordinary student. The current static frontend handles an unavailable API
-with its 404/501 gate and speaks the implemented routes described below.
+means ordinary student. The frontend (`zafar-frontend`, a Next.js static
+export) calls the routes described below directly and handles an unavailable API
+with its own error gate.
 
 ## Safe bootstrap and owner MFA
 
@@ -15,8 +16,11 @@ account, from a trusted terminal connected to the production transactional DB:
 python -m scripts.make_owner owner@gmail.com
 ```
 
-The CLI prints an authenticator enrollment URI and secret once, then requires a
-valid current TOTP before it writes the owner role. TOTP secrets are encrypted
+The CLI writes the authenticator enrollment URI and secret once to a private
+file (mode 0600) and prints only its path, so the seed never lands in a console
+transcript, CI log, or log pipeline; delete the file after scanning it. Pass
+`--print-secret` only when the terminal is genuinely your own. It then requires
+a valid current TOTP before it writes the owner role. TOTP secrets are encrypted
 with a key derived from `JWT_SECRET_KEY`, and accepted time steps cannot be
 replayed. Keep `JWT_SECRET_KEY` stable to preserve the enrolled seed; rotating it
 requires re-enrolling the owner's authenticator. To enroll another admin account
@@ -28,10 +32,10 @@ python -m scripts.make_owner --enroll editor@gmail.com
 
 If a hosted one-shot console cannot provide interactive input, use
 `python -m scripts.make_owner --enroll --non-interactive editor@gmail.com`.
-This mode skips the code-confirmation prompt, writes the new encrypted seed, and
-prints it for setup in the authenticator app. Use it only from a trusted
-provider console; re-run it to replace the seed if it was copied incorrectly.
-It does not change the account's existing role.
+This mode skips the code-confirmation prompt and writes the new encrypted seed,
+but still only prints the path to the 0600 enrollment file. Use it only from a
+trusted provider console; re-run it to replace the seed if it was copied
+incorrectly. It does not change the account's existing role.
 
 `POST /auth/login` accepts an optional `totp_code` form field. Owners with a
 configured authenticator must provide it; returned owner JWTs carry the MFA

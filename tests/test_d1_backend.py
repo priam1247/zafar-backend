@@ -8,6 +8,7 @@ without network access. Only the live Cloudflare endpoint is untested here.
 """
 import datetime as dt
 import importlib.util
+import json
 import logging
 import os
 import re
@@ -423,3 +424,155 @@ def test_d1_admin_mutation_and_audit_share_one_atomic_batch(d1_engine, d1_sessio
         audit = db.query(AdminAuditLog).filter_by(actor_user_id=actor_id).one()
         assert audit.action == "user.suspend"
         assert audit.target == str(target_id)
+
+
+def _scripted_transport(monkeypatch, responses):
+    """D1HTTPTransport over a fake HTTPConnection that records keep-alive use."""
+    import http.client as http_client
+
+    opened = {"connections": 0, "requests": 0, "closed": 0}
+
+    class FakeResponse:
+        def __init__(self, status, body):
+            self.status = status
+            self._body = json.dumps(body).encode()
+
+        def read(self):
+            return self._body
+
+    class FakeConnection:
+        def __init__(self, *args, **kwargs):
+            opened["connections"] += 1
+            self.closed = False
+            self._queue = list(responses)
+
+        def request(self, method, path, body=None, headers=None):
+            opened["requests"] += 1
+
+        def getresponse(self):
+            status, payload = self._queue.pop(0)
+            return FakeResponse(status, payload)
+
+        def close(self):
+            self.closed = True
+            opened["closed"] += 1
+
+    monkeypatch.setattr(http_client, "HTTPSConnection", FakeConnection)
+    monkeypatch.setattr(d1_dbapi.D1HTTPTransport, "_backoff", staticmethod(lambda attempt: None))
+    return d1_dbapi.D1HTTPTransport(
+        "acc", "db", "token", base_url="https://api.cloudflare.com/client/v4/{account_id}/{database_id}"
+    ), opened
+
+
+def test_transport_reuses_one_connection_across_statements(monkeypatch):
+    """M-11: one TLS handshake per statement was several RTTs of pure latency."""
+    transport, opened = _scripted_transport(
+        monkeypatch,
+        [((200, {"success": True, "result": [{"success": True}]}))] * 3,
+    )
+    for _ in range(3):
+        transport.send({"sql": "SELECT 1", "params": []})
+    assert opened["requests"] == 3
+    assert opened["connections"] == 1, "a kept-alive socket must serve every statement"
+    transport.close()
+    assert opened["closed"] == 1
+
+
+def test_transport_retries_429_with_a_fresh_connection(monkeypatch):
+    transport, opened = _scripted_transport(
+        monkeypatch,
+        [
+            (429, {"success": False, "errors": [{"message": "rate limited"}]}),
+            (200, {"success": True, "result": [{"success": True}]}),
+        ],
+    )
+    assert transport.send({"sql": "SELECT 1", "params": []}) == [{"success": True}]
+    assert opened["requests"] == 2
+
+
+def test_transport_does_not_retry_a_bad_request(monkeypatch):
+    """A 4xx is our SQL's fault; retrying it just burns the D1 daily budget."""
+    transport, opened = _scripted_transport(
+        monkeypatch,
+        [(400, {"success": False, "errors": [{"message": "near \"SELEC\": syntax error"}]})],
+    )
+    with pytest.raises(d1_dbapi.ProgrammingError):
+        transport.send({"sql": "SELEC", "params": []})
+    assert opened["requests"] == 1
+
+
+def test_second_boot_does_not_re_run_migrations(monkeypatch, d1_engine, fake):
+    """M-14: a repeat deploy must not burn D1 statements on no-op DDL."""
+    import main
+
+    monkeypatch.setattr(main, "engine", d1_engine)
+    main._run_migrations()
+    after_first = fake.post_count
+    assert after_first > 1
+
+    main._run_migrations()
+    second_boot_cost = fake.post_count - after_first
+    # One marker read plus the inspector's own reflection queries -- versus
+    # ~20 DDL/DML statements and two full-table DELETEs on every previous boot.
+    assert second_boot_cost <= 4, f"second boot cost {second_boot_cost} D1 calls"
+
+
+def test_migration_marker_records_the_current_version(monkeypatch, d1_engine):
+    import main
+    from sqlalchemy import text as sql
+
+    monkeypatch.setattr(main, "engine", d1_engine)
+    main._run_migrations()
+    with d1_engine.connect() as conn:
+        versions = [row[0] for row in conn.execute(sql("SELECT version FROM schema_meta"))]
+    assert versions == [main.MIGRATION_VERSION]
+
+
+def test_new_migration_version_runs_the_steps_again(monkeypatch, d1_engine, fake):
+    """A real schema change must still be applied on an already-migrated DB."""
+    import main
+
+    monkeypatch.setattr(main, "engine", d1_engine)
+    main._run_migrations()
+    after_first = fake.post_count
+
+    monkeypatch.setattr(main, "MIGRATION_VERSION", "2027-01-01")
+    main._run_migrations()
+    assert fake.post_count - after_first > 1, "a new version must not be skipped"
+
+
+def test_gmail_alias_merge_reports_what_it_deleted(tmp_path, caplog):
+    """N1's migration deletes rows; the deploy log must name them."""
+    import logging
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    import main as main_module
+
+    engine = create_engine(f"sqlite:///{tmp_path/'aliases.db'}")
+    models.Base.metadata.create_all(bind=engine)
+    with Session(engine) as setup:
+        setup.add_all([
+            models.User(email="alias@gmail.com", username="a1", name="A",
+                        hashed_password="x", is_verified=True),
+            models.User(email="a.l.i.a.s@gmail.com", username="a2", name="A",
+                        hashed_password="x", is_verified=False),
+            models.User(email="alias+zafar@googlemail.com", username="a3", name="A",
+                        hashed_password="x", is_verified=False),
+        ])
+        setup.commit()
+        ids = [row.id for row in setup.query(models.User).order_by(models.User.id)]
+
+    with caplog.at_level(logging.WARNING, logger="main"):
+        with engine.connect() as conn:
+            main_module._canonicalise_existing_gmail_rows(conn)
+            conn.commit()
+
+    with Session(engine) as check:
+        remaining = check.query(models.User).all()
+    engine.dispose()
+
+    assert len(remaining) == 1
+    assert remaining[0].email == "alias@gmail.com"
+    assert str(ids[0]) in caplog.text and "merged" in caplog.text

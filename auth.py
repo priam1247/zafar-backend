@@ -65,11 +65,12 @@ def verify_password_or_dummy(plain_password: str, hashed_password: str | None) -
 def create_access_token(user: User, *, mfa_verified: bool = False) -> str:
     issued_at = datetime.now(timezone.utc)
     expire = issued_at + timedelta(minutes=settings.jwt_expire_minutes)
+    # No name/email in the token. A bearer token ends up in devtools, crash
+    # reports, proxy access logs and analytics; `sub` + `uid` are all the server
+    # needs, and `/auth/me` returns the display fields to the client.
     claims = {
         "sub": user.username,
         "uid": user.id,
-        "name": user.name,
-        "email": user.email,
         "iat": issued_at.timestamp(),
         "exp": expire,
     }
@@ -80,6 +81,18 @@ def create_access_token(user: User, *, mfa_verified: bool = False) -> str:
         settings.jwt_secret_key,
         algorithm=settings.jwt_algorithm,
     )
+
+
+def token_age_seconds(token: str) -> int | None:
+    """Seconds since this token's `iat`, or None if it carries no usable one."""
+    try:
+        payload = jwt.decode(token, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm])
+    except JWTError:
+        return None
+    issued = payload.get("iat")
+    if not isinstance(issued, (int, float)):
+        return None
+    return int(time.time() - float(issued))
 
 
 def get_current_user(
@@ -109,20 +122,32 @@ def get_current_user(
             detail="Owner access requires a fresh authenticator verification",
             code="admin_mfa_required",
         )
-    changed_at = user.password_changed_at
-    if changed_at is not None:
-        if changed_at.tzinfo is None:
-            changed_at = changed_at.replace(tzinfo=timezone.utc)
-        issued_at = payload.get("iat")
-        if not isinstance(issued_at, (int, float)) or float(issued_at) < changed_at.timestamp():
+    # A token is invalid if it predates the last password change OR the last
+    # explicit sign-out, whichever happened later.
+    issued_at = payload.get("iat")
+    for cutoff in (user.password_changed_at, user.tokens_valid_from):
+        if cutoff is None:
+            continue
+        if cutoff.tzinfo is None:
+            cutoff = cutoff.replace(tzinfo=timezone.utc)
+        if not isinstance(issued_at, (int, float)) or float(issued_at) < cutoff.timestamp():
             raise _credentials_error
     # Admin activity is stored at most once per minute; ordinary traffic does
     # not turn every API read into an additional database write.
+    # `last_active_at` powers the admin "last seen" column, not correctness, so
+    # it must not cost a database write per user per minute. On D1's free tier
+    # (100k rows written/day) 100 active students would spend up to 144k writes a
+    # day on activity tracking alone — before any download, search, or signup —
+    # and when D1 hits that ceiling writes start failing, including quota
+    # reservations. Sample instead: coarse buckets, one write per ~10 minutes.
+    #
+    # The bucket granularity is also what makes this cheap on Postgres/SQLite,
+    # where it is simply fewer commits.
     now = datetime.now(timezone.utc)
     last_active = user.last_active_at
     if last_active is not None and last_active.tzinfo is None:
         last_active = last_active.replace(tzinfo=timezone.utc)
-    if last_active is None or (now - last_active).total_seconds() >= 60:
+    if last_active is None or (now - last_active).total_seconds() >= 600:
         user.last_active_at = now
         db.commit()
     return user

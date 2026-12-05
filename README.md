@@ -77,7 +77,13 @@ See [`.env.example`](.env.example) for the complete environment reference.
 - Auth and Drive responses use `Cache-Control: no-store`. All API responses add
   basic browser security headers. API errors preserve their string `detail` and
   may provide `X-Error-Code`, `X-Attempts-Remaining`, and `Retry-After` headers.
-- Access tokens contain `sub` (internal username), `uid`, `name`, and `email`.
+- Access tokens contain only `sub` (internal username), `uid`, `iat`, `exp` (and
+  `mfa` for admin sessions) — no name or email, because bearer tokens end up in
+  devtools, crash reports and proxy logs. Call `GET /auth/me` for display fields.
+- Access tokens live 12 hours (`JWT_EXPIRE_MINUTES=720`). An open client renews
+  with `POST /auth/refresh`, which only succeeds in the last third of a token's
+  life (`JWT_REFRESH_AFTER_MINUTES`); `POST /auth/logout` invalidates every token
+  issued before it, for every device on the account.
 - Login accepts email or a legacy username. Quotas are separate UTC calendar-day
   buckets: papers (10), books (3), notes (3), and marking keys (10), configurable
   with `DAILY_PAPER_LIMIT`, `DAILY_BOOK_LIMIT`, `DAILY_NOTES_LIMIT`, and
@@ -91,8 +97,8 @@ in [the admin API deployment notes](docs/ADMIN_API.md). The current frontend
 contract is in `priam1247/zafar-frontend/docs/admin-portal.md`. Its login flow
 supports owner TOTP for password and Google sign-in; the student site also reads
 `/site-config`, and the portal exposes role management. Student submissions can
-be made through authenticated `POST /requests` and `POST /reports`; the current
-frontend has not yet added intake forms for these endpoints.
+be made through authenticated `POST /requests` and `POST /reports`; the frontend
+reports a broken file from its help screen through `POST /requests`.
 
 ## Run tests
 
@@ -101,9 +107,7 @@ pip install -r requirements.txt -r requirements-dev.txt
 pytest
 
 # Cloudflare Worker suites (no install step; they import the sources directly)
-node --test \
-  cloudflare-worker/api-proxy/api-proxy.test.mjs \
-  cloudflare-worker/download-proxy/worker.test.mjs
+node --test cloudflare-worker/download-proxy/worker.test.mjs
 ```
 
 Both run in CI (`.github/workflows/tests.yml`) on every push and pull request,

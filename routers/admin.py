@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import io
 import json
+import logging
 import os
 import time
 from datetime import datetime, timedelta, timezone
@@ -13,7 +14,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, Query, Request, Response, status
 from pydantic import BaseModel, Field, StrictInt, field_validator
-from sqlalchemy import func, or_
+from sqlalchemy import func, or_, text
 from sqlalchemy.orm import Session
 
 import database
@@ -32,11 +33,12 @@ from models import (
     User,
 )
 from rate_limit import limit_request
-from routers.auth import _new_code
-from routers.drive import SECTION_FOLDERS, _list_section_files
+from routers.auth import _hash_code, _new_code
+from routers.drive import SECTION_FOLDERS, _list_section_files, library_index
 from site_settings import LIMIT_KEYS, effective_limits, get_admin_settings
 
 router = APIRouter(prefix="/admin", tags=["admin"])
+logger = logging.getLogger(__name__)
 _ADMIN_ROLES = {"owner", "editor", "viewer"}
 
 
@@ -123,6 +125,16 @@ def _user_out(db: Session, user: User, downloads: int | None = None) -> dict:
 
 
 def _keep_last_owner(db: Session, target: User, *, deleting: bool = False) -> None:
+    """Refuse to remove/suspend the only active owner.
+
+    `with_for_update()` is silently ignored by SQLite (and by the D1 driver,
+    which cannot hold a transaction across statements at all), so on those
+    backends this check-then-write is a TOCTOU: two concurrent requests could
+    each see two owners and both suspend one. It is only a guard on engines that
+    actually lock the rows -- so it is a *fast path* for a clear error, not the
+    safety net. The safety net is the conditional UPDATE/DELETE in `_owner_guard_sql`
+    below, which the D1 path already used; every backend uses it now.
+    """
     if target.role == "owner":
         active_owners = db.query(User.id).filter(
             User.role == "owner", User.suspended.is_(False)
@@ -130,6 +142,18 @@ def _keep_last_owner(db: Session, target: User, *, deleting: bool = False) -> No
         count = len(active_owners)
         if count <= 1 and (deleting or target.suspended is False):
             raise APIError(409, "The last active owner cannot be removed or suspended", "last_owner")
+
+
+# Applied inside the mutating statement itself, so the "is this the last owner?"
+# answer and the write that depends on it are one atomic step on every backend:
+# SQLite serialises the statement, D1 runs it as a single statement, and Postgres
+# sees the sub-select in the same statement snapshot.
+def _owner_guard(placeholder: str) -> str:
+    """`placeholder` is "?" for the D1 batch (qmark) and ":guard" for text() SQL."""
+    return (
+        "(role IS NULL OR role <> 'owner' OR " + placeholder + " = 0 "
+        "OR (SELECT COUNT(*) FROM users WHERE role = 'owner' AND suspended = 0) > 1)"
+    )
 
 
 class SuspendBody(BaseModel):
@@ -184,33 +208,46 @@ def overview(
     today = now.replace(hour=0, minute=0, second=0, microsecond=0)
     start = today - timedelta(days=days - 1)
     end = today + timedelta(days=1)
-    new_users = db.query(User.created_at).filter(User.created_at >= start, User.created_at < end).all()
-    confirmed = db.query(DownloadLog).filter(
-        DownloadLog.confirmed.is_(True), DownloadLog.downloaded_at >= start, DownloadLog.downloaded_at < end,
-    ).all()
     cutoff = now - timedelta(seconds=settings.download_link_ttl_seconds)
-    failed = db.query(DownloadLog).filter(
-        DownloadLog.confirmed.is_(False), DownloadLog.downloaded_at >= start,
-        DownloadLog.downloaded_at < end, DownloadLog.downloaded_at < cutoff,
-    ).all()
+
+    # Aggregate in SQL, not Python: the previous version selected every matching
+    # ORM object for the window and bucketed them in a loop, so one page load
+    # materialised the whole download table on a worker with 512MB and a
+    # row-read bill on D1. SQLite/D1 has no date_trunc, so group on the date
+    # string -- strftime on SQLite, to_char on Postgres.
+    if db.bind.dialect.name == "sqlite":
+        day_of = lambda col: func.strftime("%Y-%m-%d", col)  # noqa: E731
+    else:
+        day_of = lambda col: func.to_char(col, "YYYY-MM-DD")  # noqa: E731
+
+    def _daily_counts(column, *criteria) -> dict[str, int]:
+        rows = (
+            db.query(day_of(column), func.count())
+            .filter(column.isnot(None), *criteria)
+            .group_by(day_of(column))
+            .all()
+        )
+        return {str(day): int(count) for day, count in rows}
+
+    signups_by_day = _daily_counts(User.created_at, User.created_at >= start, User.created_at < end)
+    downloads_by_day = _daily_counts(
+        DownloadLog.downloaded_at, DownloadLog.confirmed.is_(True),
+        DownloadLog.downloaded_at >= start, DownloadLog.downloaded_at < end,
+    )
+    failed_by_day = _daily_counts(
+        DownloadLog.downloaded_at, DownloadLog.confirmed.is_(False),
+        DownloadLog.downloaded_at >= start, DownloadLog.downloaded_at < end,
+        DownloadLog.downloaded_at < cutoff,
+    )
     daily = {}
     for offset in range(days):
         day = (start + timedelta(days=offset)).date().isoformat()
-        daily[day] = {"date": day, "signups": 0, "downloads": 0, "failed": 0}
-    for (created_at,) in new_users:
-        day = created_at.date().isoformat() if created_at else None
-        if day in daily:
-            daily[day]["signups"] += 1
-    for row in confirmed:
-        at = row.downloaded_at
-        day = at.date().isoformat() if at else None
-        if day in daily:
-            daily[day]["downloads"] += 1
-    for row in failed:
-        at = row.downloaded_at
-        day = at.date().isoformat() if at else None
-        if day in daily:
-            daily[day]["failed"] += 1
+        daily[day] = {
+            "date": day,
+            "signups": signups_by_day.get(day, 0),
+            "downloads": downloads_by_day.get(day, 0),
+            "failed": failed_by_day.get(day, 0),
+        }
 
     total_users = db.query(func.count(User.id)).scalar() or 0
     verified_users = db.query(func.count(User.id)).filter(User.is_verified.is_(True)).scalar() or 0
@@ -220,20 +257,31 @@ def overview(
     today_downloads = daily[today_key]["downloads"]
     today_failed = daily[today_key]["failed"]
 
+    # Top files: GROUP BY in SQL, LIMIT 10 -- no full-table materialisation.
+    file_rows = db.query(
+        DownloadLog.file_id, DownloadLog.file_name, DownloadLog.category, func.count(),
+    ).filter(
+        DownloadLog.confirmed.is_(True),
+        DownloadLog.downloaded_at >= start, DownloadLog.downloaded_at < end,
+    ).group_by(DownloadLog.file_id, DownloadLog.file_name, DownloadLog.category).all()
     file_counts: dict[tuple[str, str, str], int] = {}
-    for row in confirmed:
-        section = {"paper": "papers", "book": "books", "marking_keys": "marking-keys"}.get(row.category, row.category)
-        key = (row.file_id, row.file_name, section)
-        file_counts[key] = file_counts.get(key, 0) + 1
+    for file_id, name, category, count in file_rows:
+        section = {"paper": "papers", "book": "books", "marking_keys": "marking-keys"}.get(category, category)
+        key = (file_id, name, section)
+        file_counts[key] = file_counts.get(key, 0) + int(count)
         # Only show top subjects when a trustworthy subject field is added;
         # filenames/folder labels are not parsed into invented categories.
     top_files = [
         {"id": file_id, "name": name, "section": section, "downloads": count}
         for (file_id, name, section), count in sorted(file_counts.items(), key=lambda kv: (-kv[1], kv[0][1].casefold()))[:10]
     ]
-    zero_rows = db.query(SearchLog.q, func.count(SearchLog.id).label("count")).filter(
+    # SUM() over the collapsed counter (legacy rows have count NULL).
+    zero_rows = db.query(
+        SearchLog.q,
+        func.sum(func.coalesce(SearchLog.count, 1)).label("count"),
+    ).filter(
         SearchLog.results == 0, SearchLog.at >= start, SearchLog.at < end,
-    ).group_by(SearchLog.q).order_by(func.count(SearchLog.id).desc()).limit(10).all()
+    ).group_by(SearchLog.q).order_by(func.sum(func.coalesce(SearchLog.count, 1)).desc()).limit(10).all()
     return {
         "users": {"total": int(total_users), "verified": int(verified_users), "new_today": int(new_today)},
         "downloads": {"today": today_downloads, "total": int(total_downloads), "failed_today": today_failed},
@@ -289,25 +337,31 @@ def suspend_user(
         raise APIError(409, "You cannot suspend your own active session", "self_suspend")
     action = "user.suspend" if payload.suspended else "user.restore"
     detail = {"reason": payload.reason}
+    if payload.suspended:
+        _keep_last_owner(db, target)  # fast, explicit error on engines with row locks
+    update_sql = f"UPDATE users SET suspended = ? WHERE id = ? AND {_owner_guard('?')}"
     if database.IS_D1:
-        if payload.suspended:
-            _keep_last_owner(db, target)
         changed = _d1_audited_batch(
             db, actor, action, str(target.id), detail,
-            [("UPDATE users SET suspended = ? WHERE id = ? AND "
-              "(role IS NULL OR role <> 'owner' OR ? = 0 OR "
-              "(SELECT COUNT(*) FROM users WHERE role = 'owner' AND suspended = 0) > 1)",
-              (payload.suspended, target.id, payload.suspended))],
+            [(update_sql, (payload.suspended, target.id, payload.suspended))],
         )
         if not changed:
             raise APIError(409, "The last active owner cannot be suspended", "last_owner")
         target = db.query(User).filter(User.id == user_id).first()
         return _user_out(db, target)
-    if payload.suspended:
-        _keep_last_owner(db, target)
-    target.suspended = payload.suspended
+    # SQLite/Postgres: run the same guarded statement through the ORM session so
+    # the last-owner check and the write cannot be separated by another request.
+    changed = db.execute(
+        text(f"UPDATE users SET suspended = :suspended WHERE id = :id AND {_owner_guard(':guard')}"),
+        {"suspended": payload.suspended, "id": target.id, "guard": payload.suspended},
+    ).rowcount
+    if not changed:
+        db.rollback()
+        raise APIError(409, "The last active owner cannot be suspended", "last_owner")
     _audit(db, actor, action, str(target.id), detail)
     db.commit()
+    db.expire_all()
+    target = db.query(User).filter(User.id == user_id).first()
     return _user_out(db, target)
 
 
@@ -326,13 +380,13 @@ def admin_reset_password(
         changed = _d1_audited_batch(
             db, actor, "user.reset_password", str(target.id), {},
             [("UPDATE users SET reset_code = ?, reset_code_expires_at = ?, reset_attempts = 0 WHERE id = ?",
-              (code, expires, target.id))],
+              (_hash_code(code), expires, target.id))],
         )
         if not changed:
             raise APIError(404, "Verified account not found", "admin_user_missing")
         db.expire_all()
     else:
-        target.reset_code = code
+        target.reset_code = _hash_code(code)
         target.reset_code_expires_at = expires
         target.reset_attempts = 0
         _audit(db, actor, "user.reset_password", str(target.id), {})
@@ -393,23 +447,36 @@ def delete_user(
         raise APIError(409, "You cannot delete your own active session", "self_delete")
     _keep_last_owner(db, target, deleting=True)
     target_email = target.email or ""
+    delete_sql = f"DELETE FROM users WHERE id = ? AND {_owner_guard('?')}"
     if database.IS_D1:
         changed = _d1_audited_batch(
             db, actor, "user.delete", str(target.id), {"email": target_email},
             [
                 ("DELETE FROM download_logs WHERE user_id = ?", (target.id,)),
-                ("DELETE FROM users WHERE id = ? AND "
-                 "(role IS NULL OR role <> 'owner' OR "
-                 "(SELECT COUNT(*) FROM users WHERE role = 'owner' AND suspended = 0) > 1)",
-                 (target.id,)),
+                (delete_sql, (target.id, 1)),
             ],
         )
         if not changed:
             raise APIError(409, "The last active owner cannot be deleted", "last_owner")
         return Response(status_code=status.HTTP_204_NO_CONTENT)
+    # Delete the user first: if the guard refuses (another owner was removed
+    # concurrently), the download logs must survive with their user.
+    changed = db.execute(
+        text(f"DELETE FROM users WHERE id = :id AND {_owner_guard(':guard')}"),
+        {"id": target.id, "guard": 1},
+    ).rowcount
+    if not changed:
+        db.rollback()
+        raise APIError(409, "The last active owner cannot be deleted", "last_owner")
     db.query(DownloadLog).filter(DownloadLog.user_id == target.id).delete(synchronize_session=False)
     _audit(db, actor, "user.delete", str(target.id), {"email": target_email})
-    db.delete(target)
+    # The row is already gone, deleted by SQL the session did not issue. Expunge
+    # it, or a later flush tries to UPDATE/DELETE a row it thinks is persistent
+    # and raises StaleDataError (a 500) after the delete actually succeeded.
+    try:
+        db.expunge(target)
+    except Exception:  # already gone from the identity map
+        pass
     db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -427,10 +494,8 @@ def _report_item(row: AdminReport) -> dict:
 def _validate_featured_ids(ids: list[str]) -> None:
     if not ids:
         return
-    available = set()
     try:
-        for section in SECTION_FOLDERS:
-            available.update(item.get("id") for item in _list_section_files(section) if item.get("id"))
+        available = set(library_index())
     except Exception as exc:
         raise APIError(503, "The library could not validate featured files", "admin_featured_validation_unavailable") from exc
     unknown = sorted(set(ids) - available)
@@ -640,15 +705,77 @@ def operations(
     return result
 
 
+# A cell is a formula only if a spreadsheet would evaluate it. `-chisoni` is a
+# name, not a subtraction: prefixing it with an apostrophe silently corrupted
+# exported data for exactly the students whose names start with a hyphen. The
+# dangerous set is the one Excel/LibreOffice/Sheets actually act on: `=`, `+`,
+# `@`, a leading tab/CR, and a minus sign that begins a *number*.
+_FORMULA_PREFIXES = ("=", "+", "@", "\t", "\r", "\n")
+
+
 def _csv_cell(value):
-    if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@", "\t", "\r")):
+    if not isinstance(value, str):
+        return value
+    candidate = value.lstrip()
+    if candidate.startswith(_FORMULA_PREFIXES):
         return "'" + value
+    if candidate.startswith("-") and len(candidate) > 1:
+        rest = candidate[1:]
+        if rest[0].isdigit() or rest[0] in ".-+":
+            return "'" + value
     return value
+
+
+def _export_key() -> bytes:
+    """The key that signs admin export links.
+
+    Deliberately *not* DOWNLOAD_SIGNING_SECRET: that key also lives in the
+    Cloudflare download Worker, so sharing it let the worker mint admin-export
+    URLs (all user PII as CSV). Falls back to a key derived from JWT_SECRET_KEY,
+    which the worker never sees, so an unconfigured deployment is still safe.
+    """
+    if settings.export_signing_secret:
+        return settings.export_signing_secret.encode()
+    return hmac.new(
+        settings.jwt_secret_key.encode(), b"admin-export-signing-v1", hashlib.sha256
+    ).digest()
 
 
 def _export_sig(kind: str, exp: int, nonce: str) -> str:
     message = f"admin-export-v1:{kind}:{exp}:{nonce}".encode()
-    return hmac.new(settings.download_signing_secret.encode(), message, hashlib.sha256).hexdigest()
+    return hmac.new(_export_key(), message, hashlib.sha256).hexdigest()
+
+
+def _export_base_url(request: Request) -> str:
+    """The public HTTPS origin for a link the admin's browser will follow.
+
+    `request.base_url` is built from the Host header but its scheme comes from the
+    ASGI scope, and uvicorn only applies X-Forwarded-Proto when the direct peer is
+    listed in FORWARDED_ALLOW_IPS. Koyeb's mesh is not that localhost default, so
+    behind it base_url is *http* — which put a signed link to a CSV full of user
+    PII on the wire in cleartext. Prefer an explicitly configured origin; if the
+    request did arrive over TLS, use it. Never emit http for this.
+    """
+    configured = (settings.public_base_url or "").strip().rstrip("/")
+    if configured:
+        if not configured.startswith("https://"):
+            raise APIError(
+                500,
+                "PUBLIC_BASE_URL must be an https:// origin",
+                "admin_export_base_unavailable",
+            )
+        return configured
+
+    base = str(request.base_url).rstrip("/")
+    if base.startswith("https://"):
+        return base
+    # Refuse rather than hand out a cleartext link to user data.
+    logger.error("Admin export requested over a non-TLS scheme (%s); set PUBLIC_BASE_URL", base)
+    raise APIError(
+        503,
+        "Export links require a configured HTTPS origin. Set PUBLIC_BASE_URL.",
+        "admin_export_base_unavailable",
+    )
 
 
 @router.post("/export/{kind}")
@@ -660,10 +787,10 @@ def create_export(
 ):
     _audit(db, actor, "export.create", kind, {})
     db.commit()
-    exp = int(time.time()) + 300
+    exp = int(time.time()) + settings.export_link_ttl_seconds
     nonce = os.urandom(16).hex()
     sig = _export_sig(kind, exp, nonce)
-    url = f"{str(request.base_url).rstrip('/')}/admin/export-download?kind={kind}&exp={exp}&nonce={nonce}&sig={sig}"
+    url = f"{_export_base_url(request)}/admin/export-download?kind={kind}&exp={exp}&nonce={nonce}&sig={sig}"
     return {"url": url, "expires_at": datetime.fromtimestamp(exp, timezone.utc).isoformat()}
 
 
@@ -676,7 +803,12 @@ def download_export(
     db: Session = Depends(database.get_db),
 ):
     now = int(time.time())
-    if exp < now or exp > now + 300 or len(nonce) != 32 or not hmac.compare_digest(_export_sig(kind, exp, nonce), sig):
+    if (
+        exp < now
+        or exp > now + settings.export_link_ttl_seconds
+        or len(nonce) != 32
+        or not hmac.compare_digest(_export_sig(kind, exp, nonce), sig)
+    ):
         raise APIError(403, "Export link is invalid or expired", "admin_export_invalid")
     output = io.StringIO(newline="")
     writer = csv.writer(output)

@@ -24,8 +24,8 @@ download Worker's `ALLOWED_ORIGINS` must match it exactly, including HTTPS.
 4. Verify registration/login, API list requests, and signed downloads from the
    new origin. Test both a successful download and an expired link.
 
-Changing the website domain does not change the API origin: the frontend should
-continue calling the configured API/API-proxy service. The API permits `GET`,
-`POST`, `PATCH`, and `OPTIONS`; Bearer authorization and JSON content headers
-are allowed. The download Worker returns CORS headers on success and error
+Changing the website domain does not change the API origin: the frontend calls
+the configured API origin in the browser (`NEXT_PUBLIC_API_URL`), directly — no
+API proxy sits in between. The API permits `GET`, `POST`, `PATCH`, `DELETE`, and
+`OPTIONS`; Bearer authorization and JSON content headers are allowed. The download Worker returns CORS headers on success and error
 responses and varies responses by `Origin`.

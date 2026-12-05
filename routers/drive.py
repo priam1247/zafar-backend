@@ -96,8 +96,68 @@ def _list_google_section_files(section: str, force_refresh: bool) -> list[dict]:
     return list_files_recursive(folder_id, force_refresh=force_refresh)
 
 
+def _settle(future, source: str) -> tuple[list[dict], Exception | None]:
+    """Return (files, error) for one library source without letting it escape."""
+    try:
+        return future.result(), None
+    except Exception as exc:  # noqa: BLE001 — deliberately contained per source
+        logger.warning("Library source %s failed; returning the other source only: %s", source, exc)
+        return [], exc
+
+
+_LIBRARY_INDEX_TTL_SECONDS = 120
+_library_index: dict[str, tuple[float, dict[str, dict]]] = {}
+_library_index_lock = threading.Lock()
+
+
+def library_index() -> dict[str, dict]:
+    """One id -> item map for the whole library, rebuilt at most every 2 minutes.
+
+    Validating a single file id used to walk all five sections across both
+    sources on every request (intake reports, admin featured ids): 10 recursive
+    listings to answer "does this file exist?". The per-section caches already
+    make one walk cheap, but ten of them per request is still ten cache lookups
+    and, on a cold cache, two full recursive Drive walks. Build the flat index
+    once and share it; entries are only used for existence and display names.
+    """
+    now = time.monotonic()
+    cached = _library_index.get("default")
+    if cached is not None and now - cached[0] < _LIBRARY_INDEX_TTL_SECONDS:
+        return cached[1]
+
+    index: dict[str, dict] = {}
+    errors: list[Exception] = []
+    for section in SECTION_FOLDERS:
+        try:
+            for item in _list_section_files(section):
+                item_id = item.get("id")
+                if item_id:
+                    index[str(item_id)] = item
+        except Exception as exc:  # noqa: BLE001 - reported by the caller if nothing loaded
+            errors.append(exc)
+    if not index and errors:
+        raise errors[0]
+
+    with _library_index_lock:
+        _library_index["default"] = (now, index)
+    return index
+
+
+def _reset_library_index() -> None:
+    """Drop the cached index (cheap; used after force-refreshes and by tests)."""
+    with _library_index_lock:
+        _library_index.clear()
+
+
+def find_library_file(file_id: str) -> dict | None:
+    """Look a file id up in the shared library index."""
+    return library_index().get(str(file_id))
+
+
 def _list_section_files(section: str, force_refresh: bool = False) -> list[dict]:
     """List the requested section from each enabled source concurrently."""
+    if force_refresh:
+        _reset_library_index()
     if section not in SECTION_FOLDERS:
         raise APIError(status_code=400, detail=f"Unknown section '{section}'", code="section_unknown")
 
@@ -108,7 +168,17 @@ def _list_section_files(section: str, force_refresh: bool = False) -> list[dict]
         with ThreadPoolExecutor(max_workers=2, thread_name_prefix="library-source") as pool:
             google_future = pool.submit(_list_google_section_files, section, force_refresh)
             drime_future = pool.submit(drime_service.list_section_files, section, force_refresh)
-            return google_future.result() + drime_future.result()
+            # Each source is independent, so one failing must not empty the
+            # library. Drime is the optional second source: when it has a bad day
+            # (429/5xx are mapped to RuntimeError in drime_service), Google's
+            # results are still perfectly good. Before this, `google + drime`
+            # raised and every section answered 502 for every user.
+            google_files, google_error = _settle(google_future, "Google Drive")
+            drime_files, drime_error = _settle(drime_future, "Drime")
+            if google_error and drime_error:
+                # Nothing usable from either source: this is a genuine outage.
+                raise google_error
+            return google_files + drime_files
 
     if settings.drive_root_folder_id:
         return _list_google_section_files(section, force_refresh)
@@ -160,7 +230,12 @@ def list_papers(
     `X-Total-Count` reports the combined-source result count after filters and
     before pagination, for showing an accurate total while pages load lazily.
     """
-    limit_request(request, "drive-papers", identifier=str(current_user.id), limit=240, window=60, ip_limit=2000)
+    # Account-keyed only: the deployment has no trustworthy client IP (uvicorn
+    # does not trust X-Forwarded-For from Koyeb's mesh), so an "IP" bucket is one
+    # global bucket shared by every student. A 2000/min global ceiling let ~9
+    # accounts throttle the whole school's listing; per-account keys make the
+    # limit apply to the account that caused it.
+    limit_request(request, "drive-papers", identifier=str(current_user.id), limit=240, window=60, ip_limit=0)
     _require_root()
     try:
         files = _list_section_files(section)  # section-scoped, warm caches are fast
@@ -182,7 +257,26 @@ def list_papers(
     # Keep real, server-side zero-result search terms for the admin upload
     # queue. Store no account identity or token; the query is bounded.
     if q and q.strip():
-        db.add(SearchLog(q=q.strip()[:300], results=total_count, section=section))
+        # One *insert* per request is fine; the write amplification was that the
+        # same query was stored again on every poll. Search boxes fire per
+        # keystroke (debounced 300ms client-side), so "bio" -> "biol" -> ... put
+        # a dozen near-identical rows in the table per typed word, and D1's free
+        # tier allows 100k writes/day. Keep the first sighting of a query and
+        # bump a counter on repeats: distinct queries all survive, repeats cost
+        # one cheap UPDATE, and the admin "zero-result searches" ranking still
+        # sees real terms.
+        query = q.strip()[:300]
+        existing = (
+            db.query(SearchLog)
+            .filter(SearchLog.q == query, SearchLog.section == section, SearchLog.results == total_count)
+            .order_by(SearchLog.id.desc())
+            .first()
+        )
+        if existing is not None:
+            existing.count = (existing.count or 1) + 1
+            existing.at = datetime.now(timezone.utc)
+        else:
+            db.add(SearchLog(q=query, results=total_count, section=section, count=1))
         db.commit()
     response.headers["X-Total-Count"] = str(total_count)
     pdf_files = pdf_files[offset:offset + limit]
@@ -204,7 +298,7 @@ def list_categories(
     current_user: User = Depends(get_current_user),
 ):
     """Return the sorted immediate-parent folder names in a section."""
-    limit_request(request, "drive-categories", identifier=str(current_user.id), limit=240, window=60, ip_limit=2000)
+    limit_request(request, "drive-categories", identifier=str(current_user.id), limit=240, window=60, ip_limit=0)
     _require_root()
     try:
         files = _list_section_files(section)
@@ -248,7 +342,7 @@ def get_download_url(
     The database atomically evaluates the matching daily/TTL count and inserts
     only while the category remains below its configured limit.
     """
-    limit_request(request, "drive-download", limit=30, window=60, ip_limit=2000, identifier=str(current_user.id))
+    limit_request(request, "drive-download", limit=30, window=60, ip_limit=0, identifier=str(current_user.id))
     _require_root()
     quota_category = SECTION_QUOTA_CATEGORY.get(section)
     if quota_category is None:
@@ -346,6 +440,7 @@ def get_download_url(
 @router.post("/confirm/{download_id}")
 def confirm_download(
     download_id: int,
+    request: Request,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -355,6 +450,8 @@ def confirm_download(
     the reservation from POST /drive/download as confirmed so it counts
     permanently toward today's quota. Safe to call more than once.
     """
+    # A stolen token should not be able to write rows as fast as it likes.
+    limit_request(request, "drive-confirm", identifier=str(current_user.id), limit=120, window=60, ip_limit=0)
     log = (
         db.query(DownloadLog)
         .filter(DownloadLog.id == download_id, DownloadLog.user_id == current_user.id)

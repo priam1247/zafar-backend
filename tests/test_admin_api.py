@@ -2,6 +2,7 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 import struct
 import time
 from datetime import datetime, timezone
@@ -310,7 +311,16 @@ def test_noninteractive_cli_reenrolls_owner_for_hosted_console(client, db_sessio
     assert owner.role == "owner"
     assert owner.admin_totp_enabled is True
     secret = decrypt_totp_secret(owner.admin_totp_secret)
-    assert secret in output
+    # M-16: the seed must never reach stdout, which hosted consoles and CI retain.
+    assert secret not in output
+    assert "Enrollment written to:" in output
+    enrollment_path = output.split("Enrollment written to:", 1)[1].split()[0]
+    assert os.path.exists(enrollment_path)
+    assert oct(os.stat(enrollment_path).st_mode & 0o777) == "0o600"
+    with open(enrollment_path) as stream:
+        written = stream.read()
+    assert secret in written
+    os.unlink(enrollment_path)
     assert db.query(AdminAuditLog).filter_by(action="admin.totp_enroll", target=str(owner_id)).count() == 1
     db.close()
 
@@ -337,13 +347,20 @@ def test_owner_login_requires_fresh_non_reused_totp(client, db_session):
     assert replay.headers["x-error-code"] == "admin_totp_required"
 
 
-def test_owner_export_uses_expiring_signed_link_and_sanitizes_csv(client, db_session):
+def test_owner_export_uses_expiring_signed_link_and_sanitizes_csv(client, db_session, monkeypatch):
+    # Export links must be HTTPS (they carry every user's PII), so the origin is
+    # configuration rather than whatever scheme the peer happened to use.
+    from config import settings
+    monkeypatch.setattr(settings, "public_base_url", "https://api.example.test")
+
     owner_id, _ = _make_user(db_session, email="owner-export@gmail.com", role="owner", totp=True)
     _make_user(db_session, email='=HYPERLINK("bad")@gmail.com')
     headers = auth_headers(_token(owner_id, db_session, mfa=True))
     created = client.post("/admin/export/users", json={}, headers=headers)
     assert created.status_code == 200
-    data = urlsplit(created.json()["url"])
+    raw_url = created.json()["url"]
+    assert raw_url.startswith("https://api.example.test/"), raw_url
+    data = urlsplit(raw_url)
     exported = client.get(data.path + "?" + data.query)
     assert exported.status_code == 200
     assert exported.headers["content-type"].startswith("text/csv")
@@ -384,3 +401,152 @@ def test_ops_omits_metrics_without_a_configured_real_source(client, db_session):
     assert isinstance(data["errors_today"], int)
     assert "storage" not in data
     assert "backups" not in data
+
+
+def test_repeated_searches_are_collapsed_not_re_inserted(
+    client, db_session, fake_drive_tree, verified_user_token,
+):
+    """M-2: a per-keystroke search box must not cost one INSERT per poll."""
+    from models import SearchLog
+
+    for _ in range(5):
+        response = client.get(
+            "/drive/papers?section=papers&q=missing+biology+2031",
+            headers=auth_headers(verified_user_token),
+        )
+        assert response.status_code == 200
+
+    db = db_session()
+    rows = db.query(SearchLog).filter_by(q="missing biology 2031").all()
+    assert len(rows) == 1, "repeat searches must update the existing row"
+    assert rows[0].count == 5
+    db.close()
+
+    owner_id, _ = _make_user(db_session, email="owner-repeat@gmail.com", role="owner", totp=True)
+    body = client.get("/admin/overview", headers=auth_headers(_token(owner_id, db_session, mfa=True))).json()
+    # The admin view still ranks the term, with the collapsed repeat count.
+    assert body["zero_result_searches"] == [{"q": "missing biology 2031", "count": 5}]
+
+
+def test_delete_guard_is_atomic_across_real_connections(tmp_path):
+    """M-13: `with_for_update()` is a no-op on SQLite, so the *statement* must
+    carry the guard. Two connections race to delete each other; one must lose.
+
+    Uses a file-backed SQLite database because the in-memory test engine uses a
+    StaticPool — one shared connection — which would serialise the two writers
+    and make any implementation look safe.
+    """
+    import threading
+
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import Session
+
+    import models
+    from routers.admin import _owner_guard
+
+    engine = create_engine(f"sqlite:///{tmp_path/'owners.db'}", connect_args={"timeout": 30})
+    models.Base.metadata.create_all(bind=engine)
+    with Session(engine) as setup:
+        setup.add_all([
+            models.User(email="owner-a@gmail.com", username="a", name="A",
+                        hashed_password="x", is_verified=True, role="owner", suspended=False),
+            models.User(email="owner-b@gmail.com", username="b", name="B",
+                        hashed_password="x", is_verified=True, role="owner", suspended=False),
+        ])
+        setup.commit()
+        ids = [row.id for row in setup.query(models.User).order_by(models.User.id)]
+
+    delete_sql = text(f"DELETE FROM users WHERE id = :id AND {_owner_guard(':guard')}")
+    results: list[int] = []
+    barrier = threading.Barrier(2)
+
+    def remove(victim):
+        with Session(engine) as session:
+            barrier.wait()
+            deleted = session.execute(delete_sql, {"id": victim, "guard": 1}).rowcount
+            session.commit()
+            results.append(int(deleted))
+
+    threads = [threading.Thread(target=remove, args=(i,)) for i in ids]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    with Session(engine) as check:
+        survivors = check.query(models.User).filter_by(role="owner", suspended=False).count()
+    engine.dispose()
+    assert survivors == 1, f"guard allowed zero active owners: deleted={results}"
+    assert sorted(results) == [0, 1]
+
+
+def test_export_links_are_not_signed_with_the_download_worker_key(client, db_session, monkeypatch):
+    """L-22: the download Worker must not be able to mint admin PII exports."""
+    import hashlib
+    import hmac
+    from urllib.parse import parse_qs, urlsplit
+
+    from config import settings
+
+    monkeypatch.setattr(settings, "public_base_url", "https://api.example.test")
+    owner_id, _ = _make_user(db_session, email="owner-sig@gmail.com", role="owner", totp=True)
+    token = _token(owner_id, db_session, mfa=True)
+    response = client.post("/admin/export/users", headers=auth_headers(token))
+    assert response.status_code == 200, response.text
+    issued = response.json()
+    query = parse_qs(urlsplit(issued["url"]).query)
+
+    # Re-sign the very same claim with the secret the Worker holds.
+    worker_key = settings.download_signing_secret.encode()
+    message = f"admin-export-v1:users:{query['exp'][0]}:{query['nonce'][0]}".encode()
+    worker_sig = hmac.new(worker_key, message, hashlib.sha256).hexdigest()
+    assert worker_sig != query["sig"][0]
+
+    forged = client.get(
+        "/admin/export-download",
+        params={"kind": "users", "exp": query["exp"][0], "nonce": query["nonce"][0], "sig": worker_sig},
+    )
+    assert forged.status_code == 403
+    assert forged.headers["x-error-code"] == "admin_export_invalid"
+
+
+def test_activity_sampling_does_not_write_on_every_request(client, db_session, fake_drive_tree, verified_user_token, monkeypatch):
+    """M-10: `last_active_at` must not cost a D1 write per user per minute.
+
+    100 active students x 1 write/minute was up to 144k rows/day against a
+    100k/day free-tier limit, before any download or signup was counted.
+    """
+    from datetime import timedelta
+
+    import rate_limit
+    from models import User
+
+    monkeypatch.setattr(rate_limit, "enforce_rate_limit", lambda *a, **k: None)
+
+    db = db_session()
+    user = db.query(User).filter_by(email="student@gmail.com").one()
+    user.last_active_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+    db.commit()
+    marker = user.last_active_at
+    db.close()
+
+    for _ in range(3):
+        assert client.get("/drive/papers?section=papers", headers=auth_headers(verified_user_token)).status_code == 200
+
+    db = db_session()
+    user = db.query(User).filter_by(email="student@gmail.com").one()
+    # 5 minutes of activity is inside the sampling window: no write.
+    assert user.last_active_at == marker
+    db.close()
+
+    # Past the window it does record, so "last seen" stays meaningful.
+    db = db_session()
+    user = db.query(User).filter_by(email="student@gmail.com").one()
+    user.last_active_at = datetime.now(timezone.utc) - timedelta(minutes=45)
+    db.commit()
+    db.close()
+    client.get("/drive/papers?section=papers", headers=auth_headers(verified_user_token))
+    db = db_session()
+    user = db.query(User).filter_by(email="student@gmail.com").one()
+    assert (datetime.now(timezone.utc).replace(tzinfo=None) - user.last_active_at.replace(tzinfo=None)).total_seconds() < 120
+    db.close()

@@ -13,7 +13,7 @@ from errors import APIError
 from models import AdminReport, AdminRequest, User
 from rate_limit import limit_request
 from routers.admin import _iso
-from routers.drive import SECTION_FOLDERS, _list_section_files
+from routers.drive import find_library_file
 
 router = APIRouter(tags=["student submissions"])
 Section = Literal["papers", "primary", "books", "notes", "marking-keys"]
@@ -95,18 +95,17 @@ def submit_request(
 
 
 def _find_live_file(file_id: str) -> dict | None:
+    # One lookup in the shared library index. This used to walk all five
+    # sections across both sources for every report -- ten listings to answer
+    # "does this id exist?" (M-15).
     try:
-        for section in SECTION_FOLDERS:
-            for item in _list_section_files(section):
-                if str(item.get("id", "")) == file_id:
-                    return item
+        return find_library_file(file_id)
     except Exception as exc:
         raise APIError(
             503,
             "The library could not validate this file report",
             "report_validation_unavailable",
         ) from exc
-    return None
 
 
 @router.post("/reports", status_code=status.HTTP_201_CREATED)

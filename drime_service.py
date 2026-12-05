@@ -229,11 +229,13 @@ def _build_section_files(root_id: str, section: str) -> list[dict[str, Any]]:
         for file in collected:
             path = " / ".join(file.get("drime_path", ()))
             is_marking_key = bool(_MARKING_PATH.search(path))
-            if section == "marking-keys":
-                if not is_marking_key:
-                    continue
-            elif is_marking_key:
+            if section == "marking-keys" and not is_marking_key:
                 continue
+            # NOTE: a marking-key-looking path is *not* excluded from Papers.
+            # It used to be, so a folder named "Biology 2023 Mark Scheme
+            # Practice" made its ordinary papers vanish from Papers entirely —
+            # a folder name silently deleting library content. The regex is now
+            # only an extra signal for what to include under Marking Keys.
 
             file_hash = file["drime_hash"]
             if file_hash not in seen_hashes:

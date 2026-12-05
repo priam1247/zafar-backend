@@ -1,8 +1,11 @@
+import logging
 from typing import Any
 from urllib.parse import urlsplit
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+logger = logging.getLogger(__name__)
 
 
 class Settings(BaseSettings):
@@ -12,7 +15,14 @@ class Settings(BaseSettings):
     # loudly, not silently fall back to a committed value everyone can read.
     jwt_secret_key: str
     jwt_algorithm: str = "HS256"
-    jwt_expire_minutes: int = 10080  # 7 days
+    # 12 hours, not 7 days. A bearer token is valid until it expires and cannot
+    # be withdrawn individually; the frontend keeps the session alive by calling
+    # POST /auth/refresh while the app is open, so a real session renews itself
+    # without a week-long credential sitting in localStorage on a shared lab PC.
+    jwt_expire_minutes: int = 720
+    # A token may be renewed only during its last third of its life, so a leaked
+    # token cannot be refreshed into a permanently fresh one.
+    jwt_refresh_after_minutes: int = 480
 
     # "d1" = Cloudflare D1, sqlite:///path/to/file.db = local SQLite, or Postgres.
     database_url: str = "sqlite:///./zafar.db"
@@ -53,9 +63,23 @@ class Settings(BaseSettings):
     drime_notes_folder_names: str = "Notes"
     drime_marking_keys_folder_names: str = "Marking Keys,Marking Schemes"
 
+    # Absolute, public HTTPS origin this API is reached at, e.g.
+    # https://bloody-brigitta-ahzafar-de9b1709.koyeb.app. Used to build links the
+    # browser must follow (admin CSV exports). Left blank, the app falls back to
+    # request.base_url — which behind Koyeb's mesh resolves to *http*, because
+    # uvicorn only honours X-Forwarded-Proto from a peer in FORWARDED_ALLOW_IPS.
+    public_base_url: str = ""
+
     download_proxy_base_url: str = ""
     download_signing_secret: str = ""
     download_link_ttl_seconds: int = 300
+
+    # Admin CSV export links are signed with their own key, derived from
+    # JWT_SECRET_KEY when not set explicitly. Reusing DOWNLOAD_SIGNING_SECRET
+    # (the previous behaviour) meant the download Worker held the same key that
+    # mints admin export URLs — one key, two very different powers.
+    export_signing_secret: str = ""
+    export_link_ttl_seconds: int = 300
     drive_cache_ttl_seconds: int = 21600  # 6 hours
 
     smtp_host: str = "smtp.gmail.com"
@@ -119,7 +143,16 @@ class Settings(BaseSettings):
             if values.get(field) is None or not str(values.get(field)).strip()
         ]
         if missing:
-            raise ValueError("Missing required settings: " + ", ".join(missing))
+            # Names go to the server log for the operator; the exception text
+            # stays generic so it can never be echoed to a caller. (This message
+            # is raised while the process starts, but a caught-and-serialised
+            # Settings error is a real path in some deployments.)
+            logger.error(
+                "Missing required settings: %s", ", ".join(sorted(missing))
+            )
+            raise ValueError(
+                "The service is misconfigured: required settings are not set"
+            )
         return values
 
 
