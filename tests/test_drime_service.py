@@ -165,3 +165,75 @@ def test_google_and_drime_section_scans_run_in_parallel(monkeypatch):
 
     result = drive_router._list_section_files("papers")
     assert {item["id"] for item in result} == {"google-file", "drime-file"}
+
+
+def test_drime_prefers_a_human_title_over_the_storage_slug(monkeypatch):
+    """BeDrive can put the storage slug in `name` and the title in display_name.
+
+    That is what put `1Bp DN-1Bp DN` next to properly titled books on the shelf.
+    """
+    import drime_service
+    from config import settings
+
+    monkeypatch.setattr(settings, "drime_api_key", "test-key")
+
+    entries = {
+        "1016158780": [
+            {"id": "10", "name": "Books", "is_folder": True},
+        ],
+        "10": [
+            {"name": "1Bp DN-1Bp DN", "display_name": "Agriculture Form 3.pdf",
+             "hash": "h1", "mime": "application/pdf", "file_size": 10},
+            {"name": "1dBRC5-1dBRC5", "original_name": "Biology Form 4.pdf",
+             "hash": "h2", "mime": "application/pdf", "file_size": 10},
+            {"name": "Chemistry Form 2.pdf", "hash": "h3",
+             "mime": "application/pdf", "file_size": 10},
+        ],
+    }
+
+    def fake_get(url, headers=None, params=None, timeout=None):
+        return SimpleNamespace(
+            status_code=200,
+            json=lambda: {"data": entries.get(str(params["folderId"]), [])},
+        )
+
+    monkeypatch.setattr(drime_service.requests, "get", fake_get)
+    names = {item["name"] for item in drime_service.list_section_files("books")}
+    drime_service.clear_cache()
+    assert names == {"Agriculture Form 3.pdf", "Biology Form 4.pdf", "Chemistry Form 2.pdf"}
+
+
+def test_drime_files_directly_in_a_section_root_have_no_category(monkeypatch):
+    """A file at the section root belongs to no subfolder, exactly like Google.
+
+    `category = "Books"` put the section's own name into the filter chips; the
+    frontend strips it as redundant and badges those rows "General" instead.
+    """
+    import drime_service
+    from config import settings
+
+    monkeypatch.setattr(settings, "drime_api_key", "test-key")
+    entries = {
+        "1016158780": [{"id": "10", "name": "Books", "is_folder": True}],
+        "10": [
+            {"name": "Loose Book.pdf", "hash": "root-hash",
+             "mime": "application/pdf", "file_size": 10},
+            {"id": "11", "name": "Form 1", "is_folder": True},
+        ],
+        "11": [
+            {"name": "Filed Book.pdf", "hash": "nested-hash",
+             "mime": "application/pdf", "file_size": 10},
+        ],
+    }
+
+    def fake_get(url, headers=None, params=None, timeout=None):
+        return SimpleNamespace(
+            status_code=200,
+            json=lambda: {"data": entries.get(str(params["folderId"]), [])},
+        )
+
+    monkeypatch.setattr(drime_service.requests, "get", fake_get)
+    by_hash = {item["drime_hash"]: item for item in drime_service.list_section_files("books")}
+    drime_service.clear_cache()
+    assert by_hash["root-hash"]["category"] is None
+    assert by_hash["nested-hash"]["category"] == "Form 1"

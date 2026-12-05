@@ -512,3 +512,90 @@ def test_expired_drive_tree_is_served_while_it_refreshes(monkeypatch):
     # Exactly one extra walk, no matter how many requests hit the stale window.
     time.sleep(0.1)
     assert calls["n"] == 2
+
+
+def _shelf_fixture(monkeypatch, names):
+    import routers.drive as drive_router
+
+    docs = [
+        {"id": f"doc-{index}", "name": name, "mimeType": "application/pdf",
+         "category": "Class", "size": str(100 + index)}
+        for index, name in enumerate(names)
+    ]
+    monkeypatch.setattr(drive_router, "_list_section_files", lambda *_a, **_k: docs)
+    return docs
+
+
+def test_papers_are_sorted_before_pagination(client, verified_user_token, monkeypatch):
+    """Sorting must happen before the offset slice, not after it.
+
+    With ~1,000-file shelves the server used to slice an unordered list, so page
+    1 could serve hash-named files while A-Z titles were still unserved further
+    down. Ordering is now server-side and stable across pages.
+    """
+    # Deliberately unsorted, with the hash names and years mixed in early.
+    _shelf_fixture(monkeypatch, [
+        "1Bp DN-1Bp DN.pdf",
+        "2020 MSCE Maths P1.pdf",
+        "Biology Notes.pdf",
+        "algebra form 2.pdf",
+        "15a9d4-15a9d4.pdf",
+        "Chemistry Paper 2.pdf",
+    ])
+    headers = auth_headers(verified_user_token)
+
+    page = client.get("/drive/papers?section=papers&limit=100", headers=headers)
+    assert page.status_code == 200
+    names = [item["name"] for item in page.json()]
+    # Letters A-Z first (case-insensitive, natural), then digit/hash names.
+    assert names[:3] == ["algebra form 2.pdf", "Biology Notes.pdf", "Chemistry Paper 2.pdf"]
+    # Among digit-leading names, order is natural/numeric (1 < 15 < 2020) --
+    # the same comparison the frontend's localeCompare(numeric) makes.
+    assert names[3:] == ["1Bp DN-1Bp DN.pdf", "15a9d4-15a9d4.pdf", "2020 MSCE Maths P1.pdf"]
+    assert page.headers["x-total-count"] == "6"
+
+    # Paging through one item at a time yields exactly the same order.
+    paged = []
+    for offset in range(6):
+        batch = client.get(
+            f"/drive/papers?section=papers&limit=1&offset={offset}", headers=headers
+        ).json()
+        paged.extend(item["name"] for item in batch)
+    assert paged == names
+
+
+def test_papers_natural_order_treats_digit_runs_as_numbers(client, verified_user_token, monkeypatch):
+    """`Paper 2` must come before `Paper 10`, matching the frontend comparator."""
+    _shelf_fixture(monkeypatch, [
+        "Paper 10.pdf", "Paper 1.pdf", "Paper 2.pdf", "paper 3.pdf",
+    ])
+    names = [
+        item["name"]
+        for item in client.get(
+            "/drive/papers?section=papers&limit=100", headers=auth_headers(verified_user_token)
+        ).json()
+    ]
+    assert names == ["Paper 1.pdf", "Paper 2.pdf", "paper 3.pdf", "Paper 10.pdf"]
+
+
+def test_papers_name_desc_keeps_letters_first(client, verified_user_token, monkeypatch):
+    """Descending reverses the titles but hash names stay last, like the client."""
+    _shelf_fixture(monkeypatch, [
+        "Alpha.pdf", "Bravo.pdf", "1hash-1hash.pdf", "Charlie.pdf",
+    ])
+    names = [
+        item["name"]
+        for item in client.get(
+            "/drive/papers?section=papers&sort=name-desc&limit=100",
+            headers=auth_headers(verified_user_token),
+        ).json()
+    ]
+    assert names == ["Charlie.pdf", "Bravo.pdf", "Alpha.pdf", "1hash-1hash.pdf"]
+
+
+def test_papers_sort_param_is_validated(client, verified_user_token, monkeypatch):
+    _shelf_fixture(monkeypatch, ["A.pdf"])
+    response = client.get(
+        "/drive/papers?section=papers&sort=bogus", headers=auth_headers(verified_user_token)
+    )
+    assert response.status_code == 422

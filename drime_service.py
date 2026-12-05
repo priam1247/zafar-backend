@@ -137,13 +137,22 @@ def _is_folder(entry: dict[str, Any]) -> bool:
     )
 
 
-def _normalise_file(entry: dict[str, Any], category: str) -> dict[str, Any] | None:
+def _normalise_file(entry: dict[str, Any], category: str | None) -> dict[str, Any] | None:
     file_hash = entry.get("hash") or entry.get("file_hash") or entry.get("download_hash")
     if not isinstance(file_hash, str) or not file_hash:
         logger.warning("Skipping Drime file entry without a download hash")
         return None
 
-    name = entry.get("name") or entry.get("file_name")
+    # Prefer a human title. BeDrive/Laravel responses can carry the storage
+    # slug in `name`/`file_name` ("1Bp DN-1Bp DN", "1dBRC5-1dBRC5") with the real
+    # title in `display_name`/`original_name`, which is what surfaced hash names
+    # next to properly titled files on the Books shelf.
+    name = (
+        entry.get("display_name")
+        or entry.get("original_name")
+        or entry.get("name")
+        or entry.get("file_name")
+    )
     if not isinstance(name, str) or not name.strip():
         return None
     name = name.strip()
@@ -189,7 +198,15 @@ def _walk(folder_id: str, folder_name: str, path: tuple[str, ...], depth: int, o
             if child_id is not None:
                 _walk(str(child_id), name, (*path, name), depth + 1, output)
         else:
-            normalized = _normalise_file(entry, path[-1] if path else folder_name)
+            # `path` is the chain of folders from the section root down to this
+            # file's parent. Length 1 means the file sits directly in the section
+            # root ("Books", "MANEB"), so it has no *sub*folder to name -- the
+            # same thing drive_service._walk(root_id, None, 0) does for Google.
+            # Previously this used `path[-1] or folder_name`, which labelled
+            # root-level files with the section name itself; the frontend then
+            # suppressed it as redundant and badged them "General".
+            parent = path[-1] if len(path) > 1 else None
+            normalized = _normalise_file(entry, parent)
             if normalized:
                 normalized["drime_path"] = path
                 output.append(normalized)
