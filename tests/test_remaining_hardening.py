@@ -172,8 +172,43 @@ def test_drive_health_returns_counts_not_names_or_ids(client, verified_user_toke
     ])
     response = client.get("/drive/health", headers=auth_headers(verified_user_token))
     assert response.status_code == 200
-    assert response.json() == {"connected": True, "top_level_items_count": 2, "folders_count": 1}
-    assert "hidden-folder-id" not in response.text and "Sensitive Name" not in response.text
+    body = response.json()
+    assert body["connected"] is True
+    assert body["top_level_items_count"] == 2
+    assert body["folders_count"] == 1
+    # No Drive-sourced name or ID is ever echoed -- only the five section names
+    # this code defines itself ("Sensitive Name" is a folder in the Drive tree).
+    assert "hidden-folder-id" not in response.text
+    assert "Sensitive Name" not in response.text
+    assert "hidden-file-id" not in response.text and "Private File" not in response.text
+    # Every expected section is missing here, so the operator gets a list of names.
+    assert body["sections_expected"] == 5
+    assert set(body["missing_sections"]) == {"Past Papers", "Primary", "Books", "Notes", "Marking Keys"}
+
+
+def test_drive_health_names_only_the_sections_that_are_actually_missing(
+    client, verified_user_token, monkeypatch
+):
+    """After a root swap, a silently-empty library must look like a misconfiguration.
+
+    Changing DRIVE_ROOT_FOLDER_ID to an unshared or wrong folder lists fine and
+    then resolves every section to nothing, which is indistinguishable from an
+    empty library. Naming the missing sections makes the cause obvious.
+    """
+    import routers.drive as drive_router
+
+    monkeypatch.setattr(drive_router, "list_children", lambda _root: [
+        {"id": "id-pp", "name": "Past Papers", "mimeType": "application/vnd.google-apps.folder"},
+        {"id": "id-bk", "name": "books", "mimeType": "application/vnd.google-apps.folder"},
+        {"id": "id-x", "name": "Something Private", "mimeType": "application/vnd.google-apps.folder"},
+    ])
+    body = client.get("/drive/health", headers=auth_headers(verified_user_token)).json()
+    # Case-insensitive match, exactly like find_child_folder.
+    assert "Books" not in body["missing_sections"]
+    assert "Past Papers" not in body["missing_sections"]
+    assert set(body["missing_sections"]) == {"Primary", "Notes", "Marking Keys"}
+    assert body["sections_found"] == 2
+    assert "Something Private" not in str(body)
 
 
 def test_user_out_does_not_expose_internal_username(client, verified_user_token):

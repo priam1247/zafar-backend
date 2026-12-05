@@ -201,7 +201,27 @@ def drive_health(current_user: User = Depends(get_current_user)):
         logger.exception("Drive listing failed")
         raise APIError(status_code=502, detail="The library could not be reached.", code="drive_unreachable")
     folders = sum(1 for child in children if child.get("mimeType") == "application/vnd.google-apps.folder")
-    return {"connected": True, "top_level_items_count": len(children), "folders_count": folders}
+    # Name *which* expected sections are missing, not just how many folders exist.
+    # Changing DRIVE_ROOT_FOLDER_ID used to fail silently: a wrong or unshared root
+    # lists fine and then every section resolves to nothing, which looks like an
+    # empty library rather than a misconfiguration. Names only, never IDs.
+    present_names = {
+        str(child.get("name") or "").strip().casefold()
+        for child in children
+        if child.get("mimeType") == "application/vnd.google-apps.folder"
+    }
+    missing = [
+        folder_name for folder_name in SECTION_FOLDERS.values()
+        if folder_name.strip().casefold() not in present_names
+    ]
+    return {
+        "connected": True,
+        "top_level_items_count": len(children),
+        "folders_count": folders,
+        "sections_found": len(SECTION_FOLDERS) - len(missing),
+        "sections_expected": len(SECTION_FOLDERS),
+        "missing_sections": missing,
+    }
 
 
 @router.get("/papers", response_model=list[PaperOut])

@@ -36,9 +36,11 @@ class Settings(BaseSettings):
     # OAuth web client ID used to validate Google Identity Services ID tokens.
     # Empty disables Google sign-in until configured in the deployment environment.
     google_client_id: str = ""
-    # Established Zafar Materials (Sorted) Drive folder. Override with
-    # DRIVE_ROOT_FOLDER_ID only when the library root is intentionally changed.
-    drive_root_folder_id: str = "1SWv792HexEVx7tHaSBIZvgxKwgb6-lp4"
+    # The library root. This folder ("troy website") must be shared with the
+    # service account in GOOGLE_SERVICE_ACCOUNT_JSON as at least Viewer, or every
+    # section resolves to nothing. Sections are found by exact name beneath it:
+    # Past Papers, Primary, Books, Notes, Marking Keys.
+    drive_root_folder_id: str = "1sldWsn1yN-bwKKh8jjfoPyk8kYqxhPeF"
 
     daily_paper_limit: int = 10
     daily_book_limit: int = 3
