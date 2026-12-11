@@ -132,6 +132,68 @@ function isHtmlResponse(response) {
   return contentType.split(";", 1)[0].trim().toLowerCase() === "text/html";
 }
 
+/**
+ * Spend the allowance for this ticket, exactly once.
+ *
+ * The proxy is the only party that knows a transfer actually started, so the
+ * claim lives here rather than in the browser: browsers open speculative
+ * connections and abandon most of them, so charging at ticket time billed
+ * students for downloads that never happened. A repeated claim (resumed range,
+ * retry, second connection) is free -- the backend answers `charged: false`.
+ *
+ * Returns null when the claim is allowed, or an error Response to send instead.
+ */
+async function claimTicket(env, url, request) {
+  const ticket = url.searchParams.get("ticket");
+  if (!ticket) return null; // Legacy ticket minted before claims existed.
+  if (!env.CLAIM_URL) {
+    console.error("CLAIM_URL is not configured; cannot spend a download allowance");
+    return errorResponse("Download service unavailable", 503);
+  }
+
+  // One claim per ticket per isolate lifetime. After this, only the backend
+  // decides -- and it is idempotent, so even a lost cache entry is harmless.
+  const cacheKey = `claim:${ticket}`;
+  const cache = globalThis.caches?.default;
+  if (cache) {
+    const seen = await cache.match(cacheKey);
+    if (seen) return null;
+  }
+
+  let response;
+  try {
+    response = await fetch(`${env.CLAIM_URL.replace(/\/$/, "")}/drive/claim/${encodeURIComponent(ticket)}`, {
+      method: "POST",
+      headers: { Accept: "application/json" },
+    });
+  } catch (error) {
+    console.error("claim request failed", error instanceof Error ? error.name : "unknown error");
+    return errorResponse("The download could not be started. Please try again.", 502);
+  }
+
+  if (response.status === 429) {
+    return new Response(
+      JSON.stringify({ detail: "Daily download limit reached" }),
+      {
+        status: 429,
+        headers: {
+          "Content-Type": "application/json",
+          "Retry-After": response.headers.get("Retry-After") || "3600",
+        },
+      },
+    );
+  }
+  if (!response.ok) {
+    console.error(`claim returned ${response.status}`);
+    return errorResponse("The download could not be started. Please try again.", 502);
+  }
+
+  if (cache) {
+    await cache.put(cacheKey, new Response("1", { headers: { "Cache-Control": "max-age=2592000" } }));
+  }
+  return null;
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -171,6 +233,9 @@ export default {
     if (!(await verifySignature(env.DL_SECRET, source, fileId, expiry, signature))) {
       return withCors(errorResponse("Invalid signature", 403), request, env);
     }
+
+    const claimFailure = await claimTicket(env, url, request);
+    if (claimFailure) return withCors(claimFailure, request, env);
 
     const upstreamHeaders = new Headers();
     if (source === "drime") {

@@ -10,14 +10,19 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 import drime_service
-from auth import get_current_user, make_signed_download_url
+from auth import (
+    get_current_user,
+    make_claim_token,
+    make_signed_download_url,
+    read_claim_token as _read_claim_token,
+)
 from config import settings
 from database import get_db
 from drive_service import find_child_folder, list_children, list_files_recursive
 from errors import APIError
 from models import DownloadLog, SearchLog, User
 from routers.auth import _quota_out
-from schemas import DownloadUrlOut, PaperOut
+from schemas import ClaimOut, DownloadUrlOut, PaperOut
 from site_settings import category_limit
 
 router = APIRouter(prefix="/drive", tags=["drive"])
@@ -404,19 +409,16 @@ def get_download_url(
     db: Session = Depends(get_db),
 ):
     """
-    The ONLY way to get a download URL. Enforces quota server-side, logs
-    the download as unconfirmed, and returns a signed URL that dies after
-    settings.download_link_ttl_seconds — so links can't be shared or
-    reused to bypass the quota. The frontend must call
-    POST /drive/confirm/{download_id} once the bytes actually arrive
-    (see content.js) — until then the row only counts toward quota for
-    as long as the link could still be in flight (see
-    _count_today_by_category), so a failed download doesn't permanently
-    cost the user a slot.
+    The ONLY way to get a download URL, and the ONE place a daily allowance is
+    spent. Returns a signed, resumable URL plus the ticket id the browser quotes
+    back in `X-Download-Ticket` when it actually starts downloading bytes.
 
-    Quota enforcement and reservation are one conditional INSERT statement.
-    The database atomically evaluates the matching daily/TTL count and inserts
-    only while the category remains below its configured limit.
+    A ticket alone costs nothing: nothing is charged until the downloader asks
+    for a byte range through the proxy (see claim_download_ticket below). That
+    is deliberate — browsers open several speculative connections per download
+    and silently give up on most of them, so charging at ticket time billed
+    students for transfers that never happened. It also means a retry, a
+    reconnect, or a resumed transfer costs the user nothing extra.
     """
     _require_root()
     quota_category = SECTION_QUOTA_CATEGORY.get(section)
@@ -439,65 +441,21 @@ def get_download_url(
     if meta is None:
         raise APIError(status_code=404, detail="File not found in this section", code="file_missing")
 
-    limit = category_limit(db, quota_category)
+    # A ticket is free: it only proves the file exists and the caller may ask
+    # for it. The allowance is spent when bytes are actually requested
+    # (claim_download_ticket), which is what makes retries and resumed transfers
+    # cost a student nothing.
     user_id = current_user.id
-    now = datetime.now(timezone.utc)
-    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    cutoff = now - timedelta(seconds=settings.download_link_ttl_seconds)
-    # Close the authentication/read transaction before SQLite begins its
-    # statement-level conditional write; D1 commit is a no-op between requests.
-    db.commit()
-    inserted = db.execute(
-        text(
-            """
-            INSERT INTO download_logs
-                (user_id, file_id, file_name, category, downloaded_at, confirmed)
-            SELECT :uid, :fid, :name, :cat, :now, 0
-            WHERE (
-                SELECT COUNT(*) FROM download_logs
-                WHERE user_id = :uid AND category = :cat
-                  AND downloaded_at >= :midnight
-                  AND (confirmed = TRUE OR downloaded_at >= :cutoff)
-            ) < :limit
-            RETURNING id
-            """
-        ),
-        {
-            "uid": user_id,
-            "fid": file_id,
-            "name": meta["name"],
-            "cat": quota_category,
-            "now": now,
-            "midnight": midnight,
-            "cutoff": cutoff,
-            "limit": limit,
-        },
+    download = DownloadLog(
+        user_id=user_id,
+        file_id=file_id,
+        file_name=meta["name"],
+        category=quota_category,
+        confirmed=False,
     )
-    # `RETURNING id` is the only portable way to learn the new row's id, and it
-    # is supported by SQLite 3.35+, D1 and Postgres. cursor.lastrowid returns None
-    # on psycopg2/Postgres (the dialect sets postfetch_lastrowid = False), which
-    # used to make this endpoint answer download_id=null — the client then had no
-    # id to confirm with, so every download silently left the quota once the link
-    # TTL passed and the daily limit was freely bypassable.
-    #
-    # The conditional INSERT either inserts exactly one row (RETURNING hands back
-    # its id) or inserts nothing at all, so "no id" is precisely "the limit was
-    # already reached". Do NOT branch on `rowcount` to double-check: sqlite3 — and
-    # therefore the D1 driver, which relays Cloudflare's meta.changes — can report
-    # 0 for a *successful* INSERT ... RETURNING. Trusting the returned row keeps
-    # the decision identical on SQLite, D1 and Postgres.
-    # See tests/test_d1_download_flow.py.
-    download_id = inserted.scalar_one_or_none()
-    if download_id is None:
-        tomorrow = midnight + timedelta(days=1)
-        retry_after = max(1, int((tomorrow - datetime.now(timezone.utc)).total_seconds()))
-        raise APIError(
-            status_code=429,
-            detail="Daily download limit reached",
-            code="limit_reached",
-            headers={"Retry-After": str(retry_after)},
-        )
+    db.add(download)
     db.commit()
+    download_id = download.id
 
     name = meta["name"] if meta["name"].lower().endswith(".pdf") else meta["name"] + ".pdf"
     return DownloadUrlOut(
@@ -506,10 +464,97 @@ def get_download_url(
             meta.get("drime_hash", file_id),
             name,
             source=meta.get("source", "google"),
+            ticket=make_claim_token(download_id, user_id, quota_category),
         ),
         expires_in=settings.download_link_ttl_seconds,
         quota=_quota_out(db, user_id),
     )
+
+
+@router.post("/claim/{download_token}", response_model=ClaimOut)
+def claim_download_ticket(
+    download_token: str,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+):
+    """
+    Spend one allowance unit for a download that is actually starting.
+
+    Called by the download proxy (not the browser) the first time a byte range
+    is requested for a ticket, so the cost is charged exactly once per file per
+    day no matter how many connections, retries or resumed ranges follow.
+
+    Unauthenticated by cookie: the token is an HMAC over (ticket, user, expiry)
+    minted by /drive/download, so holding it *is* the authorisation, and it
+    authorises nothing except this one claim. Idempotent — claiming the same
+    ticket again returns 200 with the same ticket id.
+    """
+    payload = _read_claim_token(download_token)
+    if payload is None:
+        raise APIError(status_code=403, detail="Invalid download token", code="claim_invalid")
+    download_id, user_id, ticket_category = payload
+
+    log = db.query(DownloadLog).filter(DownloadLog.id == download_id).first()
+    if log is None or log.user_id != user_id:
+        raise APIError(status_code=403, detail="Invalid download token", code="claim_invalid")
+
+    # Already paid for: retries and resumed ranges cost nothing.
+    if log.confirmed:
+        return ClaimOut(download_id=download_id, charged=False, quota=None)
+
+    quota_category = log.category or ticket_category
+    limit = category_limit(db, quota_category)
+    now = datetime.now(timezone.utc)
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    db.commit()
+
+    # Conditional charge: mark this ticket confirmed only while today's
+    # confirmed count for its shelf is still below the allowance. One statement,
+    # so two parallel range requests cannot both fill the last slot. As with the
+    # old reservation, `RETURNING id` decides the outcome -- never rowcount.
+    charged = db.execute(
+        text(
+            """
+            UPDATE download_logs
+            SET confirmed = TRUE
+            WHERE id = :did
+              AND confirmed = FALSE
+              AND (
+                SELECT COUNT(*) FROM download_logs
+                WHERE user_id = :uid AND category = :cat
+                  AND downloaded_at >= :midnight
+                  AND confirmed = TRUE
+              ) < :limit
+            RETURNING id
+            """
+        ),
+        {
+            "did": download_id,
+            "uid": user_id,
+            "cat": quota_category,
+            "midnight": midnight,
+            "limit": limit,
+        },
+    ).scalar_one_or_none()
+
+    if charged is None:
+        # Either another request already confirmed it, or the allowance is gone.
+        db.commit()
+        fresh = db.query(DownloadLog).filter(DownloadLog.id == download_id).first()
+        if fresh is not None and fresh.confirmed:
+            return ClaimOut(download_id=download_id, charged=False, quota=None)
+        tomorrow = midnight + timedelta(days=1)
+        retry_after = max(1, int((tomorrow - now).total_seconds()))
+        raise APIError(
+            status_code=429,
+            detail="Daily download limit reached",
+            code="limit_reached",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    db.commit()
+    return ClaimOut(download_id=download_id, charged=True, quota=_quota_out(db, user_id))
 
 
 @router.post("/confirm/{download_id}")

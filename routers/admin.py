@@ -206,7 +206,6 @@ def overview(
     today = now.replace(hour=0, minute=0, second=0, microsecond=0)
     start = today - timedelta(days=days - 1)
     end = today + timedelta(days=1)
-    cutoff = now - timedelta(seconds=settings.download_link_ttl_seconds)
 
     # Aggregate in SQL, not Python: the previous version selected every matching
     # ORM object for the window and bucketed them in a loop, so one page load
@@ -232,10 +231,12 @@ def overview(
         DownloadLog.downloaded_at, DownloadLog.confirmed.is_(True),
         DownloadLog.downloaded_at >= start, DownloadLog.downloaded_at < end,
     )
+    # A ticket that was never claimed: the student asked for the file but no byte
+    # range was ever requested. This is the number to watch for the download
+    # funnel -- it is what a 90-second client timeout used to produce in bulk.
     failed_by_day = _daily_counts(
         DownloadLog.downloaded_at, DownloadLog.confirmed.is_(False),
         DownloadLog.downloaded_at >= start, DownloadLog.downloaded_at < end,
-        DownloadLog.downloaded_at < cutoff,
     )
     daily = {}
     for offset in range(days):

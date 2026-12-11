@@ -9,7 +9,7 @@ from google.auth.exceptions import GoogleAuthError
 from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token as google_id_token
 from jose import jwt
-from sqlalchemy import func, or_, text
+from sqlalchemy import func, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -179,27 +179,19 @@ def _count_today_by_category(db: Session, user_id: int) -> dict[str, int]:
     """
     All section quota counts in one indexed query.
 
-    A row counts toward quota if it's confirmed (the bytes actually
-    arrived — see POST /drive/confirm), OR if it's unconfirmed but still
-    within the signed link's TTL (still possibly in flight — give it the
-    benefit of the doubt). Once that window passes with no confirmation,
-    the row stops counting on its own — no cleanup job needed — so a
-    failed or abandoned download doesn't permanently burn the user's
-    daily allowance.
+    Only *confirmed* rows count. Confirmation happens in exactly one place —
+    POST /drive/claim, called by the download proxy the first time a byte range
+    is requested — so the allowance tracks files that actually started
+    downloading, never tickets, retries or resumed ranges. An abandoned attempt
+    therefore costs nothing, with no cleanup job and no waiting.
     """
     today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-    still_pending_cutoff = datetime.now(timezone.utc) - timedelta(
-        seconds=settings.download_link_ttl_seconds
-    )
     rows = (
         db.query(DownloadLog.category, func.count(DownloadLog.id))
         .filter(
             DownloadLog.user_id == user_id,
             DownloadLog.downloaded_at >= today_start,
-            or_(
-                DownloadLog.confirmed.is_(True),
-                DownloadLog.downloaded_at >= still_pending_cutoff,
-            ),
+            DownloadLog.confirmed.is_(True),
         )
         .group_by(DownloadLog.category)
         .all()

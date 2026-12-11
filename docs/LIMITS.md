@@ -25,15 +25,25 @@ add one without changing this file and the policy guard in
   No row inserted = limit already reached = `429 limit_reached`.
 - Reset: midnight UTC, surfaced to users as 02:00 Malawi time.
 
-### A failed download holds a slot for 5 minutes
+### A unit is spent when bytes start moving, never on a ticket
 
-A reservation row stops counting toward the allowance once
-`download_link_ttl_seconds` (300s) passes without `POST /drive/confirm`. So a
-failed attempt costs the user a slot for five minutes, not for the day.
+`POST /drive/download/{file_id}` mints a signed URL and a ticket id but charges
+nothing. The allowance is spent by `POST /drive/claim/{token}`, which the
+download proxy calls on the first byte range. Consequences:
 
-This matters: at a 30% success rate, the effective Books allowance is under one
-book. Fixes for download reliability do more for users than raising these
-numbers.
+- **Retrying is free.** An attempt that fails before transferring a byte costs
+  nothing, so a broken file cannot eat a Books allowance.
+- **Resuming is free.** A dropped connection re-requests the next byte range with
+  the same URL; the claim is idempotent and answers `charged: false`.
+- **Nothing is held "pending".** There is no five-minute window during which a
+  failed attempt blocks the shelf.
+- **Re-downloading a file the same day costs a second unit.** The claim is keyed
+  to the ticket, not the file.
+
+Previously a ticket *was* the charge, held for `download_link_ttl_seconds` and
+released if unconfirmed. At a 30% success rate that made the effective Books
+allowance under one book, and told students to come back tomorrow when the slot
+would actually have cleared in five minutes.
 
 ## 2. Login limiter
 
@@ -67,13 +77,22 @@ Not caps, but they bound how large a file can succeed:
 
 | Where | Value | Effect |
 | --- | --- | --- |
-| Frontend `FILE_TIMEOUT_MS` | 90 s | The whole file must arrive in 90 s. At ~300 kbps that is roughly 3 MB. |
-| `download_link_ttl_seconds` | 300 s | Signed URL dies after 5 minutes. |
+| `download_link_ttl_seconds` | 86 400 s (24 h) | The signed URL is also the **resume handle**: a dropped transfer re-requests the next byte range with the same URL. A 5-minute lifetime made an interrupted 20 MB textbook unrecoverable. |
 | `export_link_ttl_seconds` | 300 s | Signed CSV export URL lifetime. |
+
+There is no longer a client-side file timeout. The old 90-second
+`fetch().blob()` ceiling capped successful files at roughly 3 MB on a weak
+connection; the browser's own downloader now streams to disk, has no JS timer and
+resumes after an interruption.
 
 ## History
 
-An earlier revision carried 17 request caps, including a 30/min budget on
+An earlier revision charged the allowance when a ticket was minted, held it for
+five minutes if the download never confirmed, and capped a whole file transfer at
+90 seconds in the browser. Together those turned ordinary mobile flakiness into
+"out of downloads for today".
+
+An earlier revision also carried 17 request caps, including a 30/min budget on
 `/drive/download` and a 120/min budget on `/drive/confirm`. All were removed on
 2026-12-05 at the owner's direction: the app exists to serve downloads, and a cap
 that only ever fires on a legitimate retry storm is a bug. The `drive-*` caps

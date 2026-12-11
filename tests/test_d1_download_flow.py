@@ -180,21 +180,30 @@ def test_d1_quota_counts_a_confirmed_download(d1_client, d1_headers, monkeypatch
 
 
 def test_d1_limit_reached_is_429_not_500(d1_client, d1_headers, monkeypatch):
-    """When the conditional INSERT reserves nothing, RETURNING yields no row.
+    """When the conditional UPDATE charges nothing, RETURNING yields no row.
 
     This is the branch that an earlier rowcount-based version got wrong: under
-    D1 rowcount is 0 for *successful* inserts too, so the two cases are only
+    D1 rowcount is 0 for *successful* writes too, so the two cases are only
     distinguishable by whether a row came back.
     """
+    from urllib.parse import unquote
+
     client, _token, _transport = d1_client
     _stub_library(monkeypatch)
+
+    def claim(ticket):
+        token = unquote(ticket["url"].split("ticket=")[1].split("&")[0])
+        return client.post(f"/drive/claim/{token}", headers=d1_headers)
 
     # conftest sets DAILY_PAPER_LIMIT=3.
     for _ in range(3):
         res = client.post("/drive/download/file-1?section=papers", headers=d1_headers)
         assert res.status_code == 200, res.text
+        assert claim(res.json()).status_code == 200, res.text
 
-    exhausted = client.post("/drive/download/file-1?section=papers", headers=d1_headers)
+    ticket = client.post("/drive/download/file-1?section=papers", headers=d1_headers)
+    assert ticket.status_code == 200, ticket.text
+    exhausted = claim(ticket.json())
     assert exhausted.status_code == 429
     assert exhausted.headers["X-Error-Code"] == "limit_reached"
     assert "Retry-After" in exhausted.headers

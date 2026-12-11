@@ -1,4 +1,4 @@
-from conftest import auth_headers
+from conftest import auth_headers, claim_ticket
 
 
 def test_list_papers_requires_auth(client, fake_drive_tree):
@@ -20,17 +20,23 @@ def test_list_papers_omits_download_url(client, fake_drive_tree, verified_user_t
 
 
 def test_download_enforces_quota(client, fake_drive_tree, verified_user_token, db_session):
-    """DAILY_PAPER_LIMIT is set to 3 in tests/conftest.py."""
+    """DAILY_PAPER_LIMIT is set to 3 in tests/conftest.py.
+
+    The allowance is spent at *claim* time (first byte range), not at ticket
+    time, so three tickets all succeed and the fourth claim is the one blocked.
+    """
     headers = auth_headers(verified_user_token)
 
     for _ in range(3):
         resp = client.post("/drive/download/file-1?section=papers", headers=headers)
         assert resp.status_code == 200
         assert "url" in resp.json()
+        assert claim_ticket(client, resp.json(), headers).status_code == 200
 
-    # 4th request for the same category should be blocked.
+    # A fourth ticket is still free to mint -- claiming it is what fails.
     resp = client.post("/drive/download/file-1?section=papers", headers=headers)
-    assert resp.status_code == 429
+    assert resp.status_code == 200
+    assert claim_ticket(client, resp.json(), headers).status_code == 429
 
 
 def test_completed_download_reduces_quota_on_ticket_and_refresh(client, fake_drive_tree, verified_user_token):
@@ -42,12 +48,14 @@ def test_completed_download_reduces_quota_on_ticket_and_refresh(client, fake_dri
 
     ticket = client.post("/drive/download/file-1?section=papers", headers=headers)
     assert ticket.status_code == 200
-    ticket_quota = ticket.json()["quota"]
-    assert ticket_quota["papers_downloaded_today"] == 1
-    assert ticket_quota["papers_left"] == ticket_quota["papers_limit"] - 1
+    # A ticket alone costs nothing.
+    assert ticket.json()["quota"]["papers_downloaded_today"] == 0
 
-    confirmed = client.post(f"/drive/confirm/{ticket.json()['download_id']}", headers=headers)
-    assert confirmed.status_code == 200
+    claimed = claim_ticket(client, ticket.json(), headers)
+    assert claimed.status_code == 200
+    claimed_quota = claimed.json()["quota"]
+    assert claimed_quota["papers_downloaded_today"] == 1
+    assert claimed_quota["papers_left"] == claimed_quota["papers_limit"] - 1
     refreshed_response = client.get("/auth/quota", headers=headers)
     assert refreshed_response.headers["cache-control"] == "no-store"
     refreshed = refreshed_response.json()
@@ -77,8 +85,9 @@ def test_book_and_paper_quotas_are_independent(client, fake_drive_tree, verified
 
     resp = client.post("/drive/download/file-1?section=papers", headers=headers)
     assert resp.status_code == 200
-    assert resp.json()["quota"]["papers_downloaded_today"] == 1
-    assert resp.json()["quota"]["books_downloaded_today"] == 0
+    claimed = claim_ticket(client, resp.json(), headers).json()
+    assert claimed["quota"]["papers_downloaded_today"] == 1
+    assert claimed["quota"]["books_downloaded_today"] == 0
 
 
 def test_make_signed_download_url_is_verifiable(monkeypatch):
@@ -189,7 +198,10 @@ def test_each_section_has_an_independent_daily_quota(client, fake_drive_tree, ve
         for _ in range(limit):
             response = client.post(f"/drive/download/file-1?section={section}", headers=headers)
             assert response.status_code == 200, (section, response.text)
-        blocked = client.post(f"/drive/download/file-1?section={section}", headers=headers)
+            assert claim_ticket(client, response.json(), headers).status_code == 200, section
+        ticket = client.post(f"/drive/download/file-1?section={section}", headers=headers)
+        assert ticket.status_code == 200, (section, ticket.text)
+        blocked = claim_ticket(client, ticket.json(), headers)
         assert blocked.status_code == 429
         assert blocked.headers["retry-after"]
 
@@ -248,4 +260,84 @@ def test_a_note_cannot_be_downloaded_as_a_paper(client, monkeypatch, verified_us
 
     response = client.post("/drive/download/file-1?section=papers", headers=headers)
     assert response.status_code == 200
-    assert response.json()["quota"]["papers_downloaded_today"] == 1
+    claimed = claim_ticket(client, response.json(), headers).json()
+    assert claimed["quota"]["papers_downloaded_today"] == 1
+
+
+def test_a_ticket_alone_never_spends_the_allowance(client, fake_drive_tree, verified_user_token):
+    """Minting 20 tickets must leave the daily allowance untouched.
+
+    Browsers open speculative connections and abandon most of them. Charging at
+    ticket time billed students for transfers that never happened -- the reason
+    retrying a broken file used up a Books allowance.
+    """
+    headers = auth_headers(verified_user_token)
+    for _ in range(20):
+        ticket = client.post("/drive/download/file-1?section=books", headers=headers)
+        assert ticket.status_code == 200
+
+    quota = client.get("/auth/quota", headers=headers).json()
+    assert quota["books_downloaded_today"] == 0
+    assert quota["books_left"] == quota["books_limit"]
+
+
+def test_resumed_ranges_and_retries_are_free(client, fake_drive_tree, verified_user_token):
+    """Claiming the same ticket again costs nothing and never 429s.
+
+    A dropped connection resumes with the same signed URL, so the proxy claims
+    the same ticket again. That must be idempotent: the student already paid.
+    """
+    headers = auth_headers(verified_user_token)
+    ticket = client.post("/drive/download/file-1?section=books", headers=headers).json()
+
+    first = claim_ticket(client, ticket, headers)
+    assert first.status_code == 200
+    assert first.json()["charged"] is True
+    assert first.json()["quota"]["books_downloaded_today"] == 1
+
+    for _ in range(10):
+        again = claim_ticket(client, ticket, headers)
+        assert again.status_code == 200
+        assert again.json()["charged"] is False
+
+    quota = client.get("/auth/quota", headers=headers).json()
+    assert quota["books_downloaded_today"] == 1
+
+
+def test_abandoned_downloads_cost_nothing_without_waiting(client, fake_drive_tree, verified_user_token):
+    """A ticket that is never claimed is free immediately, not after five minutes.
+
+    The old model held a reservation for `download_link_ttl_seconds`, so a failed
+    attempt blocked the shelf for five minutes and the message said "tomorrow".
+    """
+    headers = auth_headers(verified_user_token)
+    for _ in range(2):  # DAILY_BOOK_LIMIT is 2 in tests/conftest.py
+        ticket = client.post("/drive/download/file-1?section=books", headers=headers).json()
+        assert claim_ticket(client, ticket, headers).status_code == 200
+
+    # Allowance is spent, so a new claim fails ...
+    blocked = client.post("/drive/download/file-1?section=books", headers=headers).json()
+    assert claim_ticket(client, blocked, headers).status_code == 429
+
+    # ... but the shelf is not "pending" anywhere: the count is exactly the two
+    # that actually downloaded.
+    quota = client.get("/auth/quota", headers=headers).json()
+    assert quota["books_downloaded_today"] == 2
+
+
+def test_a_claim_token_cannot_be_forged_or_moved_between_tickets(
+    client, fake_drive_tree, verified_user_token
+):
+    """The claim token is an HMAC over (ticket, user, expiry)."""
+    headers = auth_headers(verified_user_token)
+    ticket = client.post("/drive/download/file-1?section=papers", headers=headers).json()
+    token = ticket["url"].split("ticket=")[1].split("&")[0]
+
+    from urllib.parse import unquote
+
+    forged = unquote(token)[:-4] + "AAAA"
+    assert client.post(f"/drive/claim/{forged}", headers=headers).status_code == 403
+    assert client.post("/drive/claim/not-a-token", headers=headers).status_code == 403
+
+    # The genuine token still works, and only for its own ticket.
+    assert claim_ticket(client, ticket, headers).status_code == 200

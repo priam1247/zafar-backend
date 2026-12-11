@@ -13,7 +13,12 @@ from starlette.requests import Request
 def test_six_simultaneous_downloads_cannot_exceed_quota(
     client, fake_drive_tree, verified_user_token, monkeypatch, tmp_path
 ):
-    """The conditional INSERT atomically reserves exactly the remaining slots."""
+    """Parallel claims cannot exceed the allowance, and a ticket is free.
+
+    Tickets are minted without spending anything (browsers open speculative
+    connections that are often abandoned), so the race is now on claim: exactly
+    `limit` of these six simultaneous claims may succeed.
+    """
     import main
     import models
     from database import get_db
@@ -56,17 +61,43 @@ def test_six_simultaneous_downloads_cannot_exceed_quota(
     main.app.dependency_overrides[get_db] = override_db
     headers = auth_headers(verified_user_token)
 
-    def download(_):
-        return client.post("/drive/download/file-1?section=papers", headers=headers).status_code
+    tickets = [
+        client.post("/drive/download/file-1?section=papers", headers=headers).json()
+        for _ in range(6)
+    ]
+    # Six tickets, all free: a ticket on its own spends nothing.
+    with SessionLocal() as db:
+        confirmed_now = (
+            db.query(models.DownloadLog)
+            .filter_by(user_id=claims["uid"], confirmed=True)
+            .count()
+        )
+    assert confirmed_now == 0
+
+    def claim(ticket):
+        from urllib.parse import unquote
+
+        token = unquote(ticket["url"].split("ticket=")[1].split("&")[0])
+        return client.post(f"/drive/claim/{token}", headers=headers).status_code
 
     with ThreadPoolExecutor(max_workers=6) as pool:
-        statuses = list(pool.map(download, range(6)))
+        statuses = list(pool.map(claim, tickets))
 
     assert statuses.count(200) == 3
     assert statuses.count(429) == 3
     with SessionLocal() as db:
-        rows = db.query(models.DownloadLog).filter_by(user_id=claims["uid"], category="paper").count()
-    assert rows == 3
+        charged = (
+            db.query(models.DownloadLog)
+            .filter_by(user_id=claims["uid"], category="paper", confirmed=True)
+            .count()
+        )
+        tickets_total = (
+            db.query(models.DownloadLog)
+            .filter_by(user_id=claims["uid"], category="paper")
+            .count()
+        )
+    assert charged == 3
+    assert tickets_total == 6
     engine.dispose()
 
 
