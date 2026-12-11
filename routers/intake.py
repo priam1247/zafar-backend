@@ -11,7 +11,6 @@ import database
 from auth import get_current_user
 from errors import APIError
 from models import AdminReport, AdminRequest, User
-from rate_limit import limit_request
 from routers.admin import _iso
 from routers.drive import find_library_file
 
@@ -73,7 +72,6 @@ def submit_request(
     db: Session = Depends(database.get_db),
 ):
     """Let a signed-in student request library material for a section."""
-    limit_request(request, "student-request", str(actor.id), limit=3, window=600, ip_limit=0)
     row = AdminRequest(
         email=_actor_email(actor),
         section=payload.section,
@@ -116,7 +114,6 @@ def submit_report(
     db: Session = Depends(database.get_db),
 ):
     """Report a real library file; file names come from the library, not input."""
-    limit_request(request, "student-report", str(actor.id), limit=5, window=600, ip_limit=0)
     item = _find_live_file(payload.file_id)
     if item is None:
         raise APIError(404, "The reported file is not in the current library", "report_file_missing")

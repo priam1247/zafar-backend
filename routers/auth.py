@@ -243,7 +243,6 @@ def register(request: Request, payload: UserRegister, db: Session = Depends(get_
     # Account-keyed only, like every other auth route: Malawian schools put a
     # whole classroom behind one NAT, so an IP bucket would lock out a class to
     # slow down one person. See tests/test_shared_ip_auth_limits.py.
-    limit_request(request, "auth-register", email, limit=5, window=3600, ip_limit=0)
 
     sent = {"message": "Code sent to your Gmail", "email": email}
     # Always hash: the password only costs ~50ms, and skipping the work for
@@ -337,7 +336,6 @@ MAX_VERIFY_ATTEMPTS = 5
 @router.post("/verify")
 def verify(request: Request, payload: VerifyCode, db: Session = Depends(get_db)):
     email = canonical_email(str(payload.email))
-    limit_request(request, "auth-verify", email, limit=20, window=600, ip_limit=0)
     user = db.query(User).filter(User.email == email).first()
     if not user:
         raise APIError(status_code=404, detail="Account not found", code="account_missing")
@@ -386,7 +384,6 @@ def verify(request: Request, payload: VerifyCode, db: Session = Depends(get_db))
 @router.post("/resend")
 def resend(request: Request, payload: ResendCode, db: Session = Depends(get_db)):
     email = canonical_email(str(payload.email))
-    limit_request(request, "auth-resend", email, limit=5, window=3600, ip_limit=0)
     user = db.query(User).filter(User.email == email).first()
     if not user or user.is_verified:
         raise APIError(status_code=400, detail="Cannot resend a code for this account", code="resend_unavailable")
@@ -515,7 +512,6 @@ def login_with_google(
     email = canonical_email(email)
 
     # Rate-limit by the verified account identity, not the shared public IP.
-    limit_request(request, "auth-google", email, limit=10, window=60, ip_limit=0)
 
     user = db.query(User).filter(User.email == email).first()
     if user is None:
@@ -580,7 +576,6 @@ def logout(
     also makes a leaked token on a shared lab machine useless. Returning 200 for
     an already-invalidated token would be a lie, so this needs a live one.
     """
-    limit_request(request, "auth-logout", identifier=str(current_user.id), limit=10, window=3600, ip_limit=0)
     current_user.tokens_valid_from = datetime.now(timezone.utc)
     db.commit()
     return {"message": "Signed out on all devices"}
@@ -601,7 +596,6 @@ def refresh(
     alive indefinitely by refreshing it forever, and a stale tab that wakes up
     after the expiry gets a clean 401 and asks for a password.
     """
-    limit_request(request, "auth-refresh", identifier=str(current_user.id), limit=30, window=3600, ip_limit=0)
     del db  # the token's uid is enough; get_current_user already re-read the row
     age = token_age_seconds(token)
     if age is None or age < settings.jwt_refresh_after_minutes * 60:
@@ -637,7 +631,6 @@ def update_name(
     dashboard greeting otherwise falls back to "Student" for (see
     home.js's one-time prompt).
     """
-    limit_request(request, "auth-name", identifier=str(current_user.id), limit=10, window=3600, ip_limit=0)
     current_user.name = payload.name.strip()
     db.commit()
     db.refresh(current_user)
@@ -660,7 +653,6 @@ def forgot_password(
     An email only actually goes out if the account exists and is verified.
     """
     email = canonical_email(str(payload.email))
-    limit_request(request, "auth-forgot", email, limit=5, window=3600, ip_limit=0)
     user = db.query(User).filter(User.email == email).first()
     if user and user.is_verified:
         code = _new_code()
@@ -679,7 +671,6 @@ def forgot_password(
 @router.post("/reset-password")
 def reset_password(request: Request, payload: ResetPassword, db: Session = Depends(get_db)):
     email = canonical_email(str(payload.email))
-    limit_request(request, "auth-reset", email, limit=20, window=600, ip_limit=0)
     user = db.query(User).filter(User.email == email).first()
     # Same "Incorrect or expired code" message whether the account doesn't
     # exist, no reset was ever requested, the code's wrong, or it expired —

@@ -63,7 +63,8 @@ daily buckets, top downloaded files, and logged zero-result searches.
   authenticated account, never the request body. Requests accept a supported
   section, title, and optional note. Reports accept a file ID, reason, and
   optional note; the file ID must exist in the live library and its name is
-  resolved server-side. Submissions are rate-limited by account, not shared IP.
+  resolved server-side. Submissions carry no rate limit: the only request caps in
+  this service are the four daily download allowances and `POST /auth/login`.
   The current frontend displays/resolves these queues but does not yet expose
   student intake forms. Example bodies are `{"section":"primary","title":"Standard 8 science","note":"Term two"}` and
   `{"file_id":"<catalogue-id>","reason":"broken download","note":"Optional details"}`.
@@ -85,7 +86,8 @@ daily buckets, top downloaded files, and logged zero-result searches.
   and recorded API 5xx counts. It omits storage quota/usage and backups because
   no trustworthy provider/backup inventory is configured in this service.
 
-Every admin request is rate-limited by admin account, not shared IP. Mutations
+Admin routes carry no rate limit; the daily download allowances and the login
+limiter are the only caps in the service (see `docs/LIMITS.md`). Mutations
 write their audit record in the same SQL transaction on Postgres/SQLite. On D1,
 admin writes use the D1 atomic batch API explicitly; ordinary SQLAlchemy session
 commits are not assumed to be transactional there.

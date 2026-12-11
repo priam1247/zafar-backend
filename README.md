@@ -77,6 +77,8 @@ See [`.env.example`](.env.example) for the complete environment reference.
 - The folder contract (the five section names the app looks up, how categories and
   filter chips are derived, and the current tree with folder IDs) is documented in
   [`docs/DRIVE_STRUCTURE.md`](docs/DRIVE_STRUCTURE.md).
+- Every limit in the service is listed in [`docs/LIMITS.md`](docs/LIMITS.md):
+  four daily download allowances plus one login limiter, nothing else.
 - `POST /drive/refresh` is intentionally not exposed to ordinary users.
 - Auth and Drive responses use `Cache-Control: no-store`. All API responses add
   basic browser security headers. API errors preserve their string `detail` and
