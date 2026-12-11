@@ -74,7 +74,11 @@ class Settings(BaseSettings):
 
     download_proxy_base_url: str = ""
     download_signing_secret: str = ""
-    download_link_ttl_seconds: int = 300
+    # Long on purpose. The signed URL is also the *resume* handle: a student whose
+    # connection drops mid-file asks for the next byte range with the same URL.
+    # A 5-minute lifetime made an interrupted 20MB textbook unrecoverable, which
+    # is the single biggest cause of failed downloads on mobile networks.
+    download_link_ttl_seconds: int = 86_400
 
     # Admin CSV export links are signed with their own key, derived from
     # JWT_SECRET_KEY when not set explicitly. Reusing DOWNLOAD_SIGNING_SECRET

@@ -124,7 +124,15 @@ class PaperOut(BaseModel):
 
 
 class DownloadUrlOut(BaseModel):
-    download_id: int  # pass back to POST /drive/confirm/{download_id} once bytes arrive
+    download_id: int  # quoted back by the proxy in X-Download-Ticket
     url: str
     expires_in: int
     quota: QuotaOut
+
+
+class ClaimOut(BaseModel):
+    """Result of spending one allowance unit for a download that is starting."""
+
+    download_id: int
+    charged: bool      # False when this ticket was already paid for
+    quota: QuotaOut | None = None

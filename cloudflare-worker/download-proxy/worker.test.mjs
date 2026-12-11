@@ -128,3 +128,81 @@ test("Range is forwarded and 206 response headers/body pass through", async () =
     globalThis.fetch = originalFetch;
   }
 });
+
+async function signedRequestWithTicket(ticket, env2 = env) {
+  const fileId = "drive-file-123";
+  const exp = String(Math.floor(Date.now() / 1000) + 60);
+  const key = await crypto.subtle.importKey(
+    "raw", new TextEncoder().encode(env2.DL_SECRET),
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]
+  );
+  const signature = await crypto.subtle.sign(
+    "HMAC", key, new TextEncoder().encode(`google.${fileId}.${exp}`)
+  );
+  const sig = Buffer.from(signature).toString("base64url");
+  return new Request(
+    `https://worker.example.test/dl/google/${fileId}?exp=${exp}&sig=${sig}&name=paper.pdf&ticket=${ticket}`,
+    { headers: { Origin: testOrigin, Range: "bytes=0-1023" } }
+  );
+}
+
+test("the allowance is spent by the proxy, on the first byte range", async () => {
+  const calls = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url: String(url), method: options?.method });
+    if (String(url).includes("/drive/claim/")) return new Response("{}", { status: 200 });
+    return new Response("pdf-bytes", { status: 206, headers: { "Content-Type": "application/pdf" } });
+  };
+  try {
+    const workerEnv = { ...env, CLAIM_URL: "https://api.example.test" };
+    const response = await worker.fetch(await signedRequestWithTicket("tok-1"), workerEnv);
+    assert.equal(response.status, 206);
+    const claimCall = calls.find((call) => call.url.includes("/drive/claim/"));
+    assert.ok(claimCall, "the proxy must claim the ticket");
+    assert.equal(claimCall.method, "POST");
+    assert.match(claimCall.url, /\/drive\/claim\/tok-1$/);
+    // The upstream request still carries the byte range, so transfers resume.
+    assert.ok(calls.some((call) => call.url.includes("drive.google.com")));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("a spent allowance is reported as 429, not as a generic failure", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("/drive/claim/")) {
+      return new Response(JSON.stringify({ detail: "Daily download limit reached" }), {
+        status: 429,
+        headers: { "Retry-After": "4321" },
+      });
+    }
+    return new Response("should not be reached", { status: 200 });
+  };
+  try {
+    const workerEnv = { ...env, CLAIM_URL: "https://api.example.test" };
+    const response = await worker.fetch(await signedRequestWithTicket("tok-2"), workerEnv);
+    assert.equal(response.status, 429);
+    assert.equal(response.headers.get("Retry-After"), "4321");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("a ticket minted before claims existed still downloads", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url) => {
+    calls.push(String(url));
+    return new Response("pdf-bytes", { status: 200, headers: { "Content-Type": "application/pdf" } });
+  };
+  try {
+    // No `ticket` query param and no CLAIM_URL: nothing to claim.
+    const response = await worker.fetch(await signedRequest(), env);
+    assert.equal(response.status, 200);
+    assert.ok(!calls.some((url) => url.includes("/drive/claim/")));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

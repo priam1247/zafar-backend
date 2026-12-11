@@ -240,3 +240,16 @@ def owner_factory(client, db_session):
         "totp_for_step": totp_for_step,
         "current_step": lambda: int(_time.time() // 30),
     }
+
+
+def claim_ticket(client, ticket: dict, headers: dict):
+    """Spend a download ticket's allowance, exactly as the proxy does.
+
+    The ticket URL carries the claim token; the proxy quotes it back on the
+    first byte range. Tests that assert quota behaviour must claim, because a
+    ticket on its own is deliberately free.
+    """
+    from urllib.parse import unquote
+
+    token = unquote(ticket["url"].split("ticket=")[1].split("&")[0])
+    return client.post(f"/drive/claim/{token}", headers=headers)

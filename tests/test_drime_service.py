@@ -131,12 +131,20 @@ def test_primary_drime_listing_shares_papers_quota_and_signed_flow(
     )
     assert downloaded.status_code == 200
     assert "/dl/drime/primary-paper-hash?" in downloaded.json()["url"]
-    assert downloaded.json()["quota"]["papers_downloaded_today"] == 1
+    # Primary shares the Papers allowance, and a ticket alone spends nothing.
+    assert downloaded.json()["quota"]["papers_downloaded_today"] == 0
+
+    from conftest import claim_ticket
+
+    claimed = claim_ticket(client, downloaded.json(), headers)
+    assert claimed.status_code == 200
+    assert claimed.json()["quota"]["papers_downloaded_today"] == 1
 
     db = SessionLocal()
     try:
         row = db.query(DownloadLog).filter_by(file_id="drime~primary-paper-hash").one()
         assert row.category == "paper"
+        assert row.confirmed is True
     finally:
         db.close()
 

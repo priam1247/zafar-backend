@@ -1,4 +1,5 @@
 import base64
+import binascii
 import hashlib
 import hmac
 import secrets
@@ -157,8 +158,49 @@ def get_current_user(
 # Signed download URLs (verified by the download-proxy Cloudflare Worker)
 # ---------------------------------------------------------------------------
 
-def make_signed_download_url(file_id: str, file_name: str, source: str = "google") -> str:
-    """Create a short-lived, source-bound Worker URL for a library file."""
+def make_claim_token(download_id: int, user_id: int, category: str) -> str:
+    """Mint the token the download proxy quotes back in X-Download-Ticket.
+
+    Bound to one ticket, one user and one expiry, and to the same signing secret
+    as the download URL, so a token cannot be moved between tickets or accounts.
+    """
+    expires = int(time.time()) + settings.download_link_ttl_seconds
+    msg = f"claim.{download_id}.{user_id}.{category}.{expires}".encode()
+    sig = hmac.new(settings.download_signing_secret.encode(), msg, hashlib.sha256).digest()
+    token = f"{download_id}.{user_id}.{expires}." + base64.urlsafe_b64encode(sig).decode().rstrip("=")
+    # The category rides along so a claim works even if the ticket row is gone.
+    return base64.urlsafe_b64encode(f"{category}|{token}".encode()).decode().rstrip("=")
+
+
+def read_claim_token(token: str) -> tuple[int, int, str] | None:
+    """Return (download_id, user_id, category) or None if the token is not ours."""
+    try:
+        padded = token + "=" * (-len(token) % 4)
+        category, _, inner = base64.urlsafe_b64decode(padded.encode()).decode().partition("|")
+        download_id_s, user_id_s, expires_s, sig_b64 = inner.split(".", 3)
+        download_id, user_id, expires = int(download_id_s), int(user_id_s), int(expires_s)
+    except (ValueError, UnicodeDecodeError, binascii.Error):
+        return None
+    if time.time() > expires:
+        return None
+    msg = f"claim.{download_id}.{user_id}.{category}.{expires}".encode()
+    expected = base64.urlsafe_b64encode(
+        hmac.new(settings.download_signing_secret.encode(), msg, hashlib.sha256).digest()
+    ).decode().rstrip("=")
+    if not secrets.compare_digest(expected, sig_b64):
+        return None
+    return download_id, user_id, category
+
+
+def make_signed_download_url(
+    file_id: str, file_name: str, source: str = "google", ticket: str | None = None
+) -> str:
+    """Create a resumable, source-bound Worker URL for a library file.
+
+    Lifetime is `download_link_ttl_seconds`, which is deliberately long: the URL
+    is the resume handle, so a student whose connection drops two minutes in can
+    reconnect and continue from the byte they reached instead of starting over.
+    """
     if not settings.download_proxy_base_url or not settings.download_signing_secret:
         raise APIError(status_code=500, detail="Download signing is not configured", code="download_signing_unavailable")
     if source not in {"google", "drime"}:
@@ -169,4 +211,9 @@ def make_signed_download_url(file_id: str, file_name: str, source: str = "google
     sig = hmac.new(settings.download_signing_secret.encode(), msg, hashlib.sha256).digest()
     sig_b64 = base64.urlsafe_b64encode(sig).decode().rstrip("=")
     base = settings.download_proxy_base_url.rstrip("/")
-    return f"{base}/dl/{source}/{quote(file_id, safe='')}?exp={expiry}&sig={sig_b64}&name={quote(file_name)}"
+    url = f"{base}/dl/{source}/{quote(file_id, safe='')}?exp={expiry}&sig={sig_b64}&name={quote(file_name)}"
+    if ticket:
+        # The proxy quotes this back to POST /drive/claim so the allowance is
+        # spent when bytes move, not when the ticket is minted.
+        url += f"&ticket={quote(ticket, safe='')}"
+    return url
