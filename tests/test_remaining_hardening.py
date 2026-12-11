@@ -368,39 +368,21 @@ def test_papers_total_count_covers_both_sources_and_category_filters(
     assert response.headers["x-total-count"] == "2"
 
 
-def test_drive_list_routes_key_budgets_by_user_identifier(client, verified_user_token, monkeypatch):
+def test_drive_list_routes_are_not_rate_limited(client, verified_user_token, monkeypatch):
+    """Browsing the shelves must never 429.
+
+    Only the daily download allowances limit this app. List routes used to carry
+    a 240/min budget; deleting it means a fast scroller, a retry storm or a
+    shared school NAT has no ceiling to trip over at all.
+    """
     import routers.drive as drive_router
 
-    # A second account makes two requests from this same TestClient/socket.
-    client.post("/auth/register", json={"name": "Second", "email": "second-list-user@gmail.com", "password": "pass1234"})
-    from models import User
-    from database import SessionLocal
-
-    db = SessionLocal()
-    second_user = db.query(User).filter_by(email="second-list-user@gmail.com").first()
-    second_user.is_verified = True
-    db.commit()
-    db.close()
-    second_login = client.post("/auth/login", data={"email": "second-list-user@gmail.com", "password": "pass1234"})
-    second_token = second_login.json()["access_token"]
-
-    identifiers = []
-
-    def capture(_request, _scope, identifier="", **_kwargs):
-        identifiers.append(identifier)
-
-    monkeypatch.setattr(drive_router, "limit_request", capture)
     monkeypatch.setattr(drive_router, "_section_folder_id", lambda _section: "resolved-folder-id")
     monkeypatch.setattr(drive_router, "list_files_recursive", lambda *_a, **_kw: [])
-    user_tokens = [verified_user_token, second_token]
-    for token in user_tokens:
-        headers = auth_headers(token)
+    headers = auth_headers(verified_user_token)
+    for _ in range(60):
         assert client.get("/drive/papers", headers=headers).status_code == 200
         assert client.get("/drive/categories", headers=headers).status_code == 200
-
-    assert identifiers[0] != identifiers[2]
-    assert identifiers[1] != identifiers[3]
-    assert len(set(identifiers)) == 2
 
 
 def test_failed_send_refunds_the_daily_email_slot(db_session, monkeypatch):

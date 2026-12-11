@@ -254,16 +254,18 @@ def test_student_report_requires_a_real_library_file_and_uses_catalogue_name(
     assert queued.json()[0]["file_name"] == "Paper One.pdf"
 
 
-def test_student_intake_limits_are_per_account_not_shared_ip(client, db_session, verified_user_token):
+def test_student_intake_is_not_rate_limited(client, db_session, verified_user_token):
+    """Support requests carry no rate cap: only the daily download allowances do.
+
+    A 3-per-10-minutes cap here locked students out of reporting the very files
+    that were failing to download.
+    """
     headers = auth_headers(verified_user_token)
-    for index in range(3):
+    for index in range(8):
         response = client.post(
             "/requests", json={"section": "papers", "title": f"Missing paper {index}"}, headers=headers,
         )
         assert response.status_code == 201
-    limited = client.post("/requests", json={"section": "papers", "title": "One more"}, headers=headers)
-    assert limited.status_code == 429
-    assert limited.headers["x-error-code"] == "rate_limited"
 
     other_id, _ = _make_user(db_session, email="other-student-intake@gmail.com")
     other_response = client.post(

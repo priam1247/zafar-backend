@@ -16,7 +16,6 @@ from database import get_db
 from drive_service import find_child_folder, list_children, list_files_recursive
 from errors import APIError
 from models import DownloadLog, SearchLog, User
-from rate_limit import limit_request
 from routers.auth import _quota_out
 from schemas import DownloadUrlOut, PaperOut
 from site_settings import category_limit
@@ -310,7 +309,6 @@ def list_papers(
     # global bucket shared by every student. A 2000/min global ceiling let ~9
     # accounts throttle the whole school's listing; per-account keys make the
     # limit apply to the account that caused it.
-    limit_request(request, "drive-papers", identifier=str(current_user.id), limit=240, window=60, ip_limit=0)
     _require_root()
     try:
         files = _list_section_files(section)  # section-scoped, warm caches are fast
@@ -377,7 +375,6 @@ def list_categories(
     current_user: User = Depends(get_current_user),
 ):
     """Return the sorted immediate-parent folder names in a section."""
-    limit_request(request, "drive-categories", identifier=str(current_user.id), limit=240, window=60, ip_limit=0)
     _require_root()
     try:
         files = _list_section_files(section)
@@ -421,7 +418,6 @@ def get_download_url(
     The database atomically evaluates the matching daily/TTL count and inserts
     only while the category remains below its configured limit.
     """
-    limit_request(request, "drive-download", limit=30, window=60, ip_limit=0, identifier=str(current_user.id))
     _require_root()
     quota_category = SECTION_QUOTA_CATEGORY.get(section)
     if quota_category is None:
@@ -530,7 +526,6 @@ def confirm_download(
     permanently toward today's quota. Safe to call more than once.
     """
     # A stolen token should not be able to write rows as fast as it likes.
-    limit_request(request, "drive-confirm", identifier=str(current_user.id), limit=120, window=60, ip_limit=0)
     log = (
         db.query(DownloadLog)
         .filter(DownloadLog.id == download_id, DownloadLog.user_id == current_user.id)

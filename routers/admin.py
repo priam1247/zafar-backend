@@ -32,7 +32,6 @@ from models import (
     SearchLog,
     User,
 )
-from rate_limit import limit_request
 from routers.auth import _hash_code, _new_code
 from routers.drive import SECTION_FOLDERS, _list_section_files, library_index
 from site_settings import LIMIT_KEYS, effective_limits, get_admin_settings
@@ -54,7 +53,6 @@ def admin_access(*roles: str):
     allowed = set(roles)
 
     def dependency(request: Request, user: User = Depends(get_current_user)) -> User:
-        limit_request(request, "admin", user.email or str(user.id), limit=60, window=60, ip_limit=0)
         if user.role not in _ADMIN_ROLES or (allowed and user.role not in allowed):
             raise APIError(
                 status_code=status.HTTP_403_FORBIDDEN,

@@ -36,13 +36,19 @@ def test_email_account_limits_do_not_block_other_students_on_same_ip():
         raise AssertionError("the first student's own account limit should still apply")
 
 
-def test_all_auth_routes_disable_shared_ip_buckets(client, monkeypatch):
+def test_only_login_carries_a_rate_limit(client, monkeypatch):
+    """Every auth flow except login runs uncapped on purpose.
+
+    The policy for this app is: four daily download allowances, one login
+    limiter, and nothing else. Register, verify, resend, forgot and reset walk
+    the whole flow here with no bucket touched.
+    """
     import routers.auth as auth_router
 
     observed = []
 
-    def record(_request, _scope, _identifier="", **kwargs):
-        observed.append(kwargs.get("ip_limit"))
+    def record(_request, scope, _identifier="", **kwargs):
+        observed.append(scope)
 
     monkeypatch.setattr(auth_router, "limit_request", record)
 
@@ -61,10 +67,7 @@ def test_all_auth_routes_disable_shared_ip_buckets(client, monkeypatch):
     db.close()
 
     assert client.post("/auth/resend", json={"email": "shared-ip-student@gmail.com"}).status_code == 200
-    db = SessionLocal()
-    user = db.query(User).filter_by(email="shared-ip-student@gmail.com").first()
     verification_code = delivered_code(user.email)
-    db.close()
 
     assert client.post("/auth/verify", json={
         "email": "shared-ip-student@gmail.com", "code": verification_code,
@@ -76,17 +79,15 @@ def test_all_auth_routes_disable_shared_ip_buckets(client, monkeypatch):
         "email": "shared-ip-student@gmail.com",
     }).status_code == 200
 
-    db = SessionLocal()
-    user = db.query(User).filter_by(email="shared-ip-student@gmail.com").first()
     reset_code = delivered_code(user.email)
-    db.close()
     assert client.post("/auth/reset-password", json={
         "email": "shared-ip-student@gmail.com",
         "code": reset_code,
         "new_password": "student-pass-2",
     }).status_code == 200
 
-    assert observed == [0, 0, 0, 0, 0, 0]
+    # Login is the one and only guarded route.
+    assert observed == ["auth-login"]
 
 
 def test_no_route_keeps_a_shared_ip_ceiling():
@@ -111,3 +112,40 @@ def test_no_route_keeps_a_shared_ip_ceiling():
                 elif ip_match is None and "limit_request(" in line and "def " not in line:
                     offenders.append(f"{path}:{lineno}: missing ip_limit=0: {line.strip()}")
     assert not offenders, "routes with a shared-IP bucket:\n" + "\n".join(offenders)
+
+
+def test_the_only_rate_limits_in_the_codebase_are_the_ones_we_chose():
+    """Lock the policy: four daily allowances + one login limiter, nothing else.
+
+    This is a source-level guard so a future change cannot quietly reintroduce a
+    per-minute cap somewhere and call it hardening. If a limit is genuinely
+    wanted, this test failing is the prompt to come and change the policy here
+    on purpose.
+    """
+    import pathlib
+    import re
+
+    root = pathlib.Path(__file__).resolve().parent.parent
+    pattern = re.compile(r'limit_request\(\s*request,\s*"([a-z0-9-]+)"')
+    found = {}
+    for path in root.glob("routers/*.py"):
+        for scope in pattern.findall(path.read_text()):
+            found.setdefault(scope, set()).add(path.name)
+
+    assert found == {"auth-login": {"auth.py"}}
+
+    # And the four daily allowances are still the only download quota. The test
+    # env sets smaller numbers for speed, so assert the *defaults* in config.py
+    # rather than the overridden settings object.
+    import re as _re
+
+    config_source = (root / "config.py").read_text()
+    defaults = dict(
+        _re.findall(r"(daily_(?:paper|book|notes|marking_keys)_limit):\s*int\s*=\s*(\d+)", config_source)
+    )
+    assert defaults == {
+        "daily_paper_limit": "10",
+        "daily_book_limit": "3",
+        "daily_notes_limit": "3",
+        "daily_marking_keys_limit": "10",
+    }
