@@ -34,7 +34,9 @@ Also available: `GET /healthz`.
 
 ## Setup
 
-Copy this folder to the server as `/home/container/panel_downloader/`, then:
+Either upload the folder whole as `/home/container/panel_downloader/`, or put the
+files straight into `/home/container/`. **Both work** — `run.py` detects which and
+picks the right gunicorn target, and prints what it chose. Then:
 
 ```bash
 cp panel_downloader/env.example panel_downloader/.env
@@ -51,8 +53,9 @@ cp panel_downloader/env.example panel_downloader/.env
 `$` and backticks are **not** expanded, because a mangled secret would show up as
 a 403 that looks like a wrong password.
 
-**Startup Command:** `python panel_downloader/run.py` — leave it alone, and do
-not put `$SERVER_PORT` in it. If that text is not run through a shell, the literal
+**Startup Command:** `python panel_downloader/run.py` for the folder layout, or
+`python run.py` if the files are in the server root. Leave it alone afterwards,
+and do not put `$SERVER_PORT` in it. If that text is not run through a shell, the literal
 `$SERVER_PORT` reaches gunicorn and the server binds nothing; the process stays up
 and answers nothing.
 

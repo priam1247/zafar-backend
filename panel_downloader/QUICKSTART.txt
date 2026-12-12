@@ -1,33 +1,67 @@
-PANEL DOWNLOADER - what to upload and what to type
+PANEL DOWNLOADER - upload steps
 
-1. Upload this whole folder to the server, keeping the name:
-       /home/container/panel_downloader/
+The server keeps files it is given in one directory: the server root.
+Both upload styles below work. Pick whichever is easier for you.
 
-2. Create the environment file (the panel has no variables tab):
-       cp panel_downloader/env.example panel_downloader/.env
-   then edit .env and fill in STREAM_DL_SECRET, CLAIM_URL and DRIME_API_KEY.
+STYLE A - one folder (neatest)
+    server root/
+        panel_downloader/
+            service.py  wsgi.py  run.py  requirements.txt  env.example
 
-   STREAM_DL_SECRET must equal the API's DOWNLOAD_SIGNING_SECRET exactly.
-   CLAIM_URL is the API base, e.g. https://bloody-brigitta-ahzafar-de9b1709.koyeb.app
+    Startup Command:   python panel_downloader/run.py
 
-3. In the panel, set Startup Command to:
-       python panel_downloader/run.py
-   and leave Install-dependencies On.
+STYLE B - straight into the root (this is what happened last time)
+    server root/
+        service.py  wsgi.py  run.py  requirements.txt  env.example
 
-   Do NOT put $SERVER_PORT in that box: if it is not run through a shell, the
-   literal text reaches gunicorn and the server binds nothing. run.py reads the
-   port itself and prints what it decided.
+    Startup Command:   python run.py
 
-4. Start it. The console should show:
+Neither is "wrong". run.py looks at where it is and finds the rest itself, and
+prints the command it chose so the console shows which layout it found.
+
+--------------------------------------------------------------
+
+1. Upload the files, in style A or B above.
+2. Create the environment file:
+       cp env.example .env          (style B)
+       cp panel_downloader/env.example panel_downloader/.env   (style A)
+   then fill in STREAM_DL_SECRET, CLAIM_URL and DRIME_API_KEY.
+3. Set Startup Command to match your style (see above). Leave it alone after that.
+   Do NOT put $SERVER_PORT in it - see the note at the end.
+4. Start it. Expect lines like:
        [run] command : gunicorn ... --bind 0.0.0.0:2747 ...
        Listening at: http://0.0.0.0:2747
-
-5. Check it is really ready (this says which setting is missing if not):
+5. Check readiness:
        curl https://study.xsystemsdomains.xyz/healthz
-   Expected: {"status":"ok","source":"drime"}
+   {"status":"ok","source":"drime"}                  -> ready
+   {"status":"unconfigured","missing":"CLAIM_URL"}   -> that setting is blank
 
-6. Test a real download: get a download link from the website, replace the host
-   with https://study.xsystemsdomains.xyz, and open it. The link stays valid
-   because the signature covers the path and query, not the host.
+--------------------------------------------------------------
 
-Read README.md for what each failure message means.
+WHEN IT CRASHES, THE MESSAGE SAYS WHICH PROBLEM IT IS
+
+  python: can't open file '.../run.py': No such file or directory
+      The Startup Command does not match where the files landed. Style A and
+      style B above are the two possibilities.
+
+  [run] cannot start: 'gunicorn' is not installed
+      requirements.txt was not installed. Put it in the server root and set
+      "Install dependencies on startup" to On.
+
+  [run] cannot start: SERVER_PORT is ... not a number
+      The port arrived unexpanded. Remove $SERVER_PORT from the Startup Command.
+
+  gunicorn: error: ... wsgi:application  /  Failed to find application object
+      wsgi.py is not in the server root. Upload it there.
+
+  Address already in use
+      Another process is on that port. Stop the server fully, then start again.
+
+--------------------------------------------------------------
+
+WHY NOT $SERVER_PORT IN THE STARTUP COMMAND
+
+The panel does not necessarily run that box through a shell. If it does not, the
+text "$SERVER_PORT" reaches gunicorn literally, gunicorn fails to bind, and the
+server looks dead while showing almost nothing. run.py reads SERVER_PORT from the
+environment itself and passes the real number, so the command never needs it.
