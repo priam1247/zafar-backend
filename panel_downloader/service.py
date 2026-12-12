@@ -45,6 +45,12 @@ CHUNK = 64 * 1024
 CLAIM_TIMEOUT = 10.0
 UPSTREAM_TIMEOUT = 60.0
 MAX_FILE_ID = 256
+# Same shape as the browser string used by the working uploader. Drime, like most
+# file hosts, refuses the default "Python-urllib/3.x" agent.
+BROWSER_UA = (
+    "Mozilla/5.0 (Linux; Android 13; Termux) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36"
+)
 
 
 # --- configuration --------------------------------------------------------------
@@ -64,6 +70,7 @@ class Config:
     drime_api_key: str
     drime_api_base: str
     allowed_origins: str
+    drime_workspace_id: str = "0"
 
     @property
     def ready(self) -> bool:
@@ -124,6 +131,7 @@ def config_from(env: dict[str, str] | None = None, env_file: str | None = None) 
         drime_api_key=get("DRIME_API_KEY"),
         drime_api_base=get("DRIME_API_BASE", DEFAULT_DRIME_API).rstrip("/"),
         allowed_origins=get("ALLOWED_ORIGINS"),
+        drime_workspace_id=get("DRIME_WORKSPACE_ID", "0") or "0",
     )
 
 
@@ -291,9 +299,18 @@ def claim(claim_url: str, ticket: str, timeout: float = CLAIM_TIMEOUT) -> tuple[
 
 
 class UpstreamError(RuntimeError):
-    def __init__(self, message: str, status: int = 502) -> None:
+    """Upstream could not serve the file.
+
+    `status` is what the client gets. `upstream_status` and `upstream_detail` are
+    what the *server* said; they go to the log, never to the browser.
+    """
+
+    def __init__(self, message: str, status: int = 502,
+                 upstream_status: int | None = None, upstream_detail: str = "") -> None:
         super().__init__(message)
         self.status = status
+        self.upstream_status = upstream_status
+        self.upstream_detail = upstream_detail
 
 
 class Upstream:
@@ -318,31 +335,59 @@ class Upstream:
             logger.debug("upstream close failed", exc_info=True)
 
 
+def _redact(text: str, secret: str) -> str:
+    """Never let a secret reach the browser, even if the far side echoes it back."""
+    if secret and secret in text:
+        text = text.replace(secret, "[redacted]")
+    return text
+
+
 def open_drime(config: Config, file_id: str, range_header: str | None) -> Upstream:
     if not config.drime_api_key:
         raise UpstreamError("Drime is not configured on this host", 503)
 
+    # This must look like a browser request, because that is what the code that
+    # already works against Drime sends. Python's default User-Agent
+    # ("Python-urllib/3.x") is refused by this class of endpoint, and the refusal
+    # arrives as a 403 that says nothing about the key.
     headers = {
         "Authorization": f"Bearer {config.drime_api_key}",
         "Accept": "application/octet-stream, application/pdf, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "User-Agent": BROWSER_UA,
     }
     if range_header:
         headers["Range"] = range_header
-    url = f"{config.drime_api_base}/file-entries/download/{urllib.parse.quote(file_id, safe='')}"
+    url = (
+        f"{config.drime_api_base}/file-entries/download/{urllib.parse.quote(file_id, safe='')}"
+        f"?workspaceId={config.drime_workspace_id}"
+    )
     request = urllib.request.Request(url, headers=headers)
     try:
         raw = urllib.request.urlopen(request, timeout=UPSTREAM_TIMEOUT)
     except urllib.error.HTTPError as exc:
-        exc.close()
+        detail = ""
+        try:
+            body = exc.read() or b""
+            detail = body.decode("utf-8", "replace").strip()[:300]
+        except Exception:  # noqa: BLE001 - a diagnostic must never mask the error
+            detail = ""
+        finally:
+            exc.close()
+        detail = _redact(detail, config.drime_api_key)
+        logger.warning("Drime answered %s for %s: %s", exc.code, file_id, detail or "(no body)")
         if exc.code == 416:
-            raise UpstreamError("Range not satisfiable", 416) from exc
+            raise UpstreamError("Range not satisfiable", 416, exc.code, detail) from exc
         if exc.code in (401, 403):
-            raise UpstreamError("Drime rejected the API key on this host", 502) from exc
+            raise UpstreamError("Could not fetch the file from Drime", 502, exc.code, detail) from exc
         if exc.code == 404:
-            raise UpstreamError("File not found on Drime", 404) from exc
-        raise UpstreamError("Could not fetch the file from Drime", 502) from exc
+            raise UpstreamError("File not found on Drime", 404, exc.code, detail) from exc
+        if exc.code == 429:
+            raise UpstreamError("Drime is rate limiting this server", 502, exc.code, detail) from exc
+        raise UpstreamError("Could not fetch the file from Drime", 502, exc.code, detail) from exc
     except (urllib.error.URLError, OSError, ValueError) as exc:
-        raise UpstreamError("Could not reach Drime", 502) from exc
+        logger.warning("Drime unreachable for %s: %s", file_id, exc)
+        raise UpstreamError("Could not reach Drime", 502, None, str(exc)[:200]) from exc
 
     content_type = (raw.headers.get("Content-Type") or "").split(";")[0].strip().lower()
     # An HTML body here is an error page, not a PDF. Passing it through is how a
@@ -466,6 +511,10 @@ def handle_download(query: dict[str, list[str]], headers: dict[str, str], range_
     try:
         upstream = open_drime(config, file_id, range_header)
     except UpstreamError as exc:
+        # Say what the far side said, and log it. A generic message sent someone
+        # hunting through configuration when the file itself was the problem.
+        logger.warning("download %s failed: status=%s upstream=%s detail=%s",
+                       file_id, exc.status, exc.upstream_status, exc.upstream_detail or "-")
         return _error(exc.status, str(exc), config, origin)
 
     response_headers = base_headers(origin, config)
