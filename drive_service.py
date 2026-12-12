@@ -132,15 +132,27 @@ def list_files_recursive(folder_id: str, max_depth: int | None = None, force_ref
             _start_background_rebuild(folder_id, max_depth)
             return hit[1]
 
-    def _walk(fid, folder_name, depth):
-        # No depth cap. A shallow bound silently omits real material that exists
+    def _walk(fid, folder_name, depth, seen):
+        # No depth cap: a shallow bound silently omits real material that exists
         # in the Drive tree, and the only symptom is a file that is "not there".
-        # `depth` is kept for logging; the folder graph is its own bound.
-        if depth > 1 and depth > settings.drive_max_depth:
-            logger.debug("Deep Drive folder at depth %s (uncapped)", depth)
+        #
+        # What bounds the walk instead is the set of folder ids already visited.
+        # That matters because Drive *shortcuts* (mimeType
+        # application/vnd.google-apps.shortcut) can point at an ancestor, which
+        # makes the folder graph cyclic; without this the walk recurses until
+        # RecursionError, taking the whole library down. An id is visited once,
+        # so a cycle costs one repeat and a legitimate diamond (a folder linked
+        # from two places) is still listed under the first parent reached.
         for item in list_children(fid):
             if item["mimeType"] == "application/vnd.google-apps.folder":
-                _walk(item["id"], item["name"], depth + 1)
+                if item["id"] in seen:
+                    continue
+                seen.add(item["id"])
+                _walk(item["id"], item["name"], depth + 1, seen)
+            elif item["mimeType"] == "application/vnd.google-apps.shortcut":
+                # A shortcut to a PDF is not something the shelf can download;
+                # skipping prevents it appearing as a dead entry.
+                logger.debug("Skipping Drive shortcut %s under %s", item["id"], folder_name)
             else:
                 item["category"] = folder_name
                 results.append(item)
@@ -152,7 +164,7 @@ def list_files_recursive(folder_id: str, max_depth: int | None = None, force_ref
         if not force_refresh and ttl > 0 and hit and now - hit[0] < ttl:
             return hit[1]
 
-        _walk(folder_id, None, 0)
+        _walk(folder_id, None, 0, {folder_id})
         _tree_cache[folder_id] = (time.time(), results)
         return results
 
