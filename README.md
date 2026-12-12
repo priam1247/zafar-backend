@@ -33,6 +33,18 @@ The service intentionally fails during startup if any of these are blank:
 - `JWT_SECRET_KEY`
 - `DOWNLOAD_PROXY_BASE_URL`
 - `DOWNLOAD_SIGNING_SECRET` (must match the Worker `DL_SECRET`)
+
+The download Worker needs two things from this service, or downloads will not
+work at all:
+
+- **`DL_SECRET`** — the same value as `DOWNLOAD_SIGNING_SECRET` here. It signs
+  the download URL and the ticket inside it.
+- **`CLAIM_URL`** — this service's public base URL, e.g.
+  `https://<your-host>` (no trailing path). The Worker calls
+  `{CLAIM_URL}/drive/claim/{ticket}` when a download starts; that call is the
+  only place a daily allowance is spent. If it is unset the Worker answers 503
+  rather than serving files uncharged, so a missing `CLAIM_URL` is loud on
+  purpose.
 - `GOOGLE_SERVICE_ACCOUNT_JSON`
 - `SMTP_USER` and `SMTP_PASS`
 
