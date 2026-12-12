@@ -37,9 +37,9 @@ PLACEHOLDERS = {
     "python panel_downloader/run.py",
     "python3 panel_downloader/run.py",
 }
+DEFAULT_ARGS = "--workers 1 --threads 8 --timeout 0 --access-logfile -"
 DEFAULT_COMMAND = (
-    "gunicorn --workers 1 --threads 8 --timeout 0 --access-logfile - "
-    "--bind {host}:{port} panel_downloader.wsgi:application"
+    "gunicorn " + DEFAULT_ARGS + " --bind {host}:{port} {target}"
 )
 
 
@@ -67,12 +67,37 @@ def resolve_port(env=None) -> int:
     return DEFAULT_PORT
 
 
+def detect_layout(root: str | None = None) -> tuple[str, str]:
+    """Find how this folder was uploaded, and return (gunicorn target, import root).
+
+    The folder may sit at <root>/panel_downloader/, or its files may have been
+    dropped straight into <root>. Both have to work: the difference is invisible
+    until gunicorn cannot find the application, which looks like a dead server
+    rather than a layout mistake.
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    root = root or os.path.dirname(here)
+
+    if os.path.isfile(os.path.join(here, "wsgi.py")) and os.path.basename(here) == "panel_downloader":
+        return "panel_downloader.wsgi:application", root
+
+    # Files uploaded into the server root: this file's own directory holds wsgi.py.
+    if os.path.isfile(os.path.join(here, "wsgi.py")):
+        return "wsgi:application", here
+
+    # Last resort: say so, instead of starting something that cannot work.
+    raise LaunchError(
+        f"cannot find wsgi.py next to {__file__}. Upload the whole panel_downloader "
+        "folder to the server root, keeping the folder name."
+    )
+
+
 def resolve_command(env=None) -> str:
     env = os.environ if env is None else env
     given = (env.get("STARTUP_COMMAND") or "").strip()
     if given and " ".join(given.split()) not in PLACEHOLDERS:
         return given
-    return DEFAULT_COMMAND.format(host=HOST, port="{port}")
+    return DEFAULT_COMMAND.format(host=HOST, port="{port}", target="{target}")
 
 
 def substitute_port(command: str, host: str, port: int) -> str:
@@ -91,9 +116,12 @@ def substitute_port(command: str, host: str, port: int) -> str:
     return " ".join(shlex.quote(part) for part in argv)
 
 
-def build_argv(env=None) -> list[str]:
+def build_argv(env=None, root: str | None = None) -> list[str]:
     env = os.environ if env is None else env
-    return shlex.split(substitute_port(resolve_command(env), HOST, resolve_port(env)))
+    target, _import_root = detect_layout(root)
+    command = substitute_port(resolve_command(env), HOST, resolve_port(env))
+    command = command.replace("{target}", target)
+    return shlex.split(command)
 
 
 def main(argv=None) -> int:
@@ -103,7 +131,8 @@ def main(argv=None) -> int:
         print(f"[run] cannot start: {exc}", file=sys.stderr, flush=True)
         return 2
 
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    _target, import_root = detect_layout()
+    root = import_root
     env = dict(os.environ)
     # `python panel_downloader/run.py` puts panel_downloader/ on sys.path, not its
     # parent, so the exec'd gunicorn could not import the package without this.

@@ -490,3 +490,54 @@ def test_the_proxy_refuses_when_drime_mishandles_the_range(monkeypatch):
     with pytest.raises(UpstreamError) as caught:
         open_drime(config(), "f1", "bytes=50-")
     assert caught.value.status == 502
+
+
+# --- both upload layouts ----------------------------------------------------
+# The first real deploy failed because the files were uploaded into the server
+# root instead of into a panel_downloader/ folder, and the start command pointed
+# at a path that did not exist. Neither layout may be required in advance.
+
+
+def test_layout_in_its_own_folder(tmp_path):
+    folder = tmp_path / "panel_downloader"
+    folder.mkdir()
+    (folder / "wsgi.py").write_text("")
+    (folder / "run.py").write_text("")
+    import importlib.util
+    import shutil
+
+    spec = importlib.util.spec_from_file_location("layout_a", folder / "run.py")
+    module = importlib.util.module_from_spec(spec)
+    shutil.copy(__file__.replace("test_service.py", "run.py"), folder / "run.py")
+    spec = importlib.util.spec_from_file_location("layout_a", folder / "run.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.detect_layout(str(tmp_path)) == ("panel_downloader.wsgi:application", str(tmp_path))
+
+
+def test_layout_with_files_dropped_into_the_root(tmp_path):
+    """What actually happened: run.py and wsgi.py sitting in the server root."""
+    import importlib.util
+    import shutil
+
+    shutil.copy(__file__.replace("test_service.py", "run.py"), tmp_path / "run.py")
+    shutil.copy(__file__.replace("test_service.py", "wsgi.py"), tmp_path / "wsgi.py")
+    spec = importlib.util.spec_from_file_location("layout_b", tmp_path / "run.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    target, root = module.detect_layout(str(tmp_path))
+    assert target == "wsgi:application"
+    assert root == str(tmp_path)
+
+
+def test_no_wsgi_py_anywhere_says_so_instead_of_starting_nothing(tmp_path):
+    import importlib.util
+    import shutil
+
+    shutil.copy(__file__.replace("test_service.py", "run.py"), tmp_path / "run.py")
+    spec = importlib.util.spec_from_file_location("layout_c", tmp_path / "run.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    with pytest.raises(module.LaunchError) as caught:
+        module.detect_layout(str(tmp_path))
+    assert "wsgi.py" in str(caught.value)

@@ -15,13 +15,26 @@ import urllib.parse
 
 from werkzeug.wrappers import Request, Response
 
-# Allow `python panel_downloader/wsgi.py` to import the package beside it.
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_HERE = os.path.dirname(os.path.abspath(__file__))
 
-from panel_downloader.service import (  # noqa: E402
-    config_from,
-    handle_download,
-)
+# Two layouts have to work, because how the folder was uploaded is not something
+# the code should depend on:
+#
+#   <root>/panel_downloader/{wsgi,service}.py   -> import the package
+#   <root>/{wsgi,service}.py                    -> files uploaded straight into
+#                                                  the server root, no package
+#
+# Getting this wrong is not subtle in its effect: gunicorn fails to find the
+# application and the whole deploy looks dead. So both are tried, and the message
+# when neither works says exactly what to look for.
+try:
+    from panel_downloader.service import (  # noqa: E402
+        config_from,
+        handle_download,
+    )
+except ModuleNotFoundError:
+    sys.path.insert(0, _HERE)
+    from service import config_from, handle_download  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("panel_downloader")
