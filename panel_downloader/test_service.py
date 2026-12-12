@@ -753,3 +753,21 @@ def test_a_redirect_chain_is_followed_and_served():
     finally:
         api.shutdown()
         storage.shutdown()
+
+
+def test_a_redirect_within_the_same_host_keeps_the_key():
+    """An internal redirect is the same realm; only a host change must drop it."""
+    from panel_downloader.service import _DropAuthOnRedirect
+
+    request = urllib.request.Request(
+        "https://app.drime.cloud/api/v1/file-entries/download/f1",
+        headers={"Authorization": "Bearer secret"},
+    )
+    following = _DropAuthOnRedirect().redirect_request(
+        request, None, 307, "Temporary Redirect", {},
+        "https://app.drime.cloud/api/v1/other/f1",
+    )
+    sent = {k.lower(): v for k, v in following.headers.items()} | {
+        k.lower(): v for k, v in following.unredirected_hdrs.items()
+    }
+    assert sent.get("authorization") == "Bearer secret"

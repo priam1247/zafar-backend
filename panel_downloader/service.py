@@ -359,7 +359,14 @@ class _DropAuthOnRedirect(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         following = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if following is not None:
+        # Only when the host actually changes. A redirect within the same host is
+        # still the same authorization realm, and stripping the key there would
+        # break an API that legitimately redirects internally.
+        same_host = (
+            urllib.parse.urlsplit(newurl).netloc
+            == urllib.parse.urlsplit(req.full_url).netloc
+        )
+        if following is not None and not same_host:
             for name in list(following.headers):
                 if name.lower() == "authorization":
                     del following.headers[name]
