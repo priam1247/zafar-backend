@@ -315,7 +315,7 @@ def test_an_html_body_from_drime_is_refused_not_saved_as_a_pdf(monkeypatch):
     def fake_urlopen(*a, **k):
         return FakeResponse(b"<html>error</html>", 200, {"Content-Type": "text/html"})
 
-    monkeypatch.setattr("panel_downloader.service.urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("panel_downloader.service.open_upstream", fake_urlopen)
     from panel_downloader.service import UpstreamError
 
     with pytest.raises(UpstreamError):
@@ -326,7 +326,7 @@ def test_a_drime_416_stays_416(monkeypatch):
     def fake_urlopen(request, timeout=None):
         raise urllib.error.HTTPError(request.full_url, 416, "no", {}, None)
 
-    monkeypatch.setattr("panel_downloader.service.urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("panel_downloader.service.open_upstream", fake_urlopen)
     from panel_downloader.service import UpstreamError
 
     with pytest.raises(UpstreamError) as caught:
@@ -338,7 +338,7 @@ def test_a_rejected_drime_key_is_reported_as_such(monkeypatch):
     def fake_urlopen(request, timeout=None):
         raise urllib.error.HTTPError(request.full_url, 401, "no", {}, None)
 
-    monkeypatch.setattr("panel_downloader.service.urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("panel_downloader.service.open_upstream", fake_urlopen)
     from panel_downloader.service import UpstreamError
 
     with pytest.raises(UpstreamError) as caught:
@@ -367,7 +367,7 @@ def test_the_request_looks_like_the_one_that_already_works(monkeypatch):
         seen["url"] = request.full_url
         return FakeResponse()
 
-    monkeypatch.setattr("panel_downloader.service.urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("panel_downloader.service.open_upstream", fake_urlopen)
     open_drime(config(), "f1", None)
 
     agent = seen["headers"].get("user-agent", "")
@@ -388,7 +388,7 @@ def test_the_api_key_is_never_shown_to_the_person_downloading(monkeypatch):
             {}, io.BytesIO(f'{{"message":"bad key {key}"}}'.encode()),
         )
 
-    monkeypatch.setattr("panel_downloader.service.urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("panel_downloader.service.open_upstream", fake_urlopen)
     from panel_downloader.service import Config
 
     settings = Config(secret="s", claim_url="", drime_api_key=key,
@@ -415,7 +415,7 @@ def test_the_range_header_is_forwarded_to_drime(monkeypatch):
         seen["range"] = request.headers.get("Range")
         return FakeResponse(b"x", 206, {"Content-Range": "bytes 5-6/100"})
 
-    monkeypatch.setattr("panel_downloader.service.urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("panel_downloader.service.open_upstream", fake_urlopen)
     open_drime(config(), "f1", "bytes=5-6")
     assert seen["range"] == "bytes=5-6"
 
@@ -546,7 +546,7 @@ def test_the_proxy_refuses_when_drime_mishandles_the_range(monkeypatch):
         # Ignores the Range header entirely and sends the whole file.
         return FakeResponse(b"x" * 100, 200, {"Content-Type": "application/pdf"})
 
-    monkeypatch.setattr("panel_downloader.service.urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("panel_downloader.service.open_upstream", fake_urlopen)
     from panel_downloader.service import UpstreamError
 
     with pytest.raises(UpstreamError) as caught:
@@ -660,3 +660,96 @@ def test_the_target_is_filled_in_for_both_layouts():
     argv = runner.build_argv({"SERVER_PORT": "2747", "STARTUP_COMMAND": "python run.py"})
     assert argv[-1].endswith("wsgi:application")
     assert "{target}" not in " ".join(argv)
+
+
+# --- the redirect to presigned storage --------------------------------------
+# Drime answers a download with a 302 to presigned S3. Sending the Bearer header
+# along with it makes S3 refuse the request outright:
+#   "Only one auth mechanism allowed; only the X-Amz-Algorithm query parameter,
+#    Signature query string parameter or the Authorization header should be
+#    specified"
+# That is a hard failure, not a slow one, and it arrived as a 502 on the site.
+
+
+def test_the_api_key_is_dropped_when_the_redirect_goes_to_another_host():
+    from panel_downloader.service import _DropAuthOnRedirect
+
+    handler = _DropAuthOnRedirect()
+    request = urllib.request.Request(
+        "https://app.drime.cloud/api/v1/file-entries/download/f1",
+        headers={"Authorization": "Bearer secret", "Range": "bytes=10-"},
+    )
+    following = handler.redirect_request(
+        request, None, 302, "Found", {},
+        "https://cdn.example/bucket/f.pdf?X-Amz-Signature=abc",
+    )
+    assert following is not None
+    sent = {k.lower(): v for k, v in following.headers.items()} | {
+        k.lower(): v for k, v in following.unredirected_hdrs.items()
+    }
+    assert "authorization" not in sent
+    # Range must survive: storage needs it to serve a partial body.
+    assert sent.get("range") == "bytes=10-"
+
+
+def test_a_redirect_chain_is_followed_and_served():
+    """End to end through a real local server: 302 to a presigned URL that
+    refuses double authentication, exactly as storage does."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    body = b"%PDF-1.4 " + b"x" * 5000
+
+    class Storage(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            if self.headers.get("Authorization"):
+                payload = (b"<Error><Code>InvalidArgument</Code><Message>Only one auth "
+                           b"mechanism allowed</Message></Error>")
+                self.send_response(400)
+                self.send_header("Content-Type", "application/xml")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/pdf")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    storage = HTTPServer(("127.0.0.1", 0), Storage)
+    threading.Thread(target=storage.serve_forever, daemon=True).start()
+    port = storage.server_address[1]
+
+    class Api(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{port}/bucket/f.pdf?X-Amz-Signature=abc")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    api = HTTPServer(("127.0.0.1", 0), Api)
+    threading.Thread(target=api.serve_forever, daemon=True).start()
+    try:
+        from panel_downloader.service import Config, open_drime
+
+        settings = Config(
+            secret="s", claim_url="", drime_api_key="the-key",
+            drime_api_base=f"http://127.0.0.1:{api.server_address[1]}/api/v1",
+            allowed_origins="",
+        )
+        upstream = open_drime(settings, "f1", None)
+        try:
+            assert upstream.status_code == 200
+            assert b"".join(upstream.iter_bytes()) == body
+        finally:
+            upstream.close()
+    finally:
+        api.shutdown()
+        storage.shutdown()
