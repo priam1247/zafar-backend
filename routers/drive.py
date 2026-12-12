@@ -87,9 +87,75 @@ def _require_root():
         )
 
 
+# Folder names that mark a marking key, in Drive as well as Drime. Matched
+# against the file's own folder name: "Biology 2023 Marking Scheme" and
+# "Mark Scheme" both count.
+_MARKING_NAME = re.compile(
+    r"\bmark(?:ing)?\s*(?:keys?|schemes?)\b|\bmark\s*schemes?\b", re.IGNORECASE
+)
+
+
+def _optional_section_folder_id(section: str) -> tuple[str | None, Exception | None]:
+    """Resolve a section folder, tolerating its absence.
+
+    Goes through _section_folder_id so the caching and the error contract stay in
+    one place. Returns (id or None, the error to re-raise if nothing resolves).
+    """
+    try:
+        return _section_folder_id(section), None
+    except APIError as exc:
+        return None, exc
+
+
 def _list_google_section_files(section: str, force_refresh: bool) -> list[dict]:
     if not settings.drive_root_folder_id:
         return []
+
+    if section == "marking-keys":
+        # Drive stores marking schemes two ways, and both are real:
+        #   troy website / Marking Keys / Biology 2023.pdf        (own folder)
+        #   troy website / Past Papers / MANEB / Biology 2023 /
+        #                                  Biology 2023 Marking Scheme.pdf
+        # Looking only in a folder named "Marking Keys" silently reported an
+        # empty section while the papers next to those schemes listed fine --
+        # Drime already searched both places, so the two sources disagreed.
+        found: list[dict] = []
+        seen_ids: set[str] = set()
+        seen_folders: set[str] = set()
+        first_error: Exception | None = None
+
+        own_folder, own_error = _optional_section_folder_id("marking-keys")
+        if own_folder:
+            seen_folders.add(own_folder)
+            for item in list_files_recursive(own_folder, force_refresh=force_refresh):
+                if item["id"] not in seen_ids:
+                    seen_ids.add(item["id"])
+                    found.append(item)
+        else:
+            first_error = own_error
+
+        papers_folder, _ = _optional_section_folder_id("papers")
+        if papers_folder and papers_folder not in seen_folders:
+            # Reuse the cached papers walk: no extra Drive traffic.
+            for item in list_files_recursive(papers_folder, force_refresh=force_refresh):
+                if item["id"] in seen_ids:
+                    continue
+                # Either the folder it sits in ("Mark Schemes/") or its own
+                # filename ("Biology 2023 Marking Scheme.pdf") can mark it as a
+                # scheme. Drive libraries use both, often in the same tree.
+                label = f"{item.get('category') or ''} {item.get('name') or ''}"
+                if _MARKING_NAME.search(label):
+                    seen_ids.add(item["id"])
+                    found.append(item)
+
+        if not own_folder and not papers_folder:
+            if settings.drime_api_key:
+                # A Drime-only library: Google legitimately has no such folder.
+                return []
+            assert first_error is not None
+            raise first_error
+        return found
+
     try:
         folder_id = _section_folder_id(section)
     except APIError as exc:
