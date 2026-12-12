@@ -190,19 +190,29 @@ def test_login_token_contains_stable_user_claims(client, db_session):
     assert me["email"] == "claims@gmail.com"
 
 
-def test_wrong_verification_code_includes_remaining_attempts(client):
+def test_wrong_verification_codes_never_lock_the_account(client):
+    """A mistyped code is just a 400, however many times it happens.
+
+    There used to be a five-attempt budget: after it, the only way in was to
+    request a fresh code, which spent another email slot. On a phone keyboard a
+    six-digit code is easy to mistype three or four times.
+    """
     client.post("/auth/register", json={"name": "Attempt Test", "email": "attempts@gmail.com", "password": "hunter22"})
-    response = client.post(
-        "/auth/verify",
-        json={"email": "attempts@gmail.com", "code": "000000"},
-        headers={"Origin": "https://studymw.netlibrary.dpdns.org"},
-    )
-    assert response.status_code == 400
-    assert response.headers["x-error-code"] == "code_invalid"
-    assert response.headers["x-attempts-remaining"] == "4"
-    assert response.headers["access-control-expose-headers"] == (
-        "X-Error-Code, X-Attempts-Remaining, Retry-After, X-Total-Count"
-    )
+    for _ in range(8):
+        response = client.post(
+            "/auth/verify",
+            json={"email": "attempts@gmail.com", "code": "000000"},
+            headers={"Origin": "https://studymw.netlibrary.dpdns.org"},
+        )
+        assert response.status_code == 400
+        assert response.headers["x-error-code"] == "code_invalid"
+    # Still no lockout, and the real code still works.
+    from conftest import delivered_code
+
+    good = delivered_code("attempts@gmail.com")
+    assert client.post(
+        "/auth/verify", json={"email": "attempts@gmail.com", "code": good}
+    ).status_code == 200
 
 
 def test_register_spends_bcrypt_work_even_for_existing_accounts(client, monkeypatch):
@@ -301,11 +311,10 @@ def test_expired_code_is_burned_not_left_as_a_valid_target(client, db_session):
     assert user.verification_code is None
     db.close()
 
-    # Retrying the same (formerly correct) code gets nowhere: the code is gone
-    # AND the attempt budget is spent, so it cannot even be used as a probe.
+    # Retrying the same (formerly correct) code gets nowhere: the code is gone.
     again = client.post("/auth/verify", json={"email": "burn@gmail.com", "code": code})
-    assert again.status_code == 429
-    assert again.headers["x-error-code"] == "too_many_attempts"
+    assert again.status_code == 400
+    assert again.headers["x-error-code"] == "code_invalid"
 
     # A resend is the intended recovery and restores a usable code.
     assert client.post("/auth/resend", json={"email": "burn@gmail.com"}).status_code == 200
@@ -388,3 +397,60 @@ def test_refresh_is_only_allowed_late_in_a_tokens_life(client, db_session):
     assert renewed["uid"] == user.id
     # The new token starts its own (short) life rather than inheriting the old exp.
     assert renewed["iat"] > old_iat.timestamp()
+
+
+def test_password_reset_is_not_brute_forceable_after_removing_the_attempt_ceiling(client, db_session):
+    """The old five-guesses-per-code limit is gone; this replaces it.
+
+    Removing it outright would let a script guess a 6-digit reset code without
+    bound, and asking for a fresh code reset the counter anyway. Now the budget is
+    rolling per account and is independent of code length.
+    """
+    import routers.auth as auth_router
+    from conftest import delivered_code
+    from models import User
+
+    client.post("/auth/register", json={"name": "Reset", "email": "brute@gmail.com", "password": "pass1234"})
+    db = db_session()
+    user = db.query(User).filter_by(email="brute@gmail.com").one()
+    user.is_verified = True
+    db.commit()
+    db.close()
+
+    client.post("/auth/forgot-password", json={"email": "brute@gmail.com"})
+    real_code = delivered_code("brute@gmail.com")
+    wrong = "000000" if real_code != "000000" else "111111"
+
+    # A handful of mistakes is normal and must not lock anyone out.
+    for _ in range(5):
+        attempt = client.post("/auth/reset-password", json={
+            "email": "brute@gmail.com", "code": wrong, "new_password": "another-pass",
+        })
+        assert attempt.status_code == 400, attempt.text
+
+    # Keep going past the rolling budget.
+    statuses = []
+    for _ in range(auth_router.RESET_LOCKOUT_ATTEMPTS + 5):
+        statuses.append(client.post("/auth/reset-password", json={
+            "email": "brute@gmail.com", "code": wrong, "new_password": "another-pass",
+        }).status_code)
+    assert 429 in statuses, "a sustained guessing run must be stopped"
+
+    # The genuine code is refused while locked, which is the cost of the bound.
+    locked = client.post("/auth/reset-password", json={
+        "email": "brute@gmail.com", "code": real_code, "new_password": "correct-horse",
+    })
+    assert locked.status_code == 429
+    assert locked.headers["x-error-code"] == "too_many_attempts"
+
+    # And the window expires on its own.
+    from datetime import datetime, timedelta, timezone
+
+    db = db_session()
+    user = db.query(User).filter_by(email="brute@gmail.com").one()
+    user.reset_attempts_at = datetime.now(timezone.utc) - timedelta(hours=7)
+    db.commit()
+    db.close()
+    assert client.post("/auth/reset-password", json={
+        "email": "brute@gmail.com", "code": real_code, "new_password": "correct-horse",
+    }).status_code == 200

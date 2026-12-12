@@ -133,14 +133,11 @@ def list_files_recursive(folder_id: str, max_depth: int | None = None, force_ref
             return hit[1]
 
     def _walk(fid, folder_name, depth):
-        if depth > max_depth:
-            logger.warning(
-                "Drive tree depth limit reached at folder id %s (depth %s, max %s); descendants omitted",
-                fid,
-                depth,
-                max_depth,
-            )
-            return
+        # No depth cap. A shallow bound silently omits real material that exists
+        # in the Drive tree, and the only symptom is a file that is "not there".
+        # `depth` is kept for logging; the folder graph is its own bound.
+        if depth > 1 and depth > settings.drive_max_depth:
+            logger.debug("Deep Drive folder at depth %s (uncapped)", depth)
         for item in list_children(fid):
             if item["mimeType"] == "application/vnd.google-apps.folder":
                 _walk(item["id"], item["name"], depth + 1)

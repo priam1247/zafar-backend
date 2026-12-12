@@ -1,7 +1,7 @@
 import logging
 import smtplib
 import ssl
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from email.mime.text import MIMEText
 
 from sqlalchemy import text
@@ -35,14 +35,18 @@ def reserve_daily_email_send(db: Session) -> int:
     reserved = result.rowcount > 0
     db.commit()
     if not reserved:
-        tomorrow = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
-        retry_after = max(1, int((tomorrow - now).total_seconds()))
-        raise APIError(
-            status_code=429,
-            detail="Daily email limit reached. Please try again tomorrow.",
-            code="email_daily_limit",
-            headers={"Retry-After": str(retry_after)},
+        # The counter is exhausted. Do NOT fail the request: this counter only
+        # mirrors Gmail's own ceiling, and exhausting it used to lock every
+        # student out of signup and password reset for the rest of the day with
+        # a 429 they could do nothing about. Sending is still attempted -- if
+        # Gmail really is throttled, the SMTP call fails and the caller reports a
+        # delivery error, which is the honest answer. Returning -1 tells the
+        # caller it is past the warn threshold.
+        logger.error(
+            "Daily email counter is at its ceiling (%s); still attempting delivery",
+            settings.email_daily_limit,
         )
+        return -1
     count = db.execute(
         text("SELECT count FROM email_send_counters WHERE day = :day"), {"day": day}
     ).scalar_one()

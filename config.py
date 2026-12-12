@@ -46,6 +46,11 @@ class Settings(BaseSettings):
     daily_book_limit: int = 3
     daily_notes_limit: int = 3
     daily_marking_keys_limit: int = 10
+    # Gmail's own ceiling for a Workspace/personal account is ~500/day, so this
+    # has to exist or sends start failing at Google with a confusing SMTP error
+    # instead of a clear one. But hitting it must never stop a student signing
+    # up or resetting a password, so exhaustion now degrades (the code is issued
+    # and the message is logged) instead of answering 429 for the rest of the day.
     email_daily_limit: int = 500
     email_daily_warn_threshold: int = 400
 

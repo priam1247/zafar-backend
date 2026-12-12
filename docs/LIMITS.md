@@ -66,20 +66,40 @@ Note: there is no other lockout on login (no failed-attempt counter, no
 `locked_until`), so this limiter is the sole guard against password guessing.
 Removing it would leave `POST /auth/login` unbounded.
 
-## 3. Per-code attempt counters (not rate limits)
+## 3. What replaces the old attempt ceilings
 
-These are not request caps and are unaffected by the limits policy above. They
-limit how many times a single emailed code can be guessed:
+The five-guesses-per-code limits on `/auth/verify` and `/auth/reset-password` are
+gone. They failed the wrong person: a student mistyping a code on a phone was
+locked out and had to request a new code, which spent another email slot — while
+an attacker simply requested a fresh code, which reset the counter anyway.
 
-| Flow | Attempts per code | Then |
+What bounds guessing now:
+
+| Flow | Bound |
+| --- | --- |
+| `POST /auth/verify` | The code's own 10-minute TTL (`CODE_TTL_MINUTES`). Wrong entries are a plain 400, every time. |
+| `POST /auth/reset-password` | A **rolling per-account budget** of 25 wrong codes in a 6-hour window (`RESET_LOCKOUT_ATTEMPTS`), tracked via `users.reset_attempts_at`. Requesting a fresh code does **not** reset it. |
+| `POST /auth/forgot-password` | Will not mint a new code while the account is inside that budget. |
+
+The reset bound is deliberately **independent of code length**, so it stays
+correct whatever the code format becomes, and it never touches the happy path —
+25 mistypes in six hours is not a student, it is a script.
+
+Codes are 6 digits with a 10-minute life and are stored as HMAC digests, never in
+cleartext.
+
+## 4. Removed on 2026-12-05 because they could fail a download or a signup
+
+| Cap | Was | Now |
 | --- | --- | --- |
-| `POST /auth/verify` | 5 (`MAX_VERIFY_ATTEMPTS`) | code is dead, must resend |
-| `POST /auth/reset-password` | 5 (`MAX_RESET_ATTEMPTS`) | code is dead, must request again |
+| `email_daily_limit` | 500/day, then **429 until midnight** — locked every student out of signup and password reset | Still counted and logged, but exhaustion no longer fails the request. Gmail's own throttling produces a real delivery error instead. |
+| `MAX_VERIFY_ATTEMPTS` / `MAX_RESET_ATTEMPTS` | 5 per code | Removed; see §3 |
+| `drive_max_depth` | 6 — silently omitted anything nested deeper | No depth bound (verified to 12+ levels) |
+| `limit_concurrency` | 50 — answered 503 as soon as the count was reached | None |
+| `timeout_keep_alive` | 15 s | 75 s |
+| Drime `_MAX_PAGES` | 1000 pages | Unbounded, terminating on `last_page`/a short page |
 
-Codes are 6 digits with a 10-minute life (`CODE_TTL_MINUTES`) and are stored as
-HMAC digests, never in cleartext.
-
-## 4. Timeouts that users experience as failures
+## 5. Timeouts that users experience as failures
 
 Not caps, but they bound how large a file can succeed:
 

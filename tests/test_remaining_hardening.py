@@ -262,22 +262,29 @@ def test_worker_rejects_html_without_caching_and_forwards_range():
     assert "cacheTtl: 86400" not in worker
 
 
-def test_drive_depth_limit_logs_truncated_folder_id(monkeypatch, caplog):
+def test_drive_walk_has_no_depth_limit(monkeypatch):
+    """Every level of the tree is listed, however deep it goes.
+
+    A depth cap used to omit descendants silently, so material that existed in
+    Drive simply never appeared on the shelf with nothing to explain why.
+    """
     import drive_service
     from config import settings
 
     monkeypatch.setattr(settings, "drive_max_depth", 1)
-    monkeypatch.setattr(drive_service, "clear_cache", drive_service.clear_cache)
     drive_service.clear_cache()
     children = {
         "root": [{"id": "folder-1", "name": "One", "mimeType": "application/vnd.google-apps.folder"}],
-        "folder-1": [{"id": "folder-2-secret", "name": "Two", "mimeType": "application/vnd.google-apps.folder"}],
+        "folder-1": [{"id": "folder-2", "name": "Two", "mimeType": "application/vnd.google-apps.folder"}],
+        "folder-2": [{"id": "folder-3", "name": "Three", "mimeType": "application/vnd.google-apps.folder"}],
+        "folder-3": [{"id": "pdf-deep", "name": "Deep Paper.pdf", "mimeType": "application/pdf"}],
     }
     monkeypatch.setattr(drive_service, "list_children", lambda folder: children.get(folder, []))
-    with caplog.at_level(logging.WARNING, logger="drive_service"):
-        drive_service.list_files_recursive("root", force_refresh=True)
-    assert "folder-2-secret" in caplog.text
+    files = drive_service.list_files_recursive("root", force_refresh=True)
     drive_service.clear_cache()
+
+    assert [f["id"] for f in files] == ["pdf-deep"], files
+    assert files[0]["category"] == "Three"
 
 
 def test_error_code_is_carried_by_exception_not_english_copy():
@@ -312,7 +319,14 @@ def test_section_id_cache_uses_tree_ttl(monkeypatch):
     assert len(calls) == 2
 
 
-def test_email_sends_are_counted_warned_and_capped(client, monkeypatch, caplog):
+def test_email_sends_are_counted_and_warned_but_never_block_signup(client, monkeypatch, caplog):
+    """Past the daily counter, registration still works.
+
+    The counter mirrors Gmail's own ceiling. When it tripped, every student got a
+    429 that locked them out of signup and password reset until midnight -- a cap
+    they could do nothing about. Now exhaustion is logged and the send is still
+    attempted, so a genuinely throttled Gmail produces its own delivery error.
+    """
     from config import settings
 
     monkeypatch.setattr(settings, "email_daily_limit", 2)
@@ -320,11 +334,13 @@ def test_email_sends_are_counted_warned_and_capped(client, monkeypatch, caplog):
     with caplog.at_level(logging.WARNING, logger="email_utils"):
         first = client.post("/auth/register", json={"name": "One", "email": "one-cap@gmail.com", "password": "pass1234"})
         second = client.post("/auth/register", json={"name": "Two", "email": "two-cap@gmail.com", "password": "pass1234"})
-        capped = client.post("/auth/register", json={"name": "Three", "email": "three-cap@gmail.com", "password": "pass1234"})
+        past_the_limit = client.post(
+            "/auth/register", json={"name": "Three", "email": "three-cap@gmail.com", "password": "pass1234"}
+        )
     assert first.status_code == second.status_code == 201
     assert "Gmail daily send counter reached" in caplog.text
-    assert capped.status_code == 429
-    assert capped.headers["retry-after"]
+    # Still succeeds: the counter is a warning, not a lock.
+    assert past_the_limit.status_code == 201, past_the_limit.text
 
 
 def test_registration_and_resend_return_503_on_smtp_failure(client, monkeypatch):
