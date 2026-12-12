@@ -76,6 +76,17 @@ daily buckets, top downloaded files, and logged zero-result searches.
   responses and download enforcement. `GET /site-config` exposes only the
   public display fields; the current student site consumes them for the
   announcement strip, maintenance screen, and featured badge.
+- **Maintenance flag closes the API, not just the site.** `PATCH
+  /admin/settings {"maintenance": true}` makes every student request answer
+  `503` with `{"detail": "...maintenance...", "maintenance": true}`,
+  `X-Error-Code: maintenance`, `Retry-After: 300` and `Cache-Control: no-store`.
+  Exempt, so the site stays operable and observable: `/health`, `/health/db`,
+  `/site-config` (the frontend needs it to draw the notice), every `/admin/*`
+  route, CORS preflights, and any request carrying an **owner** token — the
+  person who has to turn it back on must not be locked out.
+  Reads come from a 5-second cache, so a toggle takes effect within 5s. A
+  database failure reads as *open*: a broken DB must never look like a
+  deliberate closure.
 - Owners can change account roles in the Users panel via
   `PATCH /admin/users/{user_id}` with `{"role":"owner"|"editor"|"viewer"|null}`.
   Owner assignment requires the target account to be active and have TOTP
