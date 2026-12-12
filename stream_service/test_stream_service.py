@@ -17,7 +17,8 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from stream_service.app import Settings, app, is_expired, verify_signature
+from stream_service.app import Settings, app
+from stream_service.policy import is_expired, verify_signature
 
 
 SECRET = "unit-test-secret"
@@ -48,7 +49,8 @@ def claimed(monkeypatch):
     """Record claim calls and answer 200."""
     calls: list[str] = []
 
-    def fake_claim(env_obj, ticket):
+    def fake_claim(claim_url, ticket, timeout=10):
+        assert claim_url, "the service must be configured with a claim URL"
         calls.append(ticket)
         return 200, ""
 
@@ -191,7 +193,7 @@ def test_exhausted_allowance_is_429_with_retry_after(monkeypatch):
     Answering 502 here would tell a student to try again when trying again cannot
     work until midnight.
     """
-    monkeypatch.setattr("stream_service.app.claim", lambda env_obj, ticket: (429, "4321"))
+    monkeypatch.setattr("stream_service.app.claim", lambda _u, _t, _to=10: (429, "4321"))
     client = TestClient(app)
     response = client.get(signed_url())
     assert response.status_code == 429
@@ -199,7 +201,7 @@ def test_exhausted_allowance_is_429_with_retry_after(monkeypatch):
 
 
 def test_a_rejected_claim_token_is_403(monkeypatch):
-    monkeypatch.setattr("stream_service.app.claim", lambda env_obj, ticket: (403, ""))
+    monkeypatch.setattr("stream_service.app.claim", lambda _u, _t, _to=10: (403, ""))
     client = TestClient(app)
     assert client.get(signed_url()).status_code == 403
 
@@ -249,11 +251,12 @@ def test_claim_runs_even_on_a_resumed_range(claimed):
 
 def test_google_uses_the_drive_api_not_the_uc_endpoint(monkeypatch):
     """`uc?export=download` is what produces the HTML interstitial for big files."""
-    from stream_service.app import Settings as S, resolve_upstream
+    from stream_service.app import Settings as S
+    from stream_service.policy import resolve_upstream
 
     monkeypatch.delenv("FIXTURE_DIR", raising=False)
     monkeypatch.setenv("GOOGLE_ACCESS_TOKEN", "token")
-    upstream = resolve_upstream(S(), "google", FILE_ID)
+    upstream = resolve_upstream("google", FILE_ID, S().as_env())
     assert "googleapis.com/drive/v3/files/" in upstream.url
     assert "alt=media" in upstream.url
     assert "uc?export=download" not in upstream.url
@@ -261,21 +264,21 @@ def test_google_uses_the_drive_api_not_the_uc_endpoint(monkeypatch):
 
 
 def test_google_without_a_token_fails_loudly(monkeypatch):
-    from stream_service.app import UpstreamError, resolve_upstream
+    from stream_service.policy import UpstreamError, resolve_upstream
 
     monkeypatch.delenv("FIXTURE_DIR", raising=False)
     monkeypatch.delenv("GOOGLE_ACCESS_TOKEN", raising=False)
     with pytest.raises(UpstreamError) as exc:
-        resolve_upstream(Settings(), "google", FILE_ID)
+        resolve_upstream("google", FILE_ID, Settings().as_env())
     assert exc.value.status == 503
 
 
 def test_drime_needs_its_api_key(monkeypatch):
-    from stream_service.app import UpstreamError, resolve_upstream
+    from stream_service.policy import UpstreamError, resolve_upstream
 
     monkeypatch.delenv("FIXTURE_DIR", raising=False)
     with pytest.raises(UpstreamError):
-        resolve_upstream(Settings(), "drime", "hash")
+        resolve_upstream("drime", "hash", Settings().as_env())
     monkeypatch.setenv("DRIME_API_KEY", "key")
-    upstream = resolve_upstream(Settings(), "drime", "hash")
+    upstream = resolve_upstream("drime", "hash", Settings().as_env())
     assert upstream.headers["Authorization"] == "Bearer key"
