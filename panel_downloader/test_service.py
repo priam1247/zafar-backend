@@ -343,7 +343,69 @@ def test_a_rejected_drime_key_is_reported_as_such(monkeypatch):
 
     with pytest.raises(UpstreamError) as caught:
         open_drime(config(), "f1", None)
-    assert "API key" in str(caught.value)
+    assert "Drime" in str(caught.value)
+
+
+def test_the_request_looks_like_the_one_that_already_works(monkeypatch):
+    """The uploader that works against Drime sends a browser User-Agent and a
+    workspaceId. Python's default agent is the difference, and this is what
+    regressed to make a working account fail."""
+    seen = {}
+
+    class FakeResponse:
+        status = 200
+        headers = {"Content-Type": "application/pdf"}
+
+        def read(self, *a):
+            return b""
+
+        def close(self):
+            pass
+
+    def fake_urlopen(request, timeout=None):
+        seen["headers"] = {k.lower(): v for k, v in request.headers.items()}
+        seen["url"] = request.full_url
+        return FakeResponse()
+
+    monkeypatch.setattr("panel_downloader.service.urllib.request.urlopen", fake_urlopen)
+    open_drime(config(), "f1", None)
+
+    agent = seen["headers"].get("user-agent", "")
+    assert agent.startswith("Mozilla/5.0"), agent
+    assert "python-urllib" not in agent.lower()
+    assert "workspaceid=" in seen["url"].lower()
+    assert seen["headers"].get("accept-language")
+
+
+def test_the_api_key_is_never_shown_to_the_person_downloading(monkeypatch):
+    import io
+
+    key = "super-secret-key-value"
+
+    def fake_urlopen(request, timeout=None):
+        raise urllib.error.HTTPError(
+            request.full_url, 403, "Forbidden",
+            {}, io.BytesIO(f'{{"message":"bad key {key}"}}'.encode()),
+        )
+
+    monkeypatch.setattr("panel_downloader.service.urllib.request.urlopen", fake_urlopen)
+    from panel_downloader.service import Config
+
+    settings = Config(secret="s", claim_url="", drime_api_key=key,
+                      drime_api_base="https://app.drime.cloud/api/v1", allowed_origins="")
+
+    reply = None
+    import panel_downloader.service as svc
+    original = svc.claim
+    svc.claim = lambda url, ticket: (200, None)
+    try:
+        reply = svc.handle_download(
+            {"exp": [str(__import__("time").time() + 600)], "sig": ["x"], "ticket": ["t"]},
+            {}, None, "drime", "f1", settings,
+        )
+    finally:
+        svc.claim = original
+    assert key not in str(reply.body)
 
 
 def test_the_range_header_is_forwarded_to_drime(monkeypatch):
