@@ -342,6 +342,42 @@ def _redact(text: str, secret: str) -> str:
     return text
 
 
+class _DropAuthOnRedirect(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect without carrying the API key onto the next host.
+
+    Drime answers a download with a redirect to presigned S3 storage. That URL
+    already authorises itself with query parameters. Sending the Bearer header
+    as well makes S3 refuse the whole request:
+
+        Only one auth mechanism allowed; only the X-Amz-Algorithm query
+        parameter, Signature query string parameter or the Authorization header
+        should be specified
+
+    A browser drops the header when the host changes, which is why the Worker
+    works and this did not. Range and Accept survive, because S3 needs them.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        following = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if following is not None:
+            for name in list(following.headers):
+                if name.lower() == "authorization":
+                    del following.headers[name]
+            for name in list(following.unredirected_hdrs):
+                if name.lower() == "authorization":
+                    del following.unredirected_hdrs[name]
+        return following
+
+
+def open_upstream(request: urllib.request.Request, timeout: float):
+    """Fetch through the redirect policy that drops the key on a redirect.
+
+    An opener per call, because the policy is per-request and this runs on
+    several threads.
+    """
+    return urllib.request.build_opener(_DropAuthOnRedirect).open(request, timeout=timeout)
+
+
 def open_drime(config: Config, file_id: str, range_header: str | None) -> Upstream:
     if not config.drime_api_key:
         raise UpstreamError("Drime is not configured on this host", 503)
@@ -364,7 +400,7 @@ def open_drime(config: Config, file_id: str, range_header: str | None) -> Upstre
     )
     request = urllib.request.Request(url, headers=headers)
     try:
-        raw = urllib.request.urlopen(request, timeout=UPSTREAM_TIMEOUT)
+        raw = open_upstream(request, UPSTREAM_TIMEOUT)
     except urllib.error.HTTPError as exc:
         detail = ""
         try:
