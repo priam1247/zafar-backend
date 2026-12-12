@@ -48,6 +48,11 @@ WHEN IT CRASHES, THE MESSAGE SAYS WHICH PROBLEM IT IS
       requirements.txt was not installed. Put it in the server root and set
       "Install dependencies on startup" to On.
 
+  [run] command : python run.py   (repeating forever)
+      The Startup Command runs run.py itself. The launcher now replaces that with
+      the real server command, so this should not appear; if it does, the files
+      are from before that fix. Re-upload run.py.
+
   [run] cannot start: SERVER_PORT is ... not a number
       The port arrived unexpanded. Remove $SERVER_PORT from the Startup Command.
 
