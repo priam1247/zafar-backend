@@ -11,10 +11,10 @@ import hashlib
 import hmac
 import logging
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from urllib.parse import quote
-
-import requests
 
 logger = logging.getLogger("stream_service")
 
@@ -126,22 +126,31 @@ def claim(claim_url: str, ticket: str, timeout: str | float = 10) -> tuple[int, 
     if not claim_url:
         logger.error("CLAIM_URL is not configured; refusing to serve uncharged bytes")
         return 503, ""
+    request = urllib.request.Request(
+        f"{claim_url.rstrip('/')}/drive/claim/{quote(ticket, safe='')}",
+        data=b"",
+        method="POST",
+        headers={"Accept": "application/json"},
+    )
     try:
-        response = requests.post(
-            f"{claim_url.rstrip('/')}/drive/claim/{quote(ticket, safe='')}",
-            headers={"Accept": "application/json"},
-            timeout=float(timeout),
-        )
-    except requests.RequestException:
+        with urllib.request.urlopen(request, timeout=float(timeout)) as response:
+            status = response.status
+            retry_after = response.headers.get("Retry-After", "")
+    except urllib.error.HTTPError as exc:
+        # 4xx/5xx arrive as exceptions; the status is what the caller decides on.
+        status = exc.code
+        retry_after = exc.headers.get("Retry-After", "") if exc.headers else ""
+    except (urllib.error.URLError, OSError, ValueError):
         logger.exception("claim request failed")
         return 502, ""
-    if response.status_code in (200, 204):
+
+    if status in (200, 204):
         return 200, ""
-    if response.status_code == 429:
-        return 429, response.headers.get("Retry-After", "3600")
-    if response.status_code == 403:
+    if status == 429:
+        return 429, retry_after or "3600"
+    if status == 403:
         return 403, ""
-    logger.error("claim returned %s", response.status_code)
+    logger.error("claim returned %s", status)
     return 502, ""
 
 
@@ -178,18 +187,57 @@ def resolve_upstream(source: str, file_id: str, env: dict[str, str]) -> Upstream
     )
 
 
+class UpstreamResponse:
+    """An open upstream body, with the four attributes the entrypoints use.
+
+    Standard library only. The panel's egg guarantees Flask, Werkzeug and
+    gunicorn but not `requests`, and a single missing import would stop the
+    service from starting at all rather than degrade one feature.
+    """
+
+    def __init__(self, raw, timeout: float) -> None:
+        self._raw = raw
+        self._timeout = timeout
+        self.status_code = raw.status
+        self.headers = raw.headers
+
+    def iter_content(self, chunk_size: int = 64 * 1024, **_ignored):
+        while True:
+            chunk = self._raw.read(chunk_size)
+            if not chunk:
+                return
+            yield chunk
+
+    def close(self) -> None:
+        try:
+            self._raw.close()
+        except Exception:  # noqa: BLE001 - closing must never mask the transfer result
+            logger.debug("upstream close failed", exc_info=True)
+
+
 def open_upstream(
     upstream: Upstream, range_header: str | None, timeout: tuple[float, float]
-) -> requests.Response:
+) -> UpstreamResponse:
     headers = dict(upstream.headers)
     if range_header:
         headers["Range"] = range_header
+    request = urllib.request.Request(upstream.url, headers=headers)
     try:
-        response = requests.get(upstream.url, headers=headers, stream=True, timeout=timeout)
-    except requests.RequestException as exc:
+        raw = urllib.request.urlopen(request, timeout=float(timeout[1]))
+    except urllib.error.HTTPError as exc:
+        # A 416 is meaningful to the client and must reach it as 416, not 502.
+        exc.close()
+        raise UpstreamError(
+            "Range not satisfiable" if exc.code == 416 else "Upstream error fetching the file",
+            416 if exc.code == 416 else 502,
+        ) from exc
+    except (urllib.error.URLError, OSError, ValueError) as exc:
         raise UpstreamError("The file could not be fetched") from exc
 
+    response = UpstreamResponse(raw, float(timeout[1]))
     content_type = (response.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+    # Google's `uc` endpoint answers with a virus-scan HTML page for large files.
+    # Passing that through as a PDF is how a student ends up with a broken file.
     if content_type == "text/html" and response.status_code == 200:
         response.close()
         raise UpstreamError("This file cannot be served through this route", 502)
