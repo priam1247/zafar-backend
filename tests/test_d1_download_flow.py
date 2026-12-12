@@ -159,9 +159,10 @@ def test_d1_download_returns_a_real_id_and_confirm_marks_it(d1_client, d1_header
     body = res.json()
     assert isinstance(body["download_id"], int) and body["download_id"] > 0
 
+    # /drive/confirm is a no-op now: it reports state and spends nothing.
     confirm = client.post(f"/drive/confirm/{body['download_id']}", headers=d1_headers)
     assert confirm.status_code == 200
-    assert confirm.json() == {"status": "confirmed"}
+    assert confirm.json() == {"status": "pending"}
 
 
 def test_d1_quota_counts_a_confirmed_download(d1_client, d1_headers, monkeypatch):
@@ -171,8 +172,12 @@ def test_d1_quota_counts_a_confirmed_download(d1_client, d1_headers, monkeypatch
     before = client.get("/auth/quota", headers=d1_headers).json()
     assert before["papers_downloaded_today"] == 0
 
+    from urllib.parse import unquote
+
     download = client.post("/drive/download/file-1?section=papers", headers=d1_headers).json()
-    client.post(f"/drive/confirm/{download['download_id']}", headers=d1_headers)
+    token = unquote(download["url"].split("ticket=")[1].split("&")[0])
+    claim = client.post(f"/drive/claim/{token}", headers=d1_headers)
+    assert claim.status_code == 200, claim.text
 
     after = client.get("/auth/quota", headers=d1_headers).json()
     assert after["papers_downloaded_today"] == 1

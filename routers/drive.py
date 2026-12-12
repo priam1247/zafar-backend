@@ -466,6 +466,8 @@ def get_download_url(
             source=meta.get("source", "google"),
             ticket=make_claim_token(download_id, user_id, quota_category),
         ),
+        # Seconds until this link stops working. It is the resume window, so it
+        # is intentionally long; the client uses it only as a timeout hint.
         expires_in=settings.download_link_ttl_seconds,
         quota=_quota_out(db, user_id),
     )
@@ -565,12 +567,17 @@ def confirm_download(
     db: Session = Depends(get_db),
 ):
     """
-    Called by the frontend once the file's bytes have actually been
-    received (after the fetch()+blob completes — see content.js). Marks
-    the reservation from POST /drive/download as confirmed so it counts
-    permanently toward today's quota. Safe to call more than once.
+    Deprecated no-op, kept so existing clients do not error.
+
+    The frontend used to call this to "confirm" a download and spend a quota
+    unit. That made the browser the authority on what it had received, which is
+    both spof and bypass: any client could confirm a ticket it never downloaded.
+    The only place an allowance is now spent is POST /drive/claim, called by the
+    download proxy when bytes actually start moving.
+
+    Returns the current confirmation state instead of changing it. Safe to call
+    any number of times.
     """
-    # A stolen token should not be able to write rows as fast as it likes.
     log = (
         db.query(DownloadLog)
         .filter(DownloadLog.id == download_id, DownloadLog.user_id == current_user.id)
@@ -578,6 +585,4 @@ def confirm_download(
     )
     if log is None:
         raise APIError(status_code=404, detail="Download not found", code="file_missing")
-    log.confirmed = True
-    db.commit()
-    return {"status": "confirmed"}
+    return {"status": "confirmed" if log.confirmed else "pending"}

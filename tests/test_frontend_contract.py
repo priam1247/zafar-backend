@@ -151,10 +151,11 @@ def test_primary_section_is_listable_and_shares_the_papers_quota(client, verifie
 
 
 def test_download_ticket_returns_a_non_null_download_id(client, fake_drive_tree, verified_user_token):
-    """ShelfScreen calls queueConfirm(ticket.download_id) then /drive/confirm/{id}.
+    """ShelfScreen still calls queueConfirm(ticket.download_id) then /drive/confirm/{id}.
 
-    A null id here is the Postgres fail-open bug: the client cannot confirm, so the
-    reservation lapses and the daily quota stops counting it.
+    The id must be a real integer because the client queues it for a retry. The
+    endpoint is now a no-op -- it reports state instead of spending a unit, since
+    the allowance is spent by the proxy's claim.
     """
     res = client.post("/drive/download/file-1?section=papers", headers=auth_headers(verified_user_token))
     assert res.status_code == 200, res.text
@@ -165,9 +166,12 @@ def test_download_ticket_returns_a_non_null_download_id(client, fake_drive_tree,
     assert body["expires_in"] > 0
     assert "quota" in body
 
+    # Confirm reports state; it must not spend the allowance.
     confirm = client.post(f"/drive/confirm/{body['download_id']}", headers=auth_headers(verified_user_token))
     assert confirm.status_code == 200
-    assert confirm.json() == {"status": "confirmed"}
+    assert confirm.json() == {"status": "pending"}
+    quota = client.get("/auth/quota", headers=auth_headers(verified_user_token)).json()
+    assert quota["papers_downloaded_today"] == 0
 
 
 def test_download_requires_section_because_the_client_always_sends_it(client, fake_drive_tree, verified_user_token):

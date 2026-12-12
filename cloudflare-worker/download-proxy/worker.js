@@ -92,7 +92,7 @@ function decodeBase64Url(value) {
   }
 }
 
-async function verifySignature(secret, source, fileId, expiry, signature) {
+async function verifySignature(secret, source, fileId, expiry, signature, ticket) {
   const signatureBytes = decodeBase64Url(signature);
   if (!secret || !signatureBytes || signatureBytes.byteLength !== 32) return false;
 
@@ -108,7 +108,10 @@ async function verifySignature(secret, source, fileId, expiry, signature) {
       "HMAC",
       key,
       signatureBytes,
-      new TextEncoder().encode(`${source}.${fileId}.${expiry}`)
+      // The ticket is part of the signed message. It is what authorises the
+      // allowance claim, so leaving it out let anyone strip `&ticket=` from the
+      // URL and download without ever touching the quota.
+      new TextEncoder().encode(`${source}.${fileId}.${expiry}.${ticket}`)
     );
   } catch {
     return false;
@@ -143,9 +146,7 @@ function isHtmlResponse(response) {
  *
  * Returns null when the claim is allowed, or an error Response to send instead.
  */
-async function claimTicket(env, url, request) {
-  const ticket = url.searchParams.get("ticket");
-  if (!ticket) return null; // Legacy ticket minted before claims existed.
+async function claimTicket(env, ticket) {
   if (!env.CLAIM_URL) {
     console.error("CLAIM_URL is not configured; cannot spend a download allowance");
     return errorResponse("Download service unavailable", 503);
@@ -167,7 +168,12 @@ async function claimTicket(env, url, request) {
       headers: { Accept: "application/json" },
     });
   } catch (error) {
-    console.error("claim request failed", error instanceof Error ? error.name : "unknown error");
+    // Browsers open several speculative connections and abandon most of them, so
+    // an aborted claim is routine, not an outage. Only real failures are logged.
+    const name = error instanceof Error ? error.name : "";
+    if (name !== "AbortError") {
+      console.error("claim request failed", name || "unknown error");
+    }
     return errorResponse("The download could not be started. Please try again.", 502);
   }
 
@@ -184,6 +190,12 @@ async function claimTicket(env, url, request) {
     );
   }
   if (!response.ok) {
+    // 403 means the token was rejected: the ticket was tampered with or expired.
+    // That is a client problem, so answer 403 rather than pretending the service
+    // is broken with a 502.
+    if (response.status === 403) {
+      return errorResponse("This download link is no longer valid", 403);
+    }
     console.error(`claim returned ${response.status}`);
     return errorResponse("The download could not be started. Please try again.", 502);
   }
@@ -230,11 +242,15 @@ export default {
       console.error("Drime download API key is not configured");
       return withCors(errorResponse("Download service unavailable", 503), request, env);
     }
-    if (!(await verifySignature(env.DL_SECRET, source, fileId, expiry, signature))) {
+    const ticket = url.searchParams.get("ticket") || "";
+    if (!ticket) {
+      return withCors(errorResponse("Missing download ticket", 403), request, env);
+    }
+    if (!(await verifySignature(env.DL_SECRET, source, fileId, expiry, signature, ticket))) {
       return withCors(errorResponse("Invalid signature", 403), request, env);
     }
 
-    const claimFailure = await claimTicket(env, url, request);
+    const claimFailure = await claimTicket(env, ticket);
     if (claimFailure) return withCors(claimFailure, request, env);
 
     const upstreamHeaders = new Headers();
