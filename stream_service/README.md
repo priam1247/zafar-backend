@@ -9,6 +9,80 @@ It is **not wired up**. The API still mints Worker URLs until you set
 `STREAM_DOWNLOAD_BASE_URL` (see "Wiring it up" below, which is a separate change
 and has not been made).
 
+## Trying it without touching the website
+
+The website keeps using the Cloudflare Worker throughout this. Nothing below
+changes the API, the Worker, or any environment variable they read. The only
+thing that changes is where **one** signed URL points.
+
+`try_live.py` asks your live API for a real download ticket, then moves that
+same signed URL to the panel. That is safe because the signature covers
+`source.fileId.expiry.ticket` and **not the host**, and the ticket is the HMAC
+the API minted over `(download_id, user, category)`. So the panel verifies a real
+signature and spends a real allowance unit on a real ticket, exactly as the
+Worker would. It is not a bypass, and it is not mock data.
+
+### 1. Find a file
+
+```bash
+python stream_service/try_live.py --email you@gmail.com list --section papers
+```
+
+You are prompted for the password; it is never taken from an argument, so it
+cannot land in your shell history. The bearer token is cached in
+`~/.zafar_try_live_token` with mode `0600` and reused until it expires.
+
+### 2. Point one file at the panel
+
+```bash
+python stream_service/try_live.py --email you@gmail.com test \
+    --file-id <the file_id from step 1> \
+    --panel https://study.xsystemsdomains.xyz
+```
+
+It downloads through the panel, **deliberately drops the connection after
+256 KiB as a phone network would**, then resumes from that byte with the same
+URL and checks the result. Pass `--interrupt-after 0` to just fetch the file
+whole.
+
+A good result looks like this:
+
+```
+1. fetching through the panel -> try_live_<id>.pdf
+   200  262144 bytes in 0.01s
+   Accept-Ranges  : bytes
+   Content-Length : 2000000
+
+2. connection dropped after 262144 bytes, as a mobile network would
+3. resuming from byte 262144 with the SAME signed URL
+   206  resumed_from=262144  added=1737856  now=2000000 bytes
+   Content-Range  : bytes 262144-1999999/2000000
+
+RESULT: resume works. The file reassembled to exactly 2000000 bytes.
+```
+
+### If it fails, the message says which mistake it is
+
+| What you see | What it means |
+|---|---|
+| `403 Invalid signature` | The panel's `STREAM_DL_SECRET` is not character-for-character the API's `DOWNLOAD_SIGNING_SECRET`. This is the most common first mistake. |
+| `404` | The panel is running but the route did not match. Check `/healthz` on the same host. |
+| `429` | The daily allowance is spent. Correct behaviour: it claimed a real ticket and the API refused. |
+| `502` | The panel could not claim or could not fetch. Its console logs the reason at the same moment. |
+| `could not connect ... Connection refused` | Nothing is listening on that host and port. The service is not running. |
+| `PROBLEM: expected 206, got 200` | The panel restarted the file instead of resuming. The download would corrupt. |
+
+Every one of these was reproduced and checked against a working panel, a panel
+with the wrong secret, an unreachable panel, and a panel that answers 200 to a
+range request.
+
+### Turning it on for everyone, later
+
+Only then does the API need to change, and that is a separate, reversible step:
+point `make_signed_download_url()` at the panel instead of the Worker. Unsetting
+that variable sends every download back to the Worker with no deploy. Until you
+ask for it, nothing does this.
+
 ## Deploying on the panel, step by step
 
 1. Copy this `stream_service/` folder into the server, keeping the folder name
