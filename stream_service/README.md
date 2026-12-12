@@ -9,6 +9,17 @@ It is **not wired up**. The API still mints Worker URLs until you set
 `STREAM_DOWNLOAD_BASE_URL` (see "Wiring it up" below, which is a separate change
 and has not been made).
 
+## Dependencies
+
+`wsgi.py` imports only Werkzeug and gunicorn's runtime — no `requests`, no
+FastAPI, no Starlette. That is deliberate: a Flask egg installs Flask and
+gunicorn and nothing else, and one missing import stops the whole service from
+starting rather than degrading a single feature. Every outbound call (the
+allowance claim, fetching the file) uses `urllib` from the standard library.
+
+Verified by building a venv containing only Flask + gunicorn and running the
+full contract against it, including a resume mid-file.
+
 ## Why bother
 
 Serving from a machine you control lets the transfer use the Drive **API**
@@ -40,7 +51,7 @@ bug the Worker had.
 ## Running it
 
 ```bash
-pip install fastapi uvicorn requests
+pip install -r stream_service/requirements.txt
 STREAM_DL_SECRET=<same as DOWNLOAD_SIGNING_SECRET> \
 CLAIM_URL=https://<your-api-host> \
 ALLOWED_ORIGINS=https://<your-frontend-origin> \
