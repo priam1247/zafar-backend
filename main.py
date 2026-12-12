@@ -1,4 +1,6 @@
 import logging
+import threading
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
@@ -6,16 +8,18 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
+from jose import JWTError, jwt
 from sqlalchemy import inspect, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
+import database
 import models  # noqa: F401 — must be imported so create_all sees the tables
 
 from config import settings
 from database import Base, SessionLocal, engine, get_db
 from email_identity import canonical_email
-from models import ApiErrorEvent
+from models import AdminSiteSettings, ApiErrorEvent, User
 from routers import admin as admin_router
 from routers import auth as auth_router
 from routers import drive as drive_router
@@ -415,6 +419,97 @@ async def security_headers(request: Request, call_next):
         except Exception:
             logging.getLogger(__name__).exception("Could not record API error event")
     return response
+
+
+# --- maintenance mode ------------------------------------------------------
+# The admin setting already existed and the frontend already renders a
+# maintenance screen from /site-config, but the API kept serving every request,
+# so the switch was a banner rather than maintenance. Students could still
+# browse and download while an admin believed the site was closed.
+#
+# Enforced here, in the app, so it covers every endpoint at once and cannot be
+# forgotten in a new router.
+_MAINTENANCE_EXEMPT_PREFIXES = ("/admin",)
+_MAINTENANCE_EXEMPT_PATHS = {"/health", "/health/db", "/site-config"}
+
+# One short cache: this runs on every request, and the flag changes rarely.
+# Toggling it in the admin panel takes effect within this many seconds, and a
+# database hiccup must never take the API down, so failure means "not closed".
+_MAINTENANCE_TTL_SECONDS = 5
+_maintenance_state: dict[str, float | bool] = {"checked_at": 0.0, "closed": False}
+_maintenance_lock = threading.Lock()
+
+
+def _maintenance_closed() -> bool:
+    now = time.monotonic()
+    if now - float(_maintenance_state["checked_at"]) < _MAINTENANCE_TTL_SECONDS:
+        return bool(_maintenance_state["closed"])
+    with _maintenance_lock:
+        now = time.monotonic()
+        if now - float(_maintenance_state["checked_at"]) < _MAINTENANCE_TTL_SECONDS:
+            return bool(_maintenance_state["closed"])
+        closed = False
+        try:
+            with database.SessionLocal() as db:
+                row = db.query(AdminSiteSettings).filter(AdminSiteSettings.id == 1).first()
+                closed = bool(row.maintenance) if row is not None else False
+        except Exception:  # noqa: BLE001 - a DB problem must not close the site
+            logging.getLogger(__name__).warning(
+                "Could not read the maintenance flag; serving normally", exc_info=True
+            )
+            closed = False
+        _maintenance_state["closed"] = closed
+        _maintenance_state["checked_at"] = now
+        return closed
+
+
+def _is_owner(request: Request) -> bool:
+    """True only for a real owner. A malformed or expired token means no."""
+    scheme, _, token = (request.headers.get("authorization") or "").partition(" ")
+    if scheme.lower() != "bearer" or not token.strip():
+        return False
+    try:
+        payload = jwt.decode(
+            token.strip(), settings.jwt_secret_key, algorithms=[settings.jwt_algorithm]
+        )
+    except JWTError:
+        return False
+    if payload.get("sub") is None:
+        return False
+    try:
+        with database.SessionLocal() as db:
+            user = db.query(User).filter(User.username == payload.get("sub")).first()
+            return user is not None and user.role == "owner" and not user.suspended
+    except Exception:  # noqa: BLE001
+        return False
+
+
+@app.middleware("http")
+async def maintenance_mode(request: Request, call_next):
+    path = request.url.path
+    if (
+        request.method != "OPTIONS"
+        and path not in _MAINTENANCE_EXEMPT_PATHS
+        and not path.startswith(_MAINTENANCE_EXEMPT_PREFIXES)
+        and _maintenance_closed()
+        and not _is_owner(request)
+    ):
+        # 503 with Retry-After: the honest answer for "temporarily closed", and
+        # the one that keeps search engines and uptime pingers from deciding the
+        # site is gone for good.
+        return JSONResponse(
+            status_code=503,
+            content={
+                "detail": "The library is temporarily closed for maintenance. Please try again shortly.",
+                "maintenance": True,
+            },
+            headers={
+                "Retry-After": "300",
+                "X-Error-Code": "maintenance",
+                "Cache-Control": "no-store",
+            },
+        )
+    return await call_next(request)
 
 
 @app.exception_handler(HTTPException)
