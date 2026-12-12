@@ -46,6 +46,11 @@ class User(Base):
     reset_code = Column(String, nullable=True)
     reset_code_expires_at = Column(DateTime(timezone=True), nullable=True)
     reset_attempts = Column(Integer, default=0, nullable=False)
+    # When reset_attempts was last raised. The lockout that replaces the old
+    # five-guesses-per-code ceiling is counted over a rolling window and is
+    # independent of how many digits a code has, so it neither fails a student
+    # who mistypes once nor becomes weaker if the code length ever changes.
+    reset_attempts_at = Column(DateTime(timezone=True), nullable=True)
 
     # lazy="noload": downloads are never accessed via this relationship in
     # request code (quota uses a COUNT query) — don't let the ORM

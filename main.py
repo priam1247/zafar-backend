@@ -93,6 +93,10 @@ def _run_migrations():
                 "ALTER TABLE users ADD COLUMN reset_attempts INTEGER DEFAULT 0"
             ))
             conn.execute(text("UPDATE users SET reset_attempts = 0"))
+        if "reset_attempts_at" not in cols:
+            # Timestamp for the rolling lockout window that replaced the old
+            # five-guesses-per-code ceiling.
+            conn.execute(text("ALTER TABLE users ADD COLUMN reset_attempts_at TIMESTAMP"))
 
         if "confirmed" not in dl_cols:
             conn.execute(text(

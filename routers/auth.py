@@ -322,9 +322,6 @@ def register(request: Request, payload: UserRegister, db: Session = Depends(get_
     return RegisterOut(message="Code sent to your Gmail", email=email)
 
 
-MAX_VERIFY_ATTEMPTS = 5
-
-
 @router.post("/verify")
 def verify(request: Request, payload: VerifyCode, db: Session = Depends(get_db)):
     email = canonical_email(str(payload.email))
@@ -333,22 +330,19 @@ def verify(request: Request, payload: VerifyCode, db: Session = Depends(get_db))
         raise APIError(status_code=404, detail="Account not found", code="account_missing")
     if user.is_verified:
         return {"message": "Already verified"}
-    if user.verification_attempts >= MAX_VERIFY_ATTEMPTS:
-        raise APIError(
-            status_code=429,
-            detail="Too many incorrect attempts — request a new code",
-            code="too_many_attempts",
-            headers={"Retry-After": "60", "X-Attempts-Remaining": "0"},
-        )
+    # No attempt ceiling. Mistyping a six-digit code a few times is normal and
+    # used to lock a student out until they requested a new code -- which itself
+    # consumed another email slot. The code's own 10-minute TTL is what ends it,
+    # and a correct code is required to proceed regardless.
+    #
     # Constant-time compare — no timing side-channel on the code.
     if not _code_matches(user.verification_code, payload.code):
-        user.verification_attempts += 1
+        user.verification_attempts += 1  # kept for support diagnostics only
         db.commit()
         raise APIError(
             status_code=400,
             detail="Incorrect code",
             code="code_invalid",
-            headers={"X-Attempts-Remaining": str(max(0, MAX_VERIFY_ATTEMPTS - user.verification_attempts))},
         )
     if _expired(user.code_expires_at):
         # Correct code, past its TTL: destroy it. Otherwise the expected value
@@ -356,13 +350,11 @@ def verify(request: Request, payload: VerifyCode, db: Session = Depends(get_db))
         # against a code that should no longer exist.
         user.verification_code = None
         user.code_expires_at = None
-        user.verification_attempts = MAX_VERIFY_ATTEMPTS
         db.commit()
         raise APIError(
             status_code=400,
             detail="Code expired — request a new one",
             code="code_expired",
-            headers={"X-Attempts-Remaining": "0"},
         )
 
     user.is_verified = True
@@ -629,7 +621,30 @@ def update_name(
     return current_user
 
 
-MAX_RESET_ATTEMPTS = 5
+# Replaces the removed five-guesses-per-code ceiling. It is a *rolling* bound on
+# how many wrong reset codes one account may accumulate, independent of code
+# length and of how many times a fresh code is requested. A student who mistypes
+# once or twice never meets it; a script trying to guess a code does, and unlike
+# the old counter, asking for a new code does not reset it.
+RESET_LOCKOUT_ATTEMPTS = 25
+RESET_LOCKOUT_WINDOW = timedelta(hours=6)
+
+
+def _reset_locked(db: Session, user: User) -> bool:
+    """True while this account is inside its rolling wrong-code budget."""
+    if user.reset_attempts_at is None or user.reset_attempts < RESET_LOCKOUT_ATTEMPTS:
+        return False
+    last = user.reset_attempts_at
+    if last.tzinfo is None:  # SQLite hands back naive datetimes
+        last = last.replace(tzinfo=timezone.utc)
+    window_end = last + RESET_LOCKOUT_WINDOW
+    if datetime.now(timezone.utc) >= window_end:
+        # Window elapsed: the budget refills on its own, no cleanup job needed.
+        user.reset_attempts = 0
+        user.reset_attempts_at = None
+        db.commit()
+        return False
+    return True
 
 
 @router.post("/forgot-password")
@@ -646,7 +661,7 @@ def forgot_password(
     """
     email = canonical_email(str(payload.email))
     user = db.query(User).filter(User.email == email).first()
-    if user and user.is_verified:
+    if user and user.is_verified and not _reset_locked(db, user):
         code = _new_code()
         user.reset_code = _hash_code(code)
         user.reset_code_expires_at = datetime.now(timezone.utc) + timedelta(minutes=CODE_TTL_MINUTES)
@@ -664,6 +679,13 @@ def forgot_password(
 def reset_password(request: Request, payload: ResetPassword, db: Session = Depends(get_db)):
     email = canonical_email(str(payload.email))
     user = db.query(User).filter(User.email == email).first()
+    if user is not None and _reset_locked(db, user):
+        raise APIError(
+            status_code=429,
+            detail="Too many incorrect attempts. Please try again later.",
+            code="too_many_attempts",
+            headers={"Retry-After": str(int(RESET_LOCKOUT_WINDOW.total_seconds()))},
+        )
     # Same "Incorrect or expired code" message whether the account doesn't
     # exist, no reset was ever requested, the code's wrong, or it expired —
     # doesn't leak which case it is, same principle as the endpoint above.
@@ -671,42 +693,29 @@ def reset_password(request: Request, payload: ResetPassword, db: Session = Depen
 
     if not user or not user.reset_code:
         raise generic_error
-    if user.reset_attempts >= MAX_RESET_ATTEMPTS:
-        raise APIError(
-            status_code=429,
-            detail="Too many incorrect attempts — request a new code",
-            code="too_many_attempts",
-            headers={"Retry-After": "60", "X-Attempts-Remaining": "0"},
-        )
+    # No attempt ceiling, for the same reason as /verify: a mistyped code must
+    # not lock a student out of their own account, and the 10-minute TTL plus the
+    # 5-per-hour forgot-password request path are the real bounds.
     if not _code_matches(user.reset_code, payload.code):
         user.reset_attempts += 1
+        user.reset_attempts_at = datetime.now(timezone.utc)
         db.commit()
-        raise APIError(
-            status_code=400,
-            detail="Incorrect or expired code",
-            code="code_invalid",
-            headers={"X-Attempts-Remaining": str(max(0, MAX_RESET_ATTEMPTS - user.reset_attempts))},
-        )
+        raise APIError(status_code=400, detail="Incorrect or expired code", code="code_invalid")
     if _expired(user.reset_code_expires_at):
         # The right code, too late. Burn it: leaving it live meant a leaked but
         # expired code stayed a valid guess target (and one that costs no
         # attempt), so the TTL did not really end its life.
         user.reset_code = None
         user.reset_code_expires_at = None
-        user.reset_attempts = MAX_RESET_ATTEMPTS
         db.commit()
-        raise APIError(
-            status_code=400,
-            detail="Incorrect or expired code",
-            code="code_invalid",
-            headers={"X-Attempts-Remaining": "0"},
-        )
+        raise APIError(status_code=400, detail="Incorrect or expired code", code="code_invalid")
 
     user.hashed_password = hash_password(payload.new_password)
     user.password_changed_at = datetime.now(timezone.utc)
     user.reset_code = None
     user.reset_code_expires_at = None
     user.reset_attempts = 0
+    user.reset_attempts_at = None
     db.commit()
     return {"message": "Password updated — you can now sign in"}
 

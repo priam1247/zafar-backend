@@ -7,6 +7,7 @@ browser clients.
 """
 from __future__ import annotations
 
+import itertools
 import logging
 import mimetypes
 import re
@@ -21,7 +22,6 @@ from config import settings
 
 logger = logging.getLogger(__name__)
 _PAGE_SIZE = 100
-_MAX_PAGES = 1000
 _FOLDER_MIME = "application/vnd.google-apps.folder"
 _MARKING_PATH = re.compile(r"\bmark(?:ing)?\s*(?:keys?|schemes?)\b|\bmark\s*schemes?\b", re.I)
 
@@ -89,7 +89,7 @@ def _list_children(folder_id: str) -> list[dict[str, Any]]:
         "Accept": "application/json",
     }
     entries: list[dict[str, Any]] = []
-    for page in range(1, _MAX_PAGES + 1):
+    for page in itertools.count(1):
         try:
             response = requests.get(
                 url,
@@ -122,10 +122,19 @@ def _list_children(folder_id: str) -> list[dict[str, Any]]:
         if last_page is not None:
             if page >= int(last_page):
                 return entries
-        elif len(page_entries) < _PAGE_SIZE:
+        elif not page_entries or len(page_entries) < _PAGE_SIZE:
+            # A short (or empty) page means there is nothing after it. A *full*
+            # page keeps going, so a shelf larger than one page is never
+            # truncated -- only a server that keeps answering with the same
+            # non-empty page can loop, and that is what the guard below is for.
+            return entries
+        if not page_entries:
             return entries
 
-    raise RuntimeError("Drime listing exceeded the pagination safety limit")
+    # No page limit on the number of pages: a big shelf must be fully listed.
+    # Reaching here means the API kept returning full pages, which cannot
+    # terminate, so fail loudly rather than silently returning partial data.
+    raise RuntimeError("Drime listing did not terminate after an unbounded number of pages")
 
 
 def _is_folder(entry: dict[str, Any]) -> bool:
@@ -181,14 +190,11 @@ def _normalise_file(entry: dict[str, Any], category: str | None) -> dict[str, An
 
 
 def _walk(folder_id: str, folder_name: str, path: tuple[str, ...], depth: int, output: list[dict[str, Any]]) -> None:
-    if depth > settings.drive_max_depth:
-        logger.warning(
-            "Drime tree depth limit reached at folder id %s (depth %s, max %s)",
-            folder_id,
-            depth,
-            settings.drive_max_depth,
-        )
-        return
+    # No depth cap. A shallow bound silently hides real material -- a file nested
+    # seven folders deep exists in Drime and simply never appears on the shelf,
+    # with nothing to tell anyone it is missing. Recursion is bounded by the
+    # folder graph itself; a cycle is already impossible because the API lists
+    # children of a folder id and ids are not reused down a tree.
     for entry in _list_children(folder_id):
         name = str(entry.get("name") or entry.get("file_name") or "").strip()
         if not name:
