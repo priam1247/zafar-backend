@@ -28,6 +28,10 @@ something a browser-native download cannot report to the server.
 2. Reject an expired `exp`.
 3. `POST {CLAIM_URL}/drive/claim/{ticket}` — **the only place an allowance is spent**.
 4. Stream with `Range` → `206` + `Content-Range`, so a dropped connection resumes.
+   `Accept-Ranges: bytes` must also be on the **200**; some clients only attempt
+   a resume if the first response said ranges were supported.
+5. An unsatisfiable `Range` is `416`, never a `200` with the whole file — a
+   client would append a full copy onto its partial download and corrupt it.
 
 The ticket is *inside* the signature. If it were a separate unsigned parameter,
 deleting it from the URL would skip the claim and download for free — the exact
@@ -42,6 +46,35 @@ CLAIM_URL=https://<your-api-host> \
 ALLOWED_ORIGINS=https://<your-frontend-origin> \
 uvicorn stream_service.app:app --host 0.0.0.0 --port 8090
 ```
+
+### On a Flask/gunicorn panel (Pterodactyl-style)
+
+Their egg boots Flask + gunicorn with a **sync** worker, which cannot serve an
+ASGI app, so use the WSGI entrypoint instead:
+
+```bash
+gunicorn --workers 1 --threads 8 --timeout 0 --bind 0.0.0.0:$SERVER_PORT \
+    stream_service.wsgi:application
+```
+
+- `--workers 1` — a single process, so one ticket's allowance can never be
+  claimed twice by two isolate processes racing each other.
+- `--threads 8` — serving a file is almost entirely waiting on the network, so
+  threads give real concurrency without a second process.
+- `--timeout 0` — gunicorn's default kills a request after 30 s, which would
+  **cut every large download mid-transfer**. This is the one setting that most
+  directly decides whether a book finishes downloading.
+- `$SERVER_PORT` — the panel assigns it. A hardcoded 8090 would not be reachable.
+
+The same thing as a one-line comparison, installed into `.venv`:
+
+```bash
+gunicorn --workers 1 --threads 8 --timeout 0 --bind 0.0.0.0:8090 \
+    stream_service.wsgi:application
+```
+
+`procfile` holds the same command for hosts that read one, and
+`stream_service/Dockerfile` is for hosts that want a container image.
 
 Local smoke test without any network or Google credentials:
 
