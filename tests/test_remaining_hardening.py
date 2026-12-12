@@ -628,3 +628,49 @@ def test_papers_sort_param_is_validated(client, verified_user_token, monkeypatch
         "/drive/papers?section=papers&sort=bogus", headers=auth_headers(verified_user_token)
     )
     assert response.status_code == 422
+
+
+def test_drive_walk_survives_a_folder_cycle(monkeypatch):
+    """A shortcut pointing at an ancestor must not take the library down.
+
+    Removing the depth cap removed the only accidental backstop: with no bound
+    at all, a cyclic folder graph recursed until RecursionError, so *every*
+    listing for that section failed. The visited-id set is the real bound.
+    """
+    import drive_service
+
+    drive_service.clear_cache()
+    children = {
+        "root": [{"id": "A", "name": "A", "mimeType": "application/vnd.google-apps.folder"}],
+        "A": [
+            {"id": "B", "name": "B", "mimeType": "application/vnd.google-apps.folder"},
+            {"id": "pdf-a", "name": "A Paper.pdf", "mimeType": "application/pdf"},
+        ],
+        "B": [
+            # A shortcut/link that points back at the grandparent.
+            {"id": "A", "name": "A again", "mimeType": "application/vnd.google-apps.folder"},
+            {"id": "pdf-b", "name": "B Paper.pdf", "mimeType": "application/pdf"},
+        ],
+    }
+    monkeypatch.setattr(drive_service, "list_children", lambda folder: list(children.get(folder, [])))
+    files = drive_service.list_files_recursive("root", force_refresh=True)
+    drive_service.clear_cache()
+
+    assert sorted(f["id"] for f in files) == ["pdf-a", "pdf-b"]
+
+
+def test_drive_shortcut_entries_are_skipped_not_listed(monkeypatch):
+    """A shortcut is not downloadable, so it must not appear as a dead row."""
+    import drive_service
+
+    drive_service.clear_cache()
+    children = {
+        "root": [
+            {"id": "sc-1", "name": "Shortcut.pdf", "mimeType": "application/vnd.google-apps.shortcut"},
+            {"id": "pdf-1", "name": "Real.pdf", "mimeType": "application/pdf"},
+        ],
+    }
+    monkeypatch.setattr(drive_service, "list_children", lambda folder: list(children.get(folder, [])))
+    files = drive_service.list_files_recursive("root", force_refresh=True)
+    drive_service.clear_cache()
+    assert [f["id"] for f in files] == ["pdf-1"]
