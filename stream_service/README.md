@@ -9,6 +9,36 @@ It is **not wired up**. The API still mints Worker URLs until you set
 `STREAM_DOWNLOAD_BASE_URL` (see "Wiring it up" below, which is a separate change
 and has not been made).
 
+## Deploying on the panel, step by step
+
+1. Copy this `stream_service/` folder into the server, keeping the folder name
+   (`/home/container/stream_service/`), so `stream_service.wsgi` resolves.
+2. Put `werkzeug==3.1.3` and `gunicorn==23.0.0` in the requirements file the
+   install step reads, and set **Install dependencies on startup** to **On**.
+3. Set **Startup Command** to `python stream_service/run.py` and leave it.
+4. Set these environment variables:
+
+   | Variable | Value |
+   |---|---|
+   | `STREAM_DL_SECRET` | the API's `DOWNLOAD_SIGNING_SECRET`, character for character |
+   | `CLAIM_URL` | the API base URL, e.g. `https://<api-host>` (no trailing path) |
+   | `ALLOWED_ORIGINS` | the frontend origin, e.g. `https://<site>` |
+   | `DRIME_API_KEY` | the same key the API uses |
+
+   Leave `GOOGLE_ACCESS_TOKEN` unset. The Drive path needs a token that expires
+   in about an hour, and nothing here refreshes it yet, so start Drime-only.
+5. Start it and read the console. You should see `[run] port : 2747`, the
+   resolved command, then gunicorn's `Listening at: http://0.0.0.0:2747`.
+6. Check the deployment without touching the API. Mint a ticket with
+   `POST /drive/download/<file_id>`, copy the `url` it returns, and replace the
+   host with `https://study.xsystemsdomains.xyz`. The signature does not cover
+   the host, so the link stays valid and the file should download from the panel.
+7. Then, and only then, point the API at it as described in "Wiring it up".
+
+`STARTUP_COMMAND=python` and `INSTALL_DEPENDENCIES=On` are the two panel settings
+most likely to be wrong, and both fail in ways that look like a broken app rather
+than a wrong setting. `run.py` prints enough to tell them apart.
+
 ## Dependencies
 
 `wsgi.py` imports only Werkzeug and gunicorn's runtime — no `requests`, no
@@ -50,42 +80,86 @@ bug the Worker had.
 
 ## Running it
 
+The WSGI entrypoint, which is what this deployment uses:
+
 ```bash
 pip install -r stream_service/requirements.txt
 STREAM_DL_SECRET=<same as DOWNLOAD_SIGNING_SECRET> \
 CLAIM_URL=https://<your-api-host> \
 ALLOWED_ORIGINS=https://<your-frontend-origin> \
-uvicorn stream_service.app:app --host 0.0.0.0 --port 8090
+SERVER_PORT=2747 \
+python stream_service/run.py
 ```
 
-### On a Flask/gunicorn panel (Pterodactyl-style)
-
-Their egg boots Flask + gunicorn with a **sync** worker, which cannot serve an
-ASGI app, so use the WSGI entrypoint instead:
+Or the same thing without the launcher, for a host that does pass the command
+through a shell:
 
 ```bash
-gunicorn --workers 1 --threads 8 --timeout 0 --bind 0.0.0.0:$SERVER_PORT \
+gunicorn --workers 1 --threads 8 --timeout 0 --bind 0.0.0.0:2747 \
     stream_service.wsgi:application
 ```
 
+`stream_service/app.py` is a separate, optional ASGI entrypoint for a host that
+runs `uvicorn` (`uvicorn stream_service.app:app`). It needs FastAPI, which the
+panel's egg does not install. Both entrypoints share every decision through
+`policy.py`, so they cannot disagree about what a download costs.
+
+### On X Systems Hosting (the panel in use)
+
+Their egg runs a **fixed** startup command that cannot be edited:
+
+    /usr/local/bin/xs-web python
+
+That wrapper installs `INSTALL_DEPENDENCIES` (this folder's `requirements.txt`)
+and then executes `STARTUP_COMMAND`. Two facts follow from it:
+
+- The startup command is a **variable**, not something you type, so a Procfile is
+  never read. There is no Procfile here for that reason.
+- The egg's default `STARTUP_COMMAND` is `python`, which is what you should
+  **keep**. `python stream_service/run.py` is exactly what this deployment wants.
+
+`run.py` then does the part a fixed command cannot: it reads `SERVER_PORT`,
+builds the gunicorn command, and replaces itself with it.
+
+Set **Startup Command** to:
+
+    python stream_service/run.py
+
+and leave it alone. Do not put `$SERVER_PORT` in it. If the egg does not pass
+the variable through a shell, the `$` reaches gunicorn literally and the server
+binds to a port name instead of a port — the process stays up and answers
+nothing, which looks like a broken deploy rather than a config mistake.
+
+What `run.py` decides, and why each part matters:
+
 - `--workers 1` — a single process, so one ticket's allowance can never be
-  claimed twice by two isolate processes racing each other.
+  claimed twice by two processes racing each other.
 - `--threads 8` — serving a file is almost entirely waiting on the network, so
   threads give real concurrency without a second process.
 - `--timeout 0` — gunicorn's default kills a request after 30 s, which would
-  **cut every large download mid-transfer**. This is the one setting that most
-  directly decides whether a book finishes downloading.
-- `$SERVER_PORT` — the panel assigns it. A hardcoded 8090 would not be reachable.
+  **cut every large download mid-transfer**. This one setting most directly
+  decides whether a book finishes downloading.
+- `--bind 0.0.0.0:$SERVER_PORT` — every interface, on the panel's own port, so
+  the domain in front of it can reach the container.
+- `--access-logfile -` — request lines in the console, so a failed download can
+  be diagnosed from the panel alone.
 
-The same thing as a one-line comparison, installed into `.venv`:
+It prints what it resolved before starting, so the console shows the port and
+the command even when nothing else works:
 
-```bash
-gunicorn --workers 1 --threads 8 --timeout 0 --bind 0.0.0.0:8090 \
-    stream_service.wsgi:application
-```
+    [run] port      : 2747
+    [run] command   : gunicorn --workers 1 --threads 8 --timeout 0 ... --bind 0.0.0.0:2747 ...
 
-`procfile` holds the same command for hosts that read one, and
-`stream_service/Dockerfile` is for hosts that want a container image.
+If `STARTUP_COMMAND` has been set to a real gunicorn command, `run.py` respects
+it and only substitutes the port. If it still contains `$PORT`, `$SERVER_PORT`,
+`${PORT}` or `{{PORT}}`, those are replaced with the real number. A gunicorn
+command with no `--bind` gets one added, because gunicorn's own default is
+`127.0.0.1:8000` and nothing outside the container can reach that.
+
+Verified live on a host port of 2747 with the egg's own `STARTUP_COMMAND=python`:
+health, stream, a mid-file resume that reassembled byte-identical, the
+completeness probe, 416 for an impossible range, and 429 with the API's
+`Retry-After`.
 
 Local smoke test without any network or Google credentials:
 

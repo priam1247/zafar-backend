@@ -83,6 +83,9 @@ def test_wsgi_fixture_rejects_unsatisfiable_range(tmp_path):
 
 
 def test_asgi_fixture_matches_wsgi(tmp_path):
+    """The ASGI path is optional; a host that never runs uvicorn has no FastAPI,
+    and this comparison simply does not apply there."""
+    pytest.importorskip("fastapi", reason="the ASGI entrypoint is not deployed here")
     from stream_service import app
 
     payload, code, content_range = app.open_fixture(str(_fixture(tmp_path)), "f1", "bytes=-50")
