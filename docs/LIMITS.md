@@ -29,7 +29,15 @@ add one without changing this file and the policy guard in
 
 `POST /drive/download/{file_id}` mints a signed URL and a ticket id but charges
 nothing. The allowance is spent by `POST /drive/claim/{token}`, which the
-download proxy calls on the first byte range. Consequences:
+download proxy calls on the first byte range. **That is the only place in the
+service that spends a unit** — `POST /drive/confirm/{id}` is a deprecated no-op
+kept so older clients do not error.
+
+The ticket is part of the signed URL message (`source.fileId.expiry.ticket`). It
+is deliberately *not* a separate query parameter the proxy reads: that would let
+anyone delete `&ticket=` from the URL and download without ever touching the
+allowance. A URL with a missing, stripped or altered ticket fails signature
+verification with 403. Consequences:
 
 - **Retrying is free.** An attempt that fails before transferring a byte costs
   nothing, so a broken file cannot eat a Books allowance.

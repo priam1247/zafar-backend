@@ -206,14 +206,20 @@ def make_signed_download_url(
     if source not in {"google", "drime"}:
         raise APIError(status_code=500, detail="Download source is not supported", code="download_source_unavailable")
 
+    if not ticket:
+        # Nothing may download without a ticket: it is the only thing that can
+        # spend an allowance unit, and it is covered by the signature.
+        raise APIError(status_code=500, detail="A download ticket is required", code="download_signing_unavailable")
+
     expiry = int(time.time()) + settings.download_link_ttl_seconds
-    msg = f"{source}.{file_id}.{expiry}".encode()
+    # The ticket is part of the signed message so it cannot be stripped from the
+    # URL to skip the allowance claim.
+    msg = f"{source}.{file_id}.{expiry}.{ticket}".encode()
     sig = hmac.new(settings.download_signing_secret.encode(), msg, hashlib.sha256).digest()
     sig_b64 = base64.urlsafe_b64encode(sig).decode().rstrip("=")
     base = settings.download_proxy_base_url.rstrip("/")
-    url = f"{base}/dl/{source}/{quote(file_id, safe='')}?exp={expiry}&sig={sig_b64}&name={quote(file_name)}"
-    if ticket:
-        # The proxy quotes this back to POST /drive/claim so the allowance is
-        # spent when bytes move, not when the ticket is minted.
-        url += f"&ticket={quote(ticket, safe='')}"
-    return url
+    return (
+        f"{base}/dl/{source}/{quote(file_id, safe='')}"
+        f"?exp={expiry}&sig={sig_b64}&name={quote(file_name)}"
+        f"&ticket={quote(ticket, safe='')}"
+    )

@@ -12,21 +12,35 @@ const testOrigin = "https://library.example.test";
 const env = {
   ALLOWED_ORIGINS: testOrigin,
   DL_SECRET: "unit-test-signing-secret",
+  CLAIM_URL: "https://api.example.test",
 };
 
-async function signedRequest(source = "google", headers = {}) {
+/** Stub fetch: the claim always succeeds, everything else is `upstream`. */
+function stubFetch(upstream) {
+  return async (url, options) => {
+    if (String(url).includes("/drive/claim/")) return new Response("{}", { status: 200 });
+    return upstream(url, options);
+  };
+}
+
+const TEST_TICKET = "tok-default";
+
+async function signedRequest(source = "google", headers = {}, ticket = TEST_TICKET) {
   const fileId = "drive-file-123";
   const exp = String(Math.floor(Date.now() / 1000) + 60);
   const key = await crypto.subtle.importKey(
     "raw", new TextEncoder().encode(env.DL_SECRET),
     { name: "HMAC", hash: "SHA-256" }, false, ["sign"]
   );
+  // The ticket is inside the signed message; the proxy refuses a URL whose
+  // ticket is missing or was tampered with.
   const signature = await crypto.subtle.sign(
-    "HMAC", key, new TextEncoder().encode(`${source}.${fileId}.${exp}`)
+    "HMAC", key, new TextEncoder().encode(`${source}.${fileId}.${exp}.${ticket}`)
   );
   const sig = Buffer.from(signature).toString("base64url");
   return new Request(
-    `https://worker.example.test/dl/${source}/${fileId}?exp=${exp}&sig=${sig}&name=paper.pdf`,
+    `https://worker.example.test/dl/${source}/${fileId}`
+      + `?exp=${exp}&sig=${sig}&name=paper.pdf&ticket=${encodeURIComponent(ticket)}`,
     { headers: { Origin: testOrigin, ...headers } }
   );
 }
@@ -49,10 +63,10 @@ test("only the new production domain receives CORS permission", async () => {
 
 test("HTML Drive interstitial returns an uncached 502", async () => {
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () => new Response("<html>scan page</html>", {
+  globalThis.fetch = stubFetch(async () => new Response("<html>scan page</html>", {
     status: 200,
     headers: { "Content-Type": "text/html; charset=utf-8" },
-  });
+  }));
   try {
     const response = await worker.fetch(await signedRequest(), env);
     assert.equal(response.status, 502);
@@ -72,7 +86,7 @@ test("Drime downloads use the Drime API key and preserve Range responses", async
   let upstreamUrl;
   let authorization;
   let upstreamRange;
-  globalThis.fetch = async (url, options) => {
+  globalThis.fetch = stubFetch(async (url, options) => {
     upstreamUrl = String(url);
     authorization = options.headers.get("Authorization");
     upstreamRange = options.headers.get("Range");
@@ -84,7 +98,7 @@ test("Drime downloads use the Drime API key and preserve Range responses", async
         "Accept-Ranges": "bytes",
       },
     });
-  };
+  });
   try {
     const drimeEnv = { ...env, DRIME_API_KEY: "private-test-api-key" };
     const response = await worker.fetch(
@@ -105,7 +119,7 @@ test("Drime downloads use the Drime API key and preserve Range responses", async
 test("Range is forwarded and 206 response headers/body pass through", async () => {
   const originalFetch = globalThis.fetch;
   let upstreamRange;
-  globalThis.fetch = async (_url, options) => {
+  globalThis.fetch = stubFetch(async (_url, options) => {
     upstreamRange = options.headers.get("Range");
     return new Response("partial bytes", {
       status: 206,
@@ -115,7 +129,7 @@ test("Range is forwarded and 206 response headers/body pass through", async () =
         "Accept-Ranges": "bytes",
       },
     });
-  };
+  });
   try {
     const response = await worker.fetch(await signedRequest("google", { Range: "bytes=0-12" }), env);
     assert.equal(upstreamRange, "bytes=0-12");
@@ -137,7 +151,7 @@ async function signedRequestWithTicket(ticket, env2 = env) {
     { name: "HMAC", hash: "SHA-256" }, false, ["sign"]
   );
   const signature = await crypto.subtle.sign(
-    "HMAC", key, new TextEncoder().encode(`google.${fileId}.${exp}`)
+    "HMAC", key, new TextEncoder().encode(`google.${fileId}.${exp}.${ticket}`)
   );
   const sig = Buffer.from(signature).toString("base64url");
   return new Request(
@@ -190,18 +204,50 @@ test("a spent allowance is reported as 429, not as a generic failure", async () 
   }
 });
 
-test("a ticket minted before claims existed still downloads", async () => {
+test("a missing ticket is refused rather than served uncharged", async () => {
+  // There is no longer a ticketless path: it would be a free-download bypass.
   const originalFetch = globalThis.fetch;
-  const calls = [];
-  globalThis.fetch = async (url) => {
-    calls.push(String(url));
-    return new Response("pdf-bytes", { status: 200, headers: { "Content-Type": "application/pdf" } });
-  };
+  let fetched = false;
+  globalThis.fetch = async () => { fetched = true; return new Response("BYTES", { status: 200 }); };
   try {
-    // No `ticket` query param and no CLAIM_URL: nothing to claim.
-    const response = await worker.fetch(await signedRequest(), env);
-    assert.equal(response.status, 200);
-    assert.ok(!calls.some((url) => url.includes("/drive/claim/")));
+    const response = await worker.fetch(await signedRequest("google", {}, ""), {
+      ...env, CLAIM_URL: "https://api.test",
+    });
+    assert.equal(response.status, 403);
+    assert.equal(fetched, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("the ticket is inside the signature, so it cannot be stripped", async () => {
+  // Regression: the ticket was a separate unsigned query parameter, so deleting
+  // "&ticket=..." made the proxy skip the claim entirely and stream the file --
+  // an exhausted allowance could be bypassed by editing the URL.
+  const fileId = "drive-file-123";
+  const exp = String(Math.floor(Date.now() / 1000) + 60);
+  const ticket = "tok-signed";
+  const key = await crypto.subtle.importKey(
+    "raw", new TextEncoder().encode(env.DL_SECRET),
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]
+  );
+  const sigFor = async (message) =>
+    Buffer.from(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message))).toString("base64url");
+
+  // A signature minted for the ticketless message must not be accepted.
+  const ticketlessSig = await sigFor(`google.${fileId}.${exp}`);
+  const stripped = new Request(
+    `https://worker.example.test/dl/google/${fileId}?exp=${exp}&sig=${ticketlessSig}&name=book.pdf`,
+    { headers: { Origin: testOrigin } }
+  );
+
+  let fetched = false;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => { fetched = true; return new Response("BYTES", { status: 200 }); };
+  try {
+    const response = await worker.fetch(stripped, { ...env, CLAIM_URL: "https://api.test" });
+    assert.equal(response.status, 403, "a URL without a signed ticket must be refused");
+    assert.equal(fetched, false, "no bytes may be fetched for an unsigned ticket");
   } finally {
     globalThis.fetch = originalFetch;
   }

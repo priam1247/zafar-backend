@@ -100,24 +100,47 @@ def test_make_signed_download_url_is_verifiable(monkeypatch):
     monkeypatch.setattr(config.settings, "download_signing_secret", "test-signing-secret")
     monkeypatch.setattr(config.settings, "download_link_ttl_seconds", 300)
 
+    from urllib.parse import unquote
+
     from auth import make_signed_download_url
-    url = make_signed_download_url("file-123", "Some Paper.pdf")
+    url = make_signed_download_url("file-123", "Some Paper.pdf", ticket="tok-abc")
 
     assert url.startswith("https://zafar-dl.example.workers.dev/dl/google/file-123?")
     params = dict(p.split("=", 1) for p in url.split("?", 1)[1].split("&"))
-    assert "exp" in params and "sig" in params
+    assert {"exp", "sig", "ticket"} <= set(params)
 
-    msg = f"google.file-123.{params['exp']}".encode()
+    # The ticket is part of the signed message, so it cannot be stripped from the
+    # URL to skip the allowance claim.
+    msg = f"google.file-123.{params['exp']}.{unquote(params['ticket'])}".encode()
     expected_sig = hmac.new(b"test-signing-secret", msg, hashlib.sha256).digest()
     expected_b64 = base64.urlsafe_b64encode(expected_sig).decode().rstrip("=")
     assert params["sig"] == expected_b64
 
-    drime_url = make_signed_download_url("DrimeHash_123", "Drime Paper.pdf", source="drime")
+    # A signature computed without the ticket must NOT match.
+    ticketless = f"google.file-123.{params['exp']}".encode()
+    ticketless_sig = hmac.new(b"test-signing-secret", ticketless, hashlib.sha256).digest()
+    assert params["sig"] != base64.urlsafe_b64encode(ticketless_sig).decode().rstrip("=")
+
+    drime_url = make_signed_download_url(
+        "DrimeHash_123", "Drime Paper.pdf", source="drime", ticket="tok-drime"
+    )
     assert drime_url.startswith("https://zafar-dl.example.workers.dev/dl/drime/DrimeHash_123?")
     drime_params = dict(p.split("=", 1) for p in drime_url.split("?", 1)[1].split("&"))
-    drime_msg = f"drime.DrimeHash_123.{drime_params['exp']}".encode()
+    drime_msg = f"drime.DrimeHash_123.{drime_params['exp']}.{unquote(drime_params['ticket'])}".encode()
     drime_sig = hmac.new(b"test-signing-secret", drime_msg, hashlib.sha256).digest()
     assert drime_params["sig"] == base64.urlsafe_b64encode(drime_sig).decode().rstrip("=")
+
+
+def test_a_download_url_cannot_be_minted_without_a_ticket(monkeypatch):
+    import config
+    monkeypatch.setattr(config.settings, "download_proxy_base_url", "https://zafar-dl.example.workers.dev")
+    monkeypatch.setattr(config.settings, "download_signing_secret", "test-signing-secret")
+
+    import pytest
+    from fastapi import HTTPException
+    from auth import make_signed_download_url
+    with pytest.raises(HTTPException, match="A download ticket is required"):
+        make_signed_download_url("file-123", "Some Paper.pdf")
 
 
 def test_make_signed_download_url_fails_without_signing_config(monkeypatch):
@@ -129,7 +152,7 @@ def test_make_signed_download_url_fails_without_signing_config(monkeypatch):
     from fastapi import HTTPException
     from auth import make_signed_download_url
     with pytest.raises(HTTPException, match="Download signing is not configured"):
-        make_signed_download_url("file-123", "Some Paper.pdf")
+        make_signed_download_url("file-123", "Some Paper.pdf", ticket="tok")
 
 
 def test_categories_endpoint_returns_distinct_sorted_categories(client, fake_drive_tree, verified_user_token):
