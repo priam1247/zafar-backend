@@ -541,3 +541,60 @@ def test_no_wsgi_py_anywhere_says_so_instead_of_starting_nothing(tmp_path):
     with pytest.raises(module.LaunchError) as caught:
         module.detect_layout(str(tmp_path))
     assert "wsgi.py" in str(caught.value)
+
+
+# --- the launcher must never run itself -------------------------------------
+# A real deploy set STARTUP_COMMAND to `python run.py`, which was taken literally:
+# the launcher re-ran itself in a loop, the log filled with "[run] command :
+# python run.py", and nothing ever listened on a port. It looked like a dead
+# server rather than a wrong command.
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python run.py",
+        "python3 run.py",
+        "python ./run.py",
+        "python /home/container/run.py",
+        "python  run.py",  # the panel may store extra spacing
+    ],
+)
+def test_every_spelling_of_running_this_script_is_recognised(command):
+    assert runner.is_this_launcher(command) is True
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python",
+        "/usr/local/bin/python",
+        "python app.py",
+        "gunicorn wsgi:application",
+        "node index.js",
+        "",
+    ],
+)
+def test_a_real_command_is_not_mistaken_for_the_launcher(command):
+    assert runner.is_this_launcher(command) is False
+
+
+@pytest.mark.parametrize("command", ["python run.py", "python3 ./run.py", "python /home/container/run.py"])
+def test_the_launcher_in_the_startup_command_is_replaced_by_a_server(command):
+    """The whole bug: this must resolve to gunicorn, never to itself."""
+    resolved = runner.resolve_command({"STARTUP_COMMAND": command})
+    # The default command is a template: {port} and {target} are filled by
+    # build_argv, so check the shape here and the finished command below.
+    assert "gunicorn" in resolved
+    assert "{target}" in resolved
+
+
+def test_a_genuinely_different_command_is_still_respected():
+    command = "gunicorn --workers 2 --bind 0.0.0.0:9999 wsgi:application"
+    assert runner.resolve_command({"STARTUP_COMMAND": command}) == command
+
+
+def test_the_target_is_filled_in_for_both_layouts():
+    argv = runner.build_argv({"SERVER_PORT": "2747", "STARTUP_COMMAND": "python run.py"})
+    assert argv[-1].endswith("wsgi:application")
+    assert "{target}" not in " ".join(argv)

@@ -28,14 +28,17 @@ TOKENS = (
     "${PORT}", "${SERVER_PORT}",
 )
 # "just run python" is the egg's placeholder, not a real command.
+# Commands that are NOT a server: the egg's own placeholder `python`, and — the
+# important one — this very launcher. If `python run.py` is not recognised here, it
+# is taken literally and re-runs itself, forever: the log fills with
+# "[run] command : python run.py" and nothing ever listens. That happened on a
+# real deploy, so the check is by filename, not by an exhaustive list.
 PLACEHOLDERS = {
     "",
     "python",
     "python3",
     "/usr/local/bin/python",
     "/usr/local/bin/python3",
-    "python panel_downloader/run.py",
-    "python3 panel_downloader/run.py",
 }
 DEFAULT_ARGS = "--workers 1 --threads 8 --timeout 0 --access-logfile -"
 DEFAULT_COMMAND = (
@@ -92,12 +95,39 @@ def detect_layout(root: str | None = None) -> tuple[str, str]:
     )
 
 
+def is_this_launcher(command: str) -> bool:
+    """True when the command is this script being started again.
+
+    Matched on the script filename, so `python run.py`, `python3 run.py`,
+    `python ./run.py` and an absolute path all count. Re-running ourselves starts
+    no server, so it must be replaced by a real one.
+    """
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return False
+    if not argv:
+        return False
+    first = os.path.basename(argv[0])
+    if not first.startswith("python"):
+        return False
+    launcher = os.path.basename(os.path.abspath(__file__))
+    for argument in argv[1:]:
+        if argument.startswith("-"):
+            continue
+        if os.path.basename(argument) == launcher:
+            return True
+    return False
+
+
 def resolve_command(env=None) -> str:
     env = os.environ if env is None else env
     given = (env.get("STARTUP_COMMAND") or "").strip()
-    if given and " ".join(given.split()) not in PLACEHOLDERS:
-        return given
-    return DEFAULT_COMMAND.format(host=HOST, port="{port}", target="{target}")
+    if not given:
+        return DEFAULT_COMMAND.format(host=HOST, port="{port}", target="{target}")
+    if " ".join(given.split()) in PLACEHOLDERS or is_this_launcher(given):
+        return DEFAULT_COMMAND.format(host=HOST, port="{port}", target="{target}")
+    return given
 
 
 def substitute_port(command: str, host: str, port: int) -> str:
