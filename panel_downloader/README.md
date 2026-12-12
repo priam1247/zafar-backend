@@ -1,0 +1,126 @@
+# Panel downloader
+
+Serves library files from the X Systems panel, with the Cloudflare Worker not
+involved.
+
+```
+student's browser -> panel (this) -> Drime -> back to the browser
+```
+
+Only Drime files for now. Google is a later step, because it needs a token that
+expires hourly and nothing refreshes it yet.
+
+## Why it exists
+
+Downloads through the Worker fail for the largest Google books, because Google's
+`uc` endpoint answers with an HTML virus-scan page instead of the file. Serving
+from a machine you control also means the byte count is visible, so "did the
+transfer actually finish?" becomes answerable.
+
+## The contract
+
+    GET /dl/drime/{fileId}?exp=<unix>&sig=<b64url>&name=<file>&ticket=<token>
+
+1. Verify `sig`: HMAC-SHA256 over `"drime.{fileId}.{exp}.{ticket}"` with
+   `STREAM_DL_SECRET`. The ticket is **inside** the signature, so it cannot be
+   stripped from the URL to skip the allowance.
+2. Refuse an expired `exp`.
+3. `POST {CLAIM_URL}/drive/claim/{ticket}` — the **only** place an allowance is
+   spent. A repeated claim (resume, retry, second connection) is free, because the
+   API itself is idempotent per ticket.
+4. Forward `Range` to Drime and stream back, so an interrupted download resumes.
+
+Also available: `GET /healthz`.
+
+## Setup
+
+Copy this folder to the server as `/home/container/panel_downloader/`, then:
+
+```bash
+cp panel_downloader/env.example panel_downloader/.env
+# edit .env and fill in the three values below
+```
+
+| Setting | Value |
+|---|---|
+| `STREAM_DL_SECRET` | the API's `DOWNLOAD_SIGNING_SECRET`, character for character |
+| `CLAIM_URL` | the API base, e.g. `https://bloody-brigitta-ahzafar-de9b1709.koyeb.app` |
+| `DRIME_API_KEY` | the same Drime key the Worker uses |
+
+`.env` is git-ignored, so these never reach GitHub. Values are read literally —
+`$` and backticks are **not** expanded, because a mangled secret would show up as
+a 403 that looks like a wrong password.
+
+**Startup Command:** `python panel_downloader/run.py` — leave it alone, and do
+not put `$SERVER_PORT` in it. If that text is not run through a shell, the literal
+`$SERVER_PORT` reaches gunicorn and the server binds nothing; the process stays up
+and answers nothing.
+
+`run.py` reads `SERVER_PORT` itself, builds the gunicorn command, and prints what
+it decided:
+
+```
+[run] command : gunicorn --workers 1 --threads 8 --timeout 0 --access-logfile - --bind 0.0.0.0:2747 panel_downloader.wsgi:application
+```
+
+- `--workers 1` — one process, so a ticket can never be claimed twice in parallel.
+- `--threads 8` — serving a file is nearly all waiting on the network.
+- `--timeout 0` — gunicorn's 30-second default would **cut every large download
+  mid-transfer**. This one setting decides whether a book finishes.
+
+## Proving it works
+
+```bash
+curl https://study.xsystemsdomains.xyz/healthz
+# {"status":"ok","source":"drime"}
+```
+
+Then, with a real download:
+
+1. On the website, start a download and copy the link the browser uses.
+2. Replace the host with `https://study.xsystemsdomains.xyz`.
+3. Open it. The link stays valid because the signature covers the path and query,
+   **not the host**.
+
+To prove the resume rather than assume it, cut the connection partway and ask for
+the rest with `Range: bytes=<bytes you already have>-`. You must get `206` with a
+`Content-Range` starting at exactly that byte; the two parts must join to make a
+file that opens.
+
+## When something fails
+
+| You see | Cause |
+|---|---|
+| `503 {"status":"unconfigured","missing":"..."}` | A setting in `.env` is blank. The field names the one. |
+| `403 Invalid signature` | `STREAM_DL_SECRET` differs from the API's `DOWNLOAD_SIGNING_SECRET`. One wrong character is enough. |
+| `403 Link expired` | The link is older than the API's TTL (24 h). Get a fresh one. |
+| `403 This download link is no longer valid` | The API rejected the ticket. |
+| `429 Daily download limit reached` | Correct behaviour. `Retry-After` says when to return. |
+| `404 Not found` | A `/dl/google/...` link, which this host does not serve yet, or a bad path. |
+| `502 Drime rejected the API key` | `DRIME_API_KEY` is wrong or expired. |
+| `502 Drime returned a page instead of the file` | Drime sent HTML, not a PDF. Refusing beats saving a broken file. |
+| `502 Drime did not honour the range request` | Drime answered 206 with a different window than asked. Refusing beats corrupting a resumed download. |
+| `502 The download could not be started` | The panel could not reach `CLAIM_URL`. Check the API is up. |
+
+## Turning it on for the website
+
+Not done, and not needed to test. When you want it:
+
+```
+DOWNLOAD_PROXY_BASE_URL = https://study.xsystemsdomains.xyz
+```
+
+in Koyeb. Every newly minted link then points here; links already issued keep
+working on the Worker until they expire. Put the old value back to undo it — no
+deploy either way.
+
+## Limits, stated plainly
+
+- **Drime only.** `/dl/google/...` answers 404 rather than a broken file.
+- **One process.** Chosen so a ticket is never claimed twice; concurrency comes
+  from threads.
+- **No byte accounting yet.** The service knows how many bytes it sent, but no
+  code uses that number. Charging on completed transfers is possible later; it is
+  not implemented.
+- **It trusts the API** for the allowance. If `CLAIM_URL` is unreachable, it
+  refuses to serve rather than serve uncharged.
