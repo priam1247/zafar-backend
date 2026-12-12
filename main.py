@@ -25,7 +25,10 @@ from site_settings import public_settings
 logger = logging.getLogger(__name__)
 
 
-MIGRATION_VERSION = "2026-12-05"  # bump when adding a step below
+# Bump this whenever a step is added below. Reusing a version string that an
+# earlier release already wrote makes the marker claim work is done that never
+# ran, and the schema silently ends up a mix of two releases.
+MIGRATION_VERSION = "2026-12-05"
 
 
 def _run_migrations():
@@ -49,10 +52,26 @@ def _run_migrations():
     dl_cols = {c["name"] for c in inspector.get_columns("download_logs")}
     table_names = set(inspector.get_table_names())
 
+    # Which columns this release absolutely requires to exist. The version
+    # marker is only a fast path for "nothing to do"; it can never be the reason
+    # a required column is missing. That distinction is not academic: a release
+    # once added `reset_attempts_at` to the steps below while reusing the version
+    # string an earlier release had already written, so the marker said "applied"
+    # and the column was never created. Every request that touched the column then
+    # 503'd, and the schema was a mix of two releases.
+    required_user_columns = {"reset_attempts_at"}
+    missing_required = required_user_columns - cols
+
     if "schema_meta" in table_names:
-        if _schema_is_current(engine):
+        if not missing_required and _schema_is_current(engine):
             logger.info("Schema already at %s; skipping migrations", MIGRATION_VERSION)
             return
+        if missing_required:
+            logger.warning(
+                "Schema is missing %s despite reporting %s; running the migration steps",
+                ", ".join(sorted(missing_required)),
+                MIGRATION_VERSION,
+            )
     else:
         with engine.connect() as conn:
             conn.execute(text(
@@ -161,8 +180,16 @@ def _run_migrations():
             text("DELETE FROM schema_meta WHERE version <> :version"),
             {"version": MIGRATION_VERSION},
         )
+        # Upsert, not INSERT. The DELETE above only guarantees this row is absent
+        # when the stored marker was a *different* version; on the recovery path —
+        # the marker already names this version but a required column is missing —
+        # a plain INSERT violates the primary key and takes the whole app down at
+        # startup. That path was unreachable before, so the bug had never shown.
         conn.execute(
-            text("INSERT INTO schema_meta (version, applied_at) VALUES (:version, :at)"),
+            text(
+                "INSERT INTO schema_meta (version, applied_at) VALUES (:version, :at) "
+                "ON CONFLICT(version) DO UPDATE SET applied_at = :at"
+            ),
             {"version": MIGRATION_VERSION, "at": datetime.now(timezone.utc)},
         )
         conn.commit()  # one commit for everything
