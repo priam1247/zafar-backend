@@ -1,0 +1,7 @@
+# Everything the panel must install. Deliberately tiny: the service uses only
+# Python's standard library plus these two.
+#
+# Werkzeug comes with the egg's Flask anyway, but pinning it means the WSGI
+# entrypoint cannot suddenly depend on a version that is not there.
+werkzeug==3.1.3
+gunicorn==23.0.0

@@ -1,0 +1,33 @@
+PANEL DOWNLOADER - what to upload and what to type
+
+1. Upload this whole folder to the server, keeping the name:
+       /home/container/panel_downloader/
+
+2. Create the environment file (the panel has no variables tab):
+       cp panel_downloader/env.example panel_downloader/.env
+   then edit .env and fill in STREAM_DL_SECRET, CLAIM_URL and DRIME_API_KEY.
+
+   STREAM_DL_SECRET must equal the API's DOWNLOAD_SIGNING_SECRET exactly.
+   CLAIM_URL is the API base, e.g. https://bloody-brigitta-ahzafar-de9b1709.koyeb.app
+
+3. In the panel, set Startup Command to:
+       python panel_downloader/run.py
+   and leave Install-dependencies On.
+
+   Do NOT put $SERVER_PORT in that box: if it is not run through a shell, the
+   literal text reaches gunicorn and the server binds nothing. run.py reads the
+   port itself and prints what it decided.
+
+4. Start it. The console should show:
+       [run] command : gunicorn ... --bind 0.0.0.0:2747 ...
+       Listening at: http://0.0.0.0:2747
+
+5. Check it is really ready (this says which setting is missing if not):
+       curl https://study.xsystemsdomains.xyz/healthz
+   Expected: {"status":"ok","source":"drime"}
+
+6. Test a real download: get a download link from the website, replace the host
+   with https://study.xsystemsdomains.xyz, and open it. The link stays valid
+   because the signature covers the path and query, not the host.
+
+Read README.md for what each failure message means.

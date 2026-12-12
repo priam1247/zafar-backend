@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""WSGI entrypoint for the panel.
+
+The panel's egg boots a Flask + gunicorn image, so a WSGI callable is the one
+thing guaranteed to work there. Werkzeug is already installed by the egg (Flask
+depends on it), which is why this file uses it rather than hand-rolling the WSGI
+plumbing.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import sys
+import urllib.parse
+
+from werkzeug.wrappers import Request, Response
+
+# Allow `python panel_downloader/wsgi.py` to import the package beside it.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from panel_downloader.service import (  # noqa: E402
+    config_from,
+    handle_download,
+)
+
+logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger("panel_downloader")
+
+_HEADERS_CACHE: dict[int, dict[str, str]] = {}
+
+
+def _config():
+    return config_from()
+
+
+def application(environ, start_response):
+    request = Request(environ)
+    path = request.path.rstrip("/") or "/"
+    config = _config()
+
+    if request.method == "GET" and path == "/healthz":
+        # Ready means "this host could serve a file": the secret to verify a link,
+        # the address to claim an allowance, and a Drime key to fetch with. A
+        # health check that passes while any of those is missing is worse than
+        # none, because it makes the failure look like the downloader's problem.
+        ready = config.ready
+        body = (
+            '{"status":"ok","source":"drime"}'
+            if ready
+            else '{"status":"unconfigured","missing":"'
+            + ",".join(
+                name
+                for name, value in (
+                    ("STREAM_DL_SECRET", config.secret),
+                    ("CLAIM_URL", config.claim_url),
+                    ("DRIME_API_KEY", config.drime_api_key),
+                )
+                if not value
+            )
+            + '"}'
+        )
+        return Response(body, status=200 if ready else 503, mimetype="application/json")(
+            environ, start_response
+        )
+
+    parts = path.split("/")
+    # /dl/{source}/{file_id}
+    if len(parts) == 4 and parts[1] == "dl":
+        source, file_id = parts[2], parts[3]
+        if request.method == "OPTIONS":
+            return Response(status=204, headers=_cors_for(request, config))(environ, start_response)
+        if request.method != "GET":
+            return Response(
+                '{"detail":"Method not allowed"}', status=405, mimetype="application/json"
+            )(environ, start_response)
+
+        query = {key: request.args.getlist(key) for key in request.args}
+        reply = handle_download(
+            query=query,
+            headers={key.lower(): value for key, value in request.headers.items()},
+            range_header=request.headers.get("range"),
+            source=source,
+            file_id=urllib.parse.unquote(file_id),
+            config=config,
+        )
+        # Passing a generator (not a list) makes Werkzeug stream chunk by chunk,
+        # so a 40 MB book never sits in memory and the browser gets bytes at once.
+        return Response(
+            reply.payload(),
+            status=reply.status,
+            headers=reply.headers,
+            direct_passthrough=reply.stream is not None,
+        )(environ, start_response)
+
+    return Response('{"detail":"Not found"}', status=404, mimetype="application/json")(
+        environ, start_response
+    )
+
+
+def _cors_for(request, config) -> dict[str, str]:
+    from panel_downloader.service import cors_headers
+
+    return {
+        **cors_headers(request.headers.get("origin"), config.allowed_origins),
+        "Access-Control-Allow-Methods": "GET, OPTIONS",
+        "Access-Control-Allow-Headers": "Range, Content-Type",
+    }

@@ -1,0 +1,492 @@
+"""Tests for the panel downloader.
+
+Two things decide whether this is safe to point the website at:
+
+  * an allowance is spent exactly when a transfer starts, and its 429 reaches the
+    student with the API's own Retry-After;
+  * a resumed transfer appends the right bytes, and an impossible range is
+    refused rather than answered with the whole file (which would corrupt it).
+
+Everything else here guards the failures that look like a broken server: a
+mangled secret in .env, an HTML error page saved as a PDF, an unexpanded port.
+"""
+from __future__ import annotations
+
+import json
+import time
+import urllib.error
+
+import pytest
+
+from panel_downloader import run as runner
+from panel_downloader.service import (
+    Config,
+    Upstream,
+    content_disposition,
+    cors_headers,
+    expected_signature,
+    handle_download,
+    is_expired,
+    load_env_file,
+    open_drime,
+    parse_range,
+    verify_signature,
+)
+
+SECRET = "signing-secret"
+
+
+def config(**overrides) -> Config:
+    values = dict(
+        secret=SECRET,
+        claim_url="https://api.example.test",
+        drime_api_key="drime-key",
+        drime_api_base="https://app.drime.cloud/api/v1",
+        allowed_origins="https://studywm.netlibrary.dpdns.org",
+    )
+    values.update(overrides)
+    return Config(**values)
+
+
+def query_for(file_id="f1", ticket="tok", expires=None, secret=SECRET, source="drime"):
+    expiry = str(expires if expires is not None else int(time.time()) + 600)
+    return {
+        "exp": [expiry],
+        "sig": [expected_signature(secret, source, file_id, expiry, ticket)],
+        "ticket": [ticket],
+        "name": ["Book.pdf"],
+    }
+
+
+# --- the signature ----------------------------------------------------------
+
+
+def test_a_signature_made_with_the_api_secret_verifies():
+    sig = expected_signature(SECRET, "drime", "f1", "1800000000", "tok")
+    assert verify_signature(SECRET, "drime", "f1", "1800000000", sig, "tok")
+
+
+def test_a_different_secret_does_not_verify():
+    sig = expected_signature("other-secret", "drime", "f1", "1800000000", "tok")
+    assert not verify_signature(SECRET, "drime", "f1", "1800000000", sig, "tok")
+
+
+def test_the_ticket_is_inside_the_signature():
+    """If it were not, deleting the ticket would skip the allowance entirely."""
+    sig = expected_signature(SECRET, "drime", "f1", "1800000000", "tok")
+    assert not verify_signature(SECRET, "drime", "f1", "1800000000", sig, "different-ticket")
+
+
+def test_the_source_is_inside_the_signature():
+    sig = expected_signature(SECRET, "google", "f1", "1800000000", "tok")
+    assert not verify_signature(SECRET, "drime", "f1", "1800000000", sig, "tok")
+
+
+def test_an_empty_secret_never_verifies():
+    assert not verify_signature("", "drime", "f1", "1", "", "tok")
+
+
+@pytest.mark.parametrize("expiry", ["", "abc", None])
+def test_an_unreadable_expiry_counts_as_expired(expiry):
+    assert is_expired(expiry)
+
+
+def test_expiry_is_compared_against_now():
+    assert is_expired("100", now=101)
+    assert not is_expired("200", now=101)
+
+
+# --- ranges -----------------------------------------------------------------
+
+
+def test_whole_file_when_no_range_is_asked():
+    assert parse_range(None, 100) == (None, 200)
+
+
+def test_plain_range_is_inclusive():
+    byte_range, status = parse_range("bytes=0-9", 100)
+    assert status == 206 and (byte_range.start, byte_range.end) == (0, 9)
+    assert byte_range.header(100) == "bytes 0-9/100"
+
+
+def test_open_ended_range_runs_to_the_end():
+    byte_range, status = parse_range("bytes=90-", 100)
+    assert status == 206 and (byte_range.start, byte_range.end) == (90, 99)
+
+
+def test_a_suffix_range_returns_the_tail_not_the_head():
+    """bytes=-10 means the LAST 10 bytes. Returning the first 10 makes a
+    completeness check compare the wrong data."""
+    byte_range, status = parse_range("bytes=-10", 100)
+    assert status == 206 and (byte_range.start, byte_range.end) == (90, 99)
+
+
+def test_a_suffix_longer_than_the_file_returns_everything():
+    byte_range, _ = parse_range("bytes=-500", 100)
+    assert (byte_range.start, byte_range.end) == (0, 99)
+
+
+def test_a_range_past_the_end_is_unsatisfiable():
+    assert parse_range("bytes=100-", 100) == (None, 416)
+
+
+@pytest.mark.parametrize("header", ["bytes=-0", "bytes=5-2", "nonsense", "bytes=", "bytes=abc"])
+def test_malformed_ranges_are_416_never_a_whole_file(header):
+    assert parse_range(header, 100) == (None, 416)
+
+
+# --- configuration from .env ------------------------------------------------
+
+
+def test_env_file_is_parsed(tmp_path):
+    path = tmp_path / ".env"
+    path.write_text(
+        "# a comment\n"
+        "STREAM_DL_SECRET=abc123\n"
+        'CLAIM_URL="https://api.example.test"\n'
+        "export DRIME_API_KEY=key-with-$dollar\n"
+        "\n"
+        "IGNORED_LINE\n"
+    )
+    values = load_env_file(str(path))
+    assert values["STREAM_DL_SECRET"] == "abc123"
+    assert values["CLAIM_URL"] == "https://api.example.test"
+    # NOT expanded: a secret mangled by shell expansion becomes a silent 403.
+    assert values["DRIME_API_KEY"] == "key-with-$dollar"
+    assert "IGNORED_LINE" not in values
+
+
+def test_a_missing_env_file_is_not_an_error(tmp_path):
+    assert load_env_file(str(tmp_path / "absent")) == {}
+
+
+def test_the_process_environment_wins_over_the_file(tmp_path):
+    path = tmp_path / ".env"
+    path.write_text("STREAM_DL_SECRET=from-file\n")
+    from panel_downloader.service import config_from
+
+    cfg = config_from({"STREAM_DL_SECRET": "from-process"}, env_file=str(path))
+    assert cfg.secret == "from-process"
+
+
+def test_ready_is_false_until_all_three_are_present():
+    assert config().ready
+    assert not config(secret="").ready
+    assert not config(claim_url="").ready
+    assert not config(drime_api_key="").ready
+
+
+# --- the route --------------------------------------------------------------
+
+
+class FakeResponse:
+    def __init__(self, body: bytes = b"", status: int = 200, headers=None):
+        self._body = body
+        self.status = status
+        self.headers = headers or {}
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            chunk, self._body = self._body, b""
+            return chunk
+        chunk, self._body = self._body[:size], self._body[size:]
+        return chunk
+
+    def close(self):
+        pass
+
+
+def patch_claim(monkeypatch, status_and_retry):
+    monkeypatch.setattr("panel_downloader.service.claim", lambda *a, **k: status_and_retry)
+
+
+def patch_drime(monkeypatch, response):
+    monkeypatch.setattr(
+        "panel_downloader.service.open_drime",
+        lambda *a, **k: Upstream(response, response.status, response.headers),
+    )
+
+
+def body_of(reply) -> bytes:
+    return b"".join(reply.payload())
+
+
+def test_a_valid_link_streams_the_file(monkeypatch):
+    patch_claim(monkeypatch, (200, ""))
+    patch_drime(monkeypatch, FakeResponse(b"%PDF-1.4 data", 200, {"Content-Length": "13"}))
+    reply = handle_download(query_for(), {}, None, "drime", "f1", config())
+    assert reply.status == 200
+    assert body_of(reply) == b"%PDF-1.4 data"
+
+
+def test_the_first_response_advertises_range_support(monkeypatch):
+    """Without Accept-Ranges on the 200, some clients restart the file from zero
+    instead of resuming after an interruption."""
+    patch_claim(monkeypatch, (200, ""))
+    patch_drime(monkeypatch, FakeResponse(b"x", 200, {"Content-Length": "1"}))
+    reply = handle_download(query_for(), {}, None, "drime", "f1", config())
+    assert reply.headers["Accept-Ranges"] == "bytes"
+
+
+def test_a_206_passes_content_range_through(monkeypatch):
+    patch_claim(monkeypatch, (200, ""))
+    patch_drime(
+        monkeypatch,
+        FakeResponse(b"partial", 206, {"Content-Range": "bytes 10-16/1000", "Content-Length": "7"}),
+    )
+    reply = handle_download(query_for(), {}, "bytes=10-16", "drime", "f1", config())
+    assert reply.status == 206
+    assert reply.headers["Content-Range"] == "bytes 10-16/1000"
+
+
+def test_a_spent_allowance_passes_the_retry_after_through(monkeypatch):
+    patch_claim(monkeypatch, (429, "4321"))
+    reply = handle_download(query_for(), {}, None, "drime", "f1", config())
+    assert reply.status == 429
+    assert reply.headers["Retry-After"] == "4321"
+    assert json.loads(reply.body)["detail"] == "Daily download limit reached"
+
+
+def test_a_rejected_ticket_is_403(monkeypatch):
+    patch_claim(monkeypatch, (403, ""))
+    assert handle_download(query_for(), {}, None, "drime", "f1", config()).status == 403
+
+
+def test_an_unreachable_api_is_502(monkeypatch):
+    patch_claim(monkeypatch, (502, ""))
+    assert handle_download(query_for(), {}, None, "drime", "f1", config()).status == 502
+
+
+def test_missing_claim_url_refuses_to_serve_free_bytes(monkeypatch):
+    patch_claim(monkeypatch, (503, ""))
+    assert handle_download(query_for(), {}, None, "drime", "f1", config(claim_url="")).status == 503
+
+
+def test_a_bad_signature_is_403_and_never_claims(monkeypatch):
+    called = []
+    monkeypatch.setattr("panel_downloader.service.claim", lambda *a, **k: called.append(a) or (200, ""))
+    patch_drime(monkeypatch, FakeResponse(b"x", 200))
+    bad = query_for()
+    bad["sig"] = ["AAAA"]
+    reply = handle_download(bad, {}, None, "drime", "f1", config())
+    assert reply.status == 403
+    assert called == [], "a bad link must not spend an allowance"
+
+
+def test_a_stripped_ticket_is_403(monkeypatch):
+    q = query_for()
+    q["ticket"] = [""]
+    assert handle_download(q, {}, None, "drime", "f1", config()).status == 403
+
+
+def test_an_expired_link_is_403(monkeypatch):
+    q = query_for(expires=int(time.time()) - 10)
+    assert handle_download(q, {}, None, "drime", "f1", config()).status == 403
+
+
+def test_the_google_source_is_refused_on_this_host(monkeypatch):
+    """Only Drime is wired up. Answering 404 for google is honest; pretending to
+    serve it would produce an empty file named .pdf."""
+    patch_claim(monkeypatch, (200, ""))
+    q = query_for(source="drime")
+    sig = expected_signature(SECRET, "google", "f1", q["exp"][0], "tok")
+    q["sig"] = [sig]
+    assert handle_download(q, {}, None, "google", "f1", config()).status == 404
+
+
+def test_a_drime_outage_is_502_not_an_empty_file(monkeypatch):
+    patch_claim(monkeypatch, (200, ""))
+
+    def boom(*a, **k):
+        from panel_downloader.service import UpstreamError
+
+        raise UpstreamError("Could not reach Drime", 502)
+
+    monkeypatch.setattr("panel_downloader.service.open_drime", boom)
+    assert handle_download(query_for(), {}, None, "drime", "f1", config()).status == 502
+
+
+# --- fetching from Drime ----------------------------------------------------
+
+
+def test_an_html_body_from_drime_is_refused_not_saved_as_a_pdf(monkeypatch):
+    """An error page passed through as application/pdf is how a student ends up
+    with a file that will not open."""
+    def fake_urlopen(*a, **k):
+        return FakeResponse(b"<html>error</html>", 200, {"Content-Type": "text/html"})
+
+    monkeypatch.setattr("panel_downloader.service.urllib.request.urlopen", fake_urlopen)
+    from panel_downloader.service import UpstreamError
+
+    with pytest.raises(UpstreamError):
+        open_drime(config(), "f1", None)
+
+
+def test_a_drime_416_stays_416(monkeypatch):
+    def fake_urlopen(request, timeout=None):
+        raise urllib.error.HTTPError(request.full_url, 416, "no", {}, None)
+
+    monkeypatch.setattr("panel_downloader.service.urllib.request.urlopen", fake_urlopen)
+    from panel_downloader.service import UpstreamError
+
+    with pytest.raises(UpstreamError) as caught:
+        open_drime(config(), "f1", "bytes=9999-")
+    assert caught.value.status == 416
+
+
+def test_a_rejected_drime_key_is_reported_as_such(monkeypatch):
+    def fake_urlopen(request, timeout=None):
+        raise urllib.error.HTTPError(request.full_url, 401, "no", {}, None)
+
+    monkeypatch.setattr("panel_downloader.service.urllib.request.urlopen", fake_urlopen)
+    from panel_downloader.service import UpstreamError
+
+    with pytest.raises(UpstreamError) as caught:
+        open_drime(config(), "f1", None)
+    assert "API key" in str(caught.value)
+
+
+def test_the_range_header_is_forwarded_to_drime(monkeypatch):
+    seen = {}
+
+    def fake_urlopen(request, timeout=None):
+        seen["range"] = request.headers.get("Range")
+        return FakeResponse(b"x", 206, {"Content-Range": "bytes 5-6/100"})
+
+    monkeypatch.setattr("panel_downloader.service.urllib.request.urlopen", fake_urlopen)
+    open_drime(config(), "f1", "bytes=5-6")
+    assert seen["range"] == "bytes=5-6"
+
+
+# --- headers ----------------------------------------------------------------
+
+
+def test_disposition_keeps_the_real_name_and_is_safe():
+    header = content_disposition("Past Paper 2023 (Q&A).pdf", "fallback")
+    assert header.startswith("attachment;")
+    assert "filename*=UTF-8''" in header
+    assert "/" not in header and "\n" not in header
+
+
+def test_cors_echoes_only_an_allowed_origin():
+    allowed = "https://studywm.netlibrary.dpdns.org"
+    assert cors_headers(allowed, allowed)["Access-Control-Allow-Origin"] == allowed
+    assert cors_headers("https://evil.example", allowed) == {}
+
+
+# --- the launcher -----------------------------------------------------------
+
+
+def test_the_egg_placeholder_python_becomes_a_real_server():
+    argv = runner.build_argv({"SERVER_PORT": "2747", "STARTUP_COMMAND": "python"})
+    assert argv[0].endswith("gunicorn")
+    assert argv[-1] == "panel_downloader.wsgi:application"
+
+
+def test_it_binds_every_interface_on_the_panels_port():
+    argv = runner.build_argv({"SERVER_PORT": "2747", "STARTUP_COMMAND": "python"})
+    assert argv[argv.index("--bind") + 1] == "0.0.0.0:2747"
+
+
+def test_no_timeout_sets_so_a_long_download_is_not_killed():
+    argv = runner.build_argv({"SERVER_PORT": "2747"})
+    assert argv[argv.index("--timeout") + 1] == "0"
+
+
+def test_an_unexpanded_port_is_an_error_not_a_guess():
+    with pytest.raises(runner.LaunchError):
+        runner.resolve_port({"SERVER_PORT": "$SERVER_PORT"})
+
+
+def test_a_placeholder_in_the_command_is_filled_in():
+    command = "gunicorn --bind 0.0.0.0:$SERVER_PORT panel_downloader.wsgi:application"
+    assert runner.substitute_port(command, "0.0.0.0", 2747) == (
+        "gunicorn --bind 0.0.0.0:2747 panel_downloader.wsgi:application"
+    )
+
+
+def test_a_command_with_no_bind_gets_one():
+    assert runner.substitute_port("gunicorn panel_downloader.wsgi:application", "0.0.0.0", 2747) == (
+        "gunicorn --bind 0.0.0.0:2747 panel_downloader.wsgi:application"
+    )
+
+
+# --- a range the upstream did not honour ------------------------------------
+# Forwarding Range and trusting the reply is how a resumed download gets
+# corrupted. These pin the check that prevents it.
+
+
+class Ranged:
+    def __init__(self, status, headers):
+        self.status_code = status
+        self.headers = headers
+
+    def close(self):
+        pass
+
+
+def test_a_whole_file_instead_of_a_range_is_rejected():
+    """Upstream ignored Range and sent 200 with everything: a client would append
+    a complete copy onto its partial download."""
+    from panel_downloader.service import verify_upstream_range
+
+    response = Ranged(200, {"Content-Length": "2000000"})
+    assert verify_upstream_range("bytes=524288-", response) is False
+
+
+def test_a_206_starting_at_the_wrong_byte_is_rejected():
+    from panel_downloader.service import verify_upstream_range
+
+    response = Ranged(206, {"Content-Range": "bytes 0-99/2000"})
+    assert verify_upstream_range("bytes=524288-", response) is False
+
+
+def test_a_206_with_the_wrong_end_is_rejected():
+    from panel_downloader.service import verify_upstream_range
+
+    response = Ranged(206, {"Content-Range": "bytes 10-50/2000"})
+    assert verify_upstream_range("bytes=10-99", response) is False
+
+
+def test_a_correct_206_is_accepted():
+    from panel_downloader.service import verify_upstream_range
+
+    assert verify_upstream_range("bytes=10-99", Ranged(206, {"Content-Range": "bytes 10-99/2000"}))
+    assert verify_upstream_range("bytes=500-", Ranged(206, {"Content-Range": "bytes 500-1999/2000"}))
+
+
+def test_a_suffix_range_is_checked_against_the_file_end():
+    """bytes=-16 means the LAST 16 bytes. A reply of 0-16 is the wrong window and
+    must be refused, not passed to a client as its completeness check."""
+    from panel_downloader.service import verify_upstream_range
+
+    wrong = Ranged(206, {"Content-Range": "bytes 0-16/2000"})
+    right = Ranged(206, {"Content-Range": "bytes 1984-1999/2000"})
+    assert verify_upstream_range("bytes=-16", wrong) is False
+    assert verify_upstream_range("bytes=-16", right) is True
+
+
+def test_no_range_requested_requires_a_200():
+    from panel_downloader.service import verify_upstream_range
+
+    assert verify_upstream_range(None, Ranged(200, {}))
+    assert verify_upstream_range(None, Ranged(206, {"Content-Range": "bytes 0-9/10"})) is False
+
+
+def test_an_unparseable_content_range_is_rejected():
+    from panel_downloader.service import verify_upstream_range
+
+    assert verify_upstream_range("bytes=0-9", Ranged(206, {"Content-Range": "garbage"})) is False
+
+
+def test_the_proxy_refuses_when_drime_mishandles_the_range(monkeypatch):
+    def fake_urlopen(request, timeout=None):
+        # Ignores the Range header entirely and sends the whole file.
+        return FakeResponse(b"x" * 100, 200, {"Content-Type": "application/pdf"})
+
+    monkeypatch.setattr("panel_downloader.service.urllib.request.urlopen", fake_urlopen)
+    from panel_downloader.service import UpstreamError
+
+    with pytest.raises(UpstreamError) as caught:
+        open_drime(config(), "f1", "bytes=50-")
+    assert caught.value.status == 502
