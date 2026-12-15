@@ -142,22 +142,41 @@ def _list_google_section_files(section: str, force_refresh: bool) -> list[dict]:
 
         papers_folder, _ = _optional_section_folder_id("papers")
         if papers_folder and papers_folder not in seen_folders:
-            # Reuse the cached papers walk: no extra Drive traffic.
-            for item in list_files_recursive(papers_folder, force_refresh=force_refresh):
-                if item["id"] in seen_ids:
-                    continue
-                # Either the folder it sits in ("Mark Schemes/") or its own
-                # filename ("Biology 2023 Marking Scheme.pdf") can mark it as a
-                # scheme. Drive libraries use both, often in the same tree.
-                label = f"{item.get('category') or ''} {item.get('name') or ''}"
-                if _MARKING_NAME.search(label):
-                    seen_ids.add(item["id"])
-                    found.append(item)
+            # Reuse the cached papers walk: no extra Drive traffic. This is a
+            # best-effort extra source, not the section's contract, so a
+            # failure in one subfolder must not hide the own-folder results.
+            try:
+                for item in list_files_recursive(papers_folder, force_refresh=force_refresh):
+                    if item["id"] in seen_ids:
+                        continue
+                    # Either the folder it sits in ("Mark Schemes/") or its own
+                    # filename ("Biology 2023 Marking Scheme.pdf") can mark it as a
+                    # scheme. Drive libraries use both, often in the same tree.
+                    label = f"{item.get('category') or ''} {item.get('name') or ''}"
+                    if _MARKING_NAME.search(label):
+                        seen_ids.add(item["id"])
+                        found.append(item)
+            except Exception as exc:  # noqa: BLE001 - keep own-folder results
+                logger.warning("Marking-keys papers scan failed; own-folder results kept: %s", exc)
 
         if not own_folder and not papers_folder:
             if settings.drime_api_key:
                 # A Drime-only library: Google legitimately has no such folder.
                 return []
+            assert first_error is not None
+            raise first_error
+        # The section's own folder did not resolve. Past Papers is reachable,
+        # but the scan only matches files explicitly named like schemes -- the
+        # real subfolders (Marking Keys/MK MSCE Mock, MK JCE, ...) never reach
+        # the scan because they live inside the folder that failed to resolve.
+        # Returning an empty list here would surface a misconfigured section as
+        # "No marking keys" on the shelf; fail loudly instead, so the error is
+        # visible. In a dual-source deployment the other source is settled
+        # independently (never by this branch), so its files still show.
+        # A partially resolved section -- own folder missing but the scan
+        # matched schemes -- is returned as-is: a degraded answer that is
+        # honest about what it found.
+        if not own_folder and not found:
             assert first_error is not None
             raise first_error
         return found
