@@ -144,6 +144,89 @@ def test_papers_page_carries_total_count_header_and_no_download_url(client, fake
         assert "download_url" not in item
 
 
+def test_summary_endpoint_returns_shelf_totals_and_resolved_featured(client, db_session, fake_drive_tree, verified_user_token):
+    """HomeScreen's instant-landing call: per-section PDF counts + resolved featured.
+
+    The landing must agree with the shelf on the same section, and the featured
+    cards must carry real display fields -- never invented values. An id that no
+    longer resolves in the library is simply absent, not an error.
+    """
+    import models
+
+    with db_session() as session:
+        session.add(models.AdminSiteSettings(
+            id=1, announcement="", maintenance=False,
+            featured_json='["file-1", "file-2", "fabricated-id"]',
+            limits_json="{}",
+        ))
+        session.commit()
+
+    res = client.get("/drive/summary", headers=auth_headers(verified_user_token))
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert set(body) == {"sections", "featured"}
+    assert set(body["sections"]) == {"papers", "primary", "books", "notes", "marking-keys"}
+    assert all(isinstance(n, int) and n >= 1 for n in body["sections"].values())
+
+    # The landing's numbers must be the shelf's numbers for the same section.
+    papers = client.get(
+        "/drive/papers?section=papers&limit=50&offset=0",
+        headers=auth_headers(verified_user_token),
+    )
+    assert body["sections"]["papers"] == int(papers.headers["X-Total-Count"])
+
+    assert [f["id"] for f in body["featured"]] == ["file-1", "file-2"]
+    assert body["featured"][0]["name"] == "Paper One.pdf"
+    assert body["featured"][0]["category"] == "MSCE Maneb"
+    # Section is reported in the landing's own resolution order (books first).
+    assert body["featured"][0]["section"] == "books"
+    for item in body["featured"]:
+        assert set(item) == {"id", "name", "section", "category", "size_bytes"}
+
+
+def test_summary_endpoint_returns_empty_featured_list_when_nothing_configured(client, fake_drive_tree, verified_user_token):
+    """A landing with no featured curation still answers with real totals."""
+    res = client.get("/drive/summary", headers=auth_headers(verified_user_token))
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["featured"] == []
+    assert body["sections"]["papers"] >= 1
+
+
+def test_summary_endpoint_raises_502_only_when_every_section_is_unreachable(client, monkeypatch, verified_user_token):
+    """An outage is reported, not dressed up as an empty library."""
+    import routers.drive as drive_router
+    from errors import APIError
+
+    def always_fail(section, force_refresh=False):
+        raise APIError(status_code=502, detail="The library could not be reached.", code="drive_unreachable")
+
+    monkeypatch.setattr(drive_router, "_list_section_files", always_fail)
+    res = client.get("/drive/summary", headers=auth_headers(verified_user_token))
+    assert res.status_code == 502
+    assert res.headers["x-error-code"] == "drive_unreachable"
+
+
+def test_summary_endpoint_omits_a_failed_section_instead_of_zeroing_it(client, monkeypatch, fake_drive_tree, verified_user_token):
+    """One dead source must not zero out the other sections' real counts."""
+    import routers.drive as drive_router
+    from errors import APIError
+
+    real_list = drive_router._list_section_files
+
+    def fail_books(section, force_refresh=False):
+        if section == "books":
+            raise APIError(status_code=502, detail="The library could not be reached.", code="drive_unreachable")
+        return real_list(section, force_refresh=force_refresh)
+
+    monkeypatch.setattr(drive_router, "_list_section_files", fail_books)
+    res = client.get("/drive/summary", headers=auth_headers(verified_user_token))
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert "books" not in body["sections"]
+    assert body["sections"]["papers"] >= 1
+
+
 def test_primary_section_is_listable_and_shares_the_papers_quota(client, verified_user_token):
     """ShelfScreen's Primary tab sends section=primary but bills papers_*."""
     import routers.drive as drive_router

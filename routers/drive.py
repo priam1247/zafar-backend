@@ -22,8 +22,8 @@ from drive_service import find_child_folder, list_children, list_files_recursive
 from errors import APIError
 from models import DownloadLog, SearchLog, User
 from routers.auth import _quota_out
-from schemas import ClaimOut, DownloadUrlOut, PaperOut
-from site_settings import category_limit
+from schemas import ClaimOut, DownloadUrlOut, FeaturedOut, HomeSummaryOut, PaperOut
+from site_settings import category_limit, public_settings
 
 router = APIRouter(prefix="/drive", tags=["drive"])
 logger = logging.getLogger(__name__)
@@ -463,6 +463,78 @@ def list_categories(
             and f["category"].strip()
         },
         key=str.casefold,
+    )
+
+
+@router.get("/summary", response_model=HomeSummaryOut)
+def home_summary(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    One call for the post-login landing page: real per-section PDF totals and
+    the admin-curated featured items, resolved from the same warm section
+    caches the shelf uses -- so the home can render instantly on entry without
+    paging five sections or five searches client-side.
+
+    `sections` carries the exact counts the shelf would show for the same
+    section, so the number on a home card agrees with the shelf it links to.
+    `featured` is the admin-configured featured list (set in /admin/settings,
+    validated against the library), resolved in-process and capped at 8 in the
+    same order the landing shows.
+
+    A section whose source is unreachable is absent from `sections` and
+    `featured` -- never reported as a misleading zero -- and only a library in
+    which every section fails raises (502, matching /drive/papers).
+    """
+    del current_user
+    _require_root()
+
+    pdf_files: dict[str, list[dict]] = {}
+    errors: list[Exception] = []
+    for section in SECTION_FOLDERS:
+        try:
+            files = _list_section_files(section)
+            pdf_files[section] = [f for f in files if f.get("mimeType") == "application/pdf"]
+        except Exception as exc:  # noqa: BLE001 - the other sections still answer
+            logger.warning("Library section %s unavailable for landing summary: %s", section, exc)
+            errors.append(exc)
+
+    if not pdf_files and errors:
+        raise APIError(
+            status_code=502,
+            detail="The library could not be reached.",
+            code="drive_unreachable",
+        )
+
+    # Section order mirrors the landing's own resolution order, and ids are
+    # first-wins, so a featured marking scheme found under both Past Papers and
+    # Marking Keys reports the same section the frontend would have found.
+    featured_ids = public_settings(db).get("featured") or []
+    by_id: dict[str, tuple[dict, str]] = {}
+    for section in ("books", "papers", "primary", "notes", "marking-keys"):
+        for item in pdf_files.get(section, []):
+            if str(item["id"]) not in by_id:  # first-wins, like the landing clamps
+                by_id[str(item["id"])] = (item, section)
+    featured: list[FeaturedOut] = []
+    for file_id in featured_ids[:8]:
+        hit = by_id.get(str(file_id))
+        if hit is None:
+            continue  # a featured id that no longer resolves is simply absent
+        meta, section = hit
+        featured.append(
+            FeaturedOut(
+                id=str(meta["id"]),
+                name=meta["name"],
+                section=section,
+                category=meta.get("category"),
+                size_bytes=int(meta["size"]) if meta.get("size") else None,
+            )
+        )
+
+    return HomeSummaryOut(
+        sections={section: len(files) for section, files in pdf_files.items()},
+        featured=featured,
     )
 
 
