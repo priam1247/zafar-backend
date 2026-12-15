@@ -187,9 +187,11 @@ test("a spent allowance is reported as 429, not as a generic failure", async () 
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (url) => {
     if (String(url).includes("/drive/claim/")) {
+      // The backend sets X-Error-Code; the proxy must forward it so the SPA
+      // can show "daily allowance reached" instead of "too many requests".
       return new Response(JSON.stringify({ detail: "Daily download limit reached" }), {
         status: 429,
-        headers: { "Retry-After": "4321" },
+        headers: { "Retry-After": "4321", "X-Error-Code": "limit_reached" },
       });
     }
     return new Response("should not be reached", { status: 200 });
@@ -199,6 +201,29 @@ test("a spent allowance is reported as 429, not as a generic failure", async () 
     const response = await worker.fetch(await signedRequestWithTicket("tok-2"), workerEnv);
     assert.equal(response.status, 429);
     assert.equal(response.headers.get("Retry-After"), "4321");
+    assert.equal(response.headers.get("X-Error-Code"), "limit_reached");
+    assert.equal(response.headers.get("Content-Type"), "application/json");
+    assert.match(await response.text(), /Daily download limit reached/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("worker errors are structured JSON carrying an X-Error-Code", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = stubFetch(async () => new Response("should not be reached", { status: 200 }));
+  try {
+    // A request with no signature is refused before any upstream call.
+    const request = new Request(
+      "https://worker.example.test/dl/google/drive-file-123?name=paper.pdf",
+      { headers: { Origin: testOrigin } },
+    );
+    const response = await worker.fetch(request, env);
+    assert.equal(response.status, 403);
+    assert.equal(response.headers.get("X-Error-Code"), "invalid_signature");
+    const body = await response.json();
+    assert.equal(body.detail, "Missing or invalid signature");
+    assert.equal(body.code, "invalid_signature");
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -220,8 +245,38 @@ test("a missing ticket is refused rather than served uncharged", async () => {
   }
 });
 
-test("the ticket is inside the signature, so it cannot be stripped", async () => {
-  // Regression: the ticket was a separate unsigned query parameter, so deleting
+test("Drive large-file interstitial is followed to the real bytes", async () => {
+  const originalFetch = globalThis.fetch;
+  let call = 0;
+  globalThis.fetch = stubFetch(async () => {
+    call += 1;
+    if (call === 1) {
+      // First response: the "can't scan for viruses" HTML page with a hidden
+      // follow form carrying a one-time confirm token — exactly what Drive
+      // returns for large books.
+      const html =
+        "<html><body>" +
+        '<form action="https://drive.usercontent.google.com/download" method="get">' +
+        '<input type="hidden" name="id" value="drive-file-123">' +
+        '<input type="hidden" name="export" value="download">' +
+        '<input type="hidden" name="confirm" value="AbCdEf">' +
+        '<input type="hidden" name="uuid" value="xyz">' +
+        "</form></body></html>";
+      return new Response(html, { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } });
+    }
+    // Second response: the actual file bytes once the form is followed.
+    return new Response("large-book-bytes", { status: 200, headers: { "Content-Type": "application/pdf" } });
+  });
+  try {
+    const response = await worker.fetch(await signedRequest(), env);
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), "large-book-bytes");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("the ticket is inside the signature, so it cannot be stripped", async () => {  // Regression: the ticket was a separate unsigned query parameter, so deleting
   // "&ticket=..." made the proxy skip the claim entirely and stream the file --
   // an exhausted allowance could be bypassed by editing the URL.
   const fileId = "drive-file-123";

@@ -1,5 +1,5 @@
 /**
- * Zafar signed download proxy for Google Drive and Drime Cloud.
+ * Study Malawi signed download proxy for Google Drive and Drime Cloud.
  *
  * Required Worker variables:
  *   DL_SECRET       Same secret used by the backend to sign download URLs.
@@ -28,8 +28,16 @@ function noStoreHeaders(extra = {}) {
   return headers;
 }
 
-function errorResponse(message, status) {
-  return new Response(message, { status, headers: noStoreHeaders() });
+function errorResponse(message, status, code) {
+  // Structured body so the SPA's extractErrorMessage (which reads `detail`)
+  // can surface the real reason instead of a generic fallback, and an
+  // X-Error-Code header so the client can branch on a stable machine code.
+  const safeCode = code || "error";
+  const body = JSON.stringify({ detail: message, code: safeCode });
+  const headers = noStoreHeaders();
+  headers.set("Content-Type", "application/json");
+  if (code) headers.set("X-Error-Code", code);
+  return new Response(body, { status, headers });
 }
 
 function allowedOrigins(env) {
@@ -135,6 +143,30 @@ function isHtmlResponse(response) {
   return contentType.split(";", 1)[0].trim().toLowerCase() === "text/html";
 }
 
+function extractDriveInterstitial(html) {
+  // Drive's large-file page embeds a hidden form whose action is the real
+  // download endpoint and whose fields carry a one-time `confirm` token. Mirror
+  // the browser: submit that form (GET) to start the bytes flowing instead of
+  // reporting the scan page as a failure.
+  const formMatch = html.match(/<form[^>]*action="([^"]*)"[^>]*>([\s\S]*?)<\/form>/i);
+  if (!formMatch) return null;
+  const inner = formMatch[2];
+  const params = {};
+  const inputRe = /<input[^>]*type=["']?hidden["']?[^>]*>/gi;
+  let input;
+  while ((input = inputRe.exec(inner))) {
+    const tag = input[0];
+    const nameMatch = tag.match(/name=["']?([^"'\s>]+)/i);
+    const valueMatch = tag.match(/value=["']?([^"'>]*)/i);
+    if (nameMatch && valueMatch) params[nameMatch[1]] = valueMatch[1];
+  }
+  let action = formMatch[1] || "https://drive.usercontent.google.com/download";
+  if (!/^https?:\/\//i.test(action)) {
+    action = "https://drive.usercontent.google.com" + (action.startsWith("/") ? "" : "/") + action;
+  }
+  return { action, params };
+}
+
 /**
  * Spend the allowance for this ticket, exactly once.
  *
@@ -149,7 +181,7 @@ function isHtmlResponse(response) {
 async function claimTicket(env, ticket) {
   if (!env.CLAIM_URL) {
     console.error("CLAIM_URL is not configured; cannot spend a download allowance");
-    return errorResponse("Download service unavailable", 503);
+    return errorResponse("Download service unavailable", 503, "service_unavailable");
   }
 
   // One claim per ticket per isolate lifetime. After this, only the backend
@@ -174,19 +206,22 @@ async function claimTicket(env, ticket) {
     if (name !== "AbortError") {
       console.error("claim request failed", name || "unknown error");
     }
-    return errorResponse("The download could not be started. Please try again.", 502);
+    return errorResponse("The download could not be started. Please try again.", 502, "download_failed");
   }
 
   if (response.status === 429) {
+    // Forward the backend's machine code (limit_reached) and Retry-After so the
+    // SPA can show "daily allowance reached" with a real wait, instead of a
+    // generic "too many requests". The backend sets X-Error-Code on its 429.
+    const headers = {
+      "Content-Type": "application/json",
+      "Retry-After": response.headers.get("Retry-After") || "3600",
+    };
+    const errorCode = response.headers.get("X-Error-Code");
+    if (errorCode) headers["X-Error-Code"] = errorCode;
     return new Response(
       JSON.stringify({ detail: "Daily download limit reached" }),
-      {
-        status: 429,
-        headers: {
-          "Content-Type": "application/json",
-          "Retry-After": response.headers.get("Retry-After") || "3600",
-        },
-      },
+      { status: 429, headers },
     );
   }
   if (!response.ok) {
@@ -194,10 +229,10 @@ async function claimTicket(env, ticket) {
     // That is a client problem, so answer 403 rather than pretending the service
     // is broken with a 502.
     if (response.status === 403) {
-      return errorResponse("This download link is no longer valid", 403);
+      return errorResponse("This download link is no longer valid", 403, "link_invalid");
     }
     console.error(`claim returned ${response.status}`);
-    return errorResponse("The download could not be started. Please try again.", 502);
+    return errorResponse("The download could not be started. Please try again.", 502, "download_failed");
   }
 
   if (cache) {
@@ -210,44 +245,44 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const match = url.pathname.match(/^\/dl\/(google|drime)\/([A-Za-z0-9_-]{1,256})$/);
-    if (!match) return withCors(errorResponse("Not found", 404), request, env);
+    if (!match) return withCors(errorResponse("Not found", 404, "not_found"), request, env);
 
     if (request.method === "OPTIONS") {
       return withCors(new Response(null, { status: 204 }), request, env);
     }
     if (request.method !== "GET") {
-      return withCors(errorResponse("Method not allowed", 405), request, env);
+      return withCors(errorResponse("Method not allowed", 405, "method_not_allowed"), request, env);
     }
 
     const source = match[1];
     const fileId = match[2];
     if (!FILE_ID_PATTERN.test(fileId)) {
-      return withCors(errorResponse("Invalid file id", 400), request, env);
+      return withCors(errorResponse("Invalid file id", 400, "invalid_file_id"), request, env);
     }
 
     const expiry = url.searchParams.get("exp") || "";
     const signature = url.searchParams.get("sig") || "";
     if (!/^\d{1,12}$/.test(expiry) || !signature) {
-      return withCors(errorResponse("Missing or invalid signature", 403), request, env);
+      return withCors(errorResponse("Missing or invalid signature", 403, "invalid_signature"), request, env);
     }
     const expirySeconds = Number(expiry);
     if (!Number.isSafeInteger(expirySeconds) || Date.now() / 1000 > expirySeconds) {
-      return withCors(errorResponse("Link expired — request a fresh one", 403), request, env);
+      return withCors(errorResponse("Link expired — request a fresh one", 403, "link_expired"), request, env);
     }
     if (!env.DL_SECRET) {
       console.error("Download proxy signing secret is not configured");
-      return withCors(errorResponse("Download service unavailable", 503), request, env);
+      return withCors(errorResponse("Download service unavailable", 503, "service_unavailable"), request, env);
     }
     if (source === "drime" && !env.DRIME_API_KEY) {
       console.error("Drime download API key is not configured");
-      return withCors(errorResponse("Download service unavailable", 503), request, env);
+      return withCors(errorResponse("Download service unavailable", 503, "service_unavailable"), request, env);
     }
     const ticket = url.searchParams.get("ticket") || "";
     if (!ticket) {
-      return withCors(errorResponse("Missing download ticket", 403), request, env);
+      return withCors(errorResponse("Missing download ticket", 403, "missing_ticket"), request, env);
     }
     if (!(await verifySignature(env.DL_SECRET, source, fileId, expiry, signature, ticket))) {
-      return withCors(errorResponse("Invalid signature", 403), request, env);
+      return withCors(errorResponse("Invalid signature", 403, "invalid_signature"), request, env);
     }
 
     const claimFailure = await claimTicket(env, ticket);
@@ -274,7 +309,48 @@ export default {
     } catch (error) {
       // Do not include the upstream exception, API key, or identifiers in the response.
       console.error(`${source} download fetch failed`, error instanceof Error ? error.name : "unknown error");
-      return withCors(errorResponse("The file could not be fetched. Please try again.", 502), request, env);
+      return withCors(errorResponse("The file could not be fetched. Please try again.", 502, "upstream_error"), request, env);
+    }
+
+    // Google Drive serves files via an anonymous endpoint. For files it cannot
+    // virus-scan in one pass (large books, unusual types) that endpoint returns
+    // an HTML "can't scan for viruses" page instead of bytes. Drive's own web UI
+    // follows a hidden form on that page (a one-time `confirm` token) to actually
+    // start the transfer; we do the same so large files download rather than
+    // 502ing permanently. This is the single biggest remaining cause of failed
+    // downloads, so handling it is what makes the daily quota a fairness signal
+    // instead of a coin-flip on file size.
+    if (source === "google" && isHtmlResponse(upstreamResponse)) {
+      const html = await upstreamResponse.text();
+      const follow = extractDriveInterstitial(html);
+      let followUrl;
+      let followParams;
+      if (follow) {
+        followUrl = follow.action;
+        followParams = follow.params;
+      } else {
+        // Older Drive layouts bypass the scan page with confirm=t on the same
+        // endpoint. Used only when no follow-able form is present.
+        followUrl = `https://drive.google.com/uc?export=download&id=${fileId}`;
+        followParams = { confirm: "t" };
+      }
+      const sep = followUrl.includes("?") ? "&" : "?";
+      try {
+        const confirmResponse = await fetch(
+          `${followUrl}${sep}${new URLSearchParams(followParams).toString()}`,
+          {
+            method: "GET",
+            headers: upstreamHeaders,
+            redirect: "follow",
+          },
+        );
+        if (!isHtmlResponse(confirmResponse)) {
+          upstreamResponse = confirmResponse;
+        }
+      } catch (error) {
+        console.error("Drive interstitial follow failed", error instanceof Error ? error.name : "unknown error");
+        // Keep the HTML response so the 502 below reports the real cause.
+      }
     }
 
     if (isHtmlResponse(upstreamResponse)) {
@@ -287,13 +363,14 @@ export default {
         errorResponse(
           "This file is too large for the public download path. Please report it so it can be served directly.",
           502,
+          "file_too_large",
         ),
         request,
         env,
       );
     }
     if (upstreamResponse.status !== 200 && upstreamResponse.status !== 206) {
-      return withCors(errorResponse("Upstream error fetching file", 502), request, env);
+      return withCors(errorResponse("Upstream error fetching file", 502, "upstream_error"), request, env);
     }
 
     const headers = noStoreHeaders(upstreamResponse.headers);

@@ -39,7 +39,7 @@ def new_totp_secret() -> str:
     return base64.b32encode(secrets.token_bytes(20)).decode("ascii").rstrip("=")
 
 
-def provisioning_uri(secret: str, email: str, issuer: str = "StudyMW") -> str:
+def provisioning_uri(secret: str, email: str, issuer: str = "Study Malawi") -> str:
     label = quote(f"{issuer}:{email}", safe="")
     return f"otpauth://totp/{label}?secret={secret}&issuer={quote(issuer)}&algorithm=SHA1&digits=6&period=30"
 
