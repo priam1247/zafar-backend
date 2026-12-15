@@ -74,6 +74,25 @@ def _drive_get(path: str, params: dict):
     return json.loads(content)
 
 
+def fetch_media(file_id: str) -> bytes:
+    """
+    Fetch a file's raw bytes from Drive through the service account.
+
+    Same auth pipeline as the recursive listing; used by the thumbnail route
+    for the first-page preview. Returns the exact bytes served by Drive, so
+    the caller decides what to do with them (never truncated by us).
+    """
+    from urllib.parse import urlencode
+
+    http = _get_authorized_http()
+    # alt=media is the Drive v3 way to get a file's contents, not its metadata.
+    url = f"{DRIVE_API_BASE}/files/{file_id}?{urlencode({'alt': 'media'})}"
+    resp, content = http.request(url, method="GET")
+    if resp.status != 200:
+        raise RuntimeError(f"Drive media fetch error {resp.status}")
+    return content
+
+
 def _list_all(query: str, fields: str):
     files, page_token = [], None
     while True:

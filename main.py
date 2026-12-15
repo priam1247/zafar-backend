@@ -396,10 +396,17 @@ async def security_headers(request: Request, call_next):
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "no-referrer")
     response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-    if (
-        request.url.path.startswith(("/auth/", "/drive/", "/admin/", "/site-config"))
+    no_store = (
+        request.url.path.startswith(("/auth/", "/admin/", "/site-config"))
         or request.url.path in {"/requests", "/reports"}
-    ):
+        # Thumbnail responses carry their own private caching; the global
+        # no-store for /drive/ must not defeat that ETag/max-age contract.
+        or (
+            request.url.path.startswith("/drive/")
+            and not request.url.path.startswith("/drive/thumbnail/")
+        )
+    )
+    if no_store:
         response.headers["Cache-Control"] = "no-store"
     if request.url.path.startswith("/admin"):
         response.headers["X-Robots-Tag"] = "noindex, nofollow"
