@@ -123,6 +123,29 @@ class PaperOut(BaseModel):
     # Get a short-lived, quota-checked link from POST /drive/download/{id}.
 
 
+class FeaturedOut(BaseModel):
+    """One admin-curated featured resource, resolved for the home landing."""
+
+    id: str
+    name: str
+    section: str
+    category: str | None = None
+    size_bytes: int | None = None
+
+
+class HomeSummaryOut(BaseModel):
+    """Landing-page summary: per-section material counts + resolved featured.
+
+    Counts are PDF shelf counts, identical to what /drive/papers lists under
+    the same section, so the numbers on the home cards agree with the shelf.
+    Sections that could not be loaded are simply absent from `sections`
+    rather than reported as 0 -- an outage is not a library with nothing in it.
+    """
+
+    sections: dict[str, int]
+    featured: list[FeaturedOut]
+
+
 class DownloadUrlOut(BaseModel):
     download_id: int  # quoted back by the proxy in X-Download-Ticket
     url: str
