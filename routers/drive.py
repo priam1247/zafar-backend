@@ -24,6 +24,12 @@ from models import DownloadLog, SearchLog, User
 from routers.auth import _quota_out
 from schemas import ClaimOut, DownloadUrlOut, FeaturedOut, HomeSummaryOut, PaperOut
 from site_settings import category_limit, public_settings
+import thumbnails
+from thumbnails import (
+    ThumbnailFetchError,
+    ThumbnailRenderError,
+    ThumbnailTooLargeError,
+)
 
 router = APIRouter(prefix="/drive", tags=["drive"])
 logger = logging.getLogger(__name__)
@@ -536,6 +542,112 @@ def home_summary(
         sections={section: len(files) for section, files in pdf_files.items()},
         featured=featured,
     )
+
+
+def _resolve_thumbnail_file(file_id: str, section: str | None):
+    """Find a thumbnail-eligible file, honouring the optional section scope.
+
+    Returns (meta, section) or (None, None) when the id matches nothing. Any
+    section whose source is unavailable is simply skipped -- unless the caller
+    named that exact section, in which case the outage is a 502 rather than a
+    misleading 404.
+    """
+    sections = [section] if section else list(SECTION_FOLDERS)
+    failures = 0
+    for candidate in sections:
+        try:
+            files = _list_section_files(candidate)
+        except APIError:
+            if section:
+                raise
+            logger.warning("Thumbnail: section %s unavailable", candidate)
+            failures += 1
+            continue
+        except Exception:
+            if section:
+                raise APIError(
+                    status_code=502,
+                    detail="The library could not be reached.",
+                    code="drive_unreachable",
+                )
+            logger.warning("Thumbnail: section %s unavailable", candidate)
+            failures += 1
+            continue
+        for item in files:
+            if str(item.get("id")) == file_id:
+                return item, candidate
+    if failures == len(sections):
+        raise APIError(
+            status_code=502,
+            detail="The library could not be reached.",
+            code="drive_unreachable",
+        )
+    return None, None
+
+
+@router.get("/thumbnail/{file_id}")
+def get_thumbnail(
+    file_id: str,
+    request: Request,
+    section: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Authenticated, bounded first-page preview image for a library PDF.
+
+    This is intentionally NOT a download path: it spends no allowance, issues
+    no ticket and creates no DownloadLog row, and it is only ever served for
+    files the caller may already see in the library. Real bytes only -- the
+    image is rasterized from the actual PDF, never served as a Drive URL.
+
+    Lives entirely in-process (one hour per-file cache); output is a JPEG of
+    page 1 with dimensions and bytes capped.
+    """
+    del current_user
+    if not file_id or len(file_id) > 256:
+        raise APIError(status_code=400, detail="Invalid file id", code="invalid_file_id")
+    if section is not None and section not in SECTION_FOLDERS:
+        raise APIError(status_code=400, detail=f"Unknown section '{section}'", code="section_unknown")
+    _require_root()
+    meta, _ = _resolve_thumbnail_file(file_id, section)
+    if meta is None:
+        raise APIError(status_code=404, detail="File not found", code="file_missing")
+    if meta.get("mimeType") != "application/pdf":
+        raise APIError(
+            status_code=422,
+            detail="Thumbnails are only available for PDF files",
+            code="not_a_pdf",
+        )
+
+    try:
+        jpeg, etag = thumbnails.get_thumbnail(file_id, meta)
+    except ThumbnailTooLargeError:
+        raise APIError(
+            status_code=502,
+            detail="This file is too large for a preview",
+            code="file_too_large",
+        )
+    except ThumbnailFetchError:
+        raise APIError(
+            status_code=502,
+            detail="The file could not be fetched. Please try again.",
+            code="upstream_error",
+        )
+    except ThumbnailRenderError:
+        raise APIError(
+            status_code=502,
+            detail="The file could not be previewed. Please try again.",
+            code="thumbnail_generation_failed",
+        )
+
+    if_none_match = request.headers.get("if-none-match")
+    headers = {
+        "Cache-Control": "private, max-age=3600",
+        "ETag": etag,
+    }
+    if if_none_match and if_none_match == etag:
+        return Response(status_code=304, headers=headers)
+    return Response(content=jpeg, media_type="image/jpeg", headers=headers)
 
 
 @router.post("/download/{file_id}", response_model=DownloadUrlOut)
