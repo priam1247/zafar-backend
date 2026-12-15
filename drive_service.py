@@ -151,6 +151,9 @@ def list_files_recursive(folder_id: str, max_depth: int | None = None, force_ref
             _start_background_rebuild(folder_id, max_depth)
             return hit[1]
 
+    results: list = []
+    walk_failures = 0
+
     def _walk(fid, folder_name, depth, seen):
         # No depth cap: a shallow bound silently omits real material that exists
         # in the Drive tree, and the only symptom is a file that is "not there".
@@ -167,7 +170,15 @@ def list_files_recursive(folder_id: str, max_depth: int | None = None, force_ref
                 if item["id"] in seen:
                     continue
                 seen.add(item["id"])
-                _walk(item["id"], item["name"], depth + 1, seen)
+                try:
+                    _walk(item["id"], item["name"], depth + 1, seen)
+                except Exception as exc:  # noqa: BLE001 - one subfolder never hides the rest
+                    nonlocal walk_failures
+                    walk_failures += 1
+                    logger.warning(
+                        "Skipping unlistable folder %s (%s): %s",
+                        item["name"], item["id"], exc,
+                    )
             elif item["mimeType"] == "application/vnd.google-apps.shortcut":
                 # A shortcut to a PDF is not something the shelf can download;
                 # skipping prevents it appearing as a dead entry.
@@ -176,7 +187,6 @@ def list_files_recursive(folder_id: str, max_depth: int | None = None, force_ref
                 item["category"] = folder_name
                 results.append(item)
 
-    results = []
     with _tree_lock:  # one thread rebuilds; concurrent requests wait then hit cache
         hit = _tree_cache.get(folder_id)
         now = time.time()
@@ -184,7 +194,12 @@ def list_files_recursive(folder_id: str, max_depth: int | None = None, force_ref
             return hit[1]
 
         _walk(folder_id, None, 0, {folder_id})
-        _tree_cache[folder_id] = (time.time(), results)
+        # A walk that skipped subfolders is only a partial picture of the
+        # library. Caching it would serve the partial tree for the full TTL
+        # and look like a genuinely empty section (or silently undercount),
+        # so only a clean walk refreshes the cache. The next request rebuilds.
+        if walk_failures == 0:
+            _tree_cache[folder_id] = (time.time(), results)
         return results
 
 

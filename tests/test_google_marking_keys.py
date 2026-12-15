@@ -127,3 +127,59 @@ def test_no_google_folder_at_all_and_drime_present_returns_empty(drive, monkeypa
     tree = {"folders": {}, "files": {}}
     _wire(monkeypatch, drive, tree)
     assert drive._list_google_section_files("marking-keys", force_refresh=False) == []
+
+
+def test_missing_marking_keys_folder_with_no_papers_matches_raises(drive, monkeypatch):
+    """A missing own folder with nothing in Past Papers must fail loudly.
+
+    Resolution of "Marking Keys" is the contract behind the live shelf: if it
+    does not resolve, the real subfolders (MK MSCE Mock, MK JCE, ...) never
+    reach the Past Papers scan, which only matches files explicitly named like
+    schemes. Returning [] here reports a misconfigured section as an empty one.
+    """
+    import routers.drive as drive_module
+
+    tree = {
+        "folders": {"marking keys": None, "past papers": "papers"},
+        "files": {
+            "papers": [
+                {"id": "p1", "name": "Biology 2023 Paper.pdf", "category": "MSCE Mock"},
+                {"id": "p2", "name": "Mathematics 2023 Paper.pdf", "category": "JCE Mock"},
+            ]
+        },
+    }
+    _wire(monkeypatch, drive, tree)
+    with pytest.raises(drive_module.APIError) as excinfo:
+        drive._list_google_section_files("marking-keys", force_refresh=False)
+    assert excinfo.value.code == "section_unknown"
+
+
+def test_missing_own_folder_degrades_to_papers_scan_matches(drive, monkeypatch):
+    """A missing own folder with schemes found in Past Papers is a degraded,
+    useful answer -- not an error."""
+    tree = {
+        "folders": {"marking keys": None, "past papers": "papers"},
+        "files": {
+            "papers": [
+                {"id": "p1", "name": "Biology 2023 Paper.pdf", "category": "MSCE Mock"},
+                {"id": "p2", "name": "Biology 2023 Marking Scheme.pdf", "category": "MSCE Maneb"},
+            ]
+        },
+    }
+    _wire(monkeypatch, drive, tree)
+    found = drive._list_google_section_files("marking-keys", force_refresh=False)
+    assert {item["id"] for item in found} == {"p2"}
+
+
+def test_own_folder_empty_is_a_legitimate_empty_section(drive, monkeypatch):
+    """Own folder resolves but holds no PDFs: that is a real empty library, not
+    a misconfiguration."""
+    tree = {
+        "folders": {"marking keys": "mk", "past papers": "papers"},
+        "files": {
+            "mk": [],
+            "papers": [{"id": "p1", "name": "Biology 2023 Paper.pdf", "category": "MSCE Mock"}],
+        },
+    }
+    _wire(monkeypatch, drive, tree)
+    assert drive._list_google_section_files("marking-keys", force_refresh=False) == []
