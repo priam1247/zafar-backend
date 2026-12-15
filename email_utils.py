@@ -75,8 +75,8 @@ def _send(email: str, subject: str, body: str) -> None:
 def send_code(email: str, code: str) -> None:
     _send(
         email,
-        "Your Zafar verification code",
-        f"Your Zafar verification code is: {code}\n\n"
+        "Your Study Malawi verification code",
+        f"Your Study Malawi verification code is: {code}\n\n"
         "This code expires in 10 minutes. If you didn't request this, you can ignore this email.",
     )
 
@@ -84,8 +84,8 @@ def send_code(email: str, code: str) -> None:
 def send_reset_code(email: str, code: str) -> None:
     _send(
         email,
-        "Your Zafar password reset code",
-        f"Your Zafar password reset code is: {code}\n\n"
+        "Your Study Malawi password reset code",
+        f"Your Study Malawi password reset code is: {code}\n\n"
         "This code expires in 10 minutes. If you didn't request this, "
         "you can safely ignore this email — your password will stay unchanged.",
     )

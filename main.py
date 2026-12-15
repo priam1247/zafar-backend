@@ -286,7 +286,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="Zafar API",
+    title="Study Malawi API",
     version="0.2.0",
     lifespan=lifespan,
     docs_url="/docs" if settings.api_docs_enabled else None,
