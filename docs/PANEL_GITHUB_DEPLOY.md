@@ -68,8 +68,8 @@ sit in the root, not in a `panel_downloader/` folder)
 
 ## SSH keys (the panel's "SSH Keys" page)
 
-Not needed for this setup — SFTP password auth is enough, and the workflow's
-`sshpass`-wrapped `ssh` uses it. The panel's SSH Keys page manages keys for
+Not needed for this setup — SFTP password auth is enough, and the deploy
+script (`scripts/deploy_panel.py`, paramiko) uses it. The panel's SSH Keys page manages keys for
 SSH/SFTP *key* authentication if you later want to drop the password: add a
 public key there, then the deploy can switch to key auth. Do not upload any
 private key to GitHub or anywhere else except GitHub Secrets.
