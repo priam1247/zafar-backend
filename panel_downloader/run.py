@@ -40,7 +40,11 @@ PLACEHOLDERS = {
     "/usr/local/bin/python",
     "/usr/local/bin/python3",
 }
-DEFAULT_ARGS = "--workers 1 --threads 8 --timeout 0 --access-logfile -"
+# No --access-logfile on purpose: the access log writes the full request URL,
+# and a download URL carries exp/sig/ticket — the ticket alone is a 24-hour
+# claim credential. Whoever can read the panel log could replay links. Error
+# logging still goes to stderr. (The main API disables its access log too.)
+DEFAULT_ARGS = "--workers 1 --threads 8 --timeout 0"
 DEFAULT_COMMAND = (
     "gunicorn " + DEFAULT_ARGS + " --bind {host}:{port} {target}"
 )

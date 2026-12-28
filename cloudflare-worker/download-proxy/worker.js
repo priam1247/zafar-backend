@@ -173,7 +173,9 @@ function extractDriveInterstitial(html) {
  * The proxy is the only party that knows a transfer actually started, so the
  * claim lives here rather than in the browser: browsers open speculative
  * connections and abandon most of them, so charging at ticket time billed
- * students for downloads that never happened. A repeated claim (resumed range,
+ * students for downloads that never happened. It runs after the upstream
+ * fetch has produced real bytes and before any byte is sent to the client,
+ * so an upstream failure charges nothing. A repeated claim (resumed range,
  * retry, second connection) is free -- the backend answers `charged: false`.
  *
  * Returns null when the claim is allowed, or an error Response to send instead.
@@ -285,9 +287,11 @@ export default {
       return withCors(errorResponse("Invalid signature", 403, "invalid_signature"), request, env);
     }
 
-    const claimFailure = await claimTicket(env, ticket);
-    if (claimFailure) return withCors(claimFailure, request, env);
-
+    // The claim runs only after the upstream has answered with real bytes
+    // (below). Claiming before the fetch charged the allowance even when the
+    // fetch then failed — upstream outage, HTML scan page, bad status — so a
+    // student paid for a download that never existed. Fetching first costs
+    // nothing: no body is sent to the client until the claim has passed.
     const upstreamHeaders = new Headers();
     if (source === "drime") {
       upstreamHeaders.set("Authorization", `Bearer ${env.DRIME_API_KEY}`);
@@ -372,6 +376,11 @@ export default {
     if (upstreamResponse.status !== 200 && upstreamResponse.status !== 206) {
       return withCors(errorResponse("Upstream error fetching file", 502, "upstream_error"), request, env);
     }
+
+    // Upstream has real bytes: now spend the allowance. A refused claim
+    // discards this response unread — no bytes reach the client uncharged.
+    const claimFailure = await claimTicket(env, ticket);
+    if (claimFailure) return withCors(claimFailure, request, env);
 
     const headers = noStoreHeaders(upstreamResponse.headers);
     headers.set("Content-Disposition", contentDispositionName(url.searchParams.get("name"), fileId));

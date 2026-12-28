@@ -25,10 +25,14 @@ transfer actually finish?" becomes answerable.
    `STREAM_DL_SECRET`. The ticket is **inside** the signature, so it cannot be
    stripped from the URL to skip the allowance.
 2. Refuse an expired `exp`.
-3. `POST {CLAIM_URL}/drive/claim/{ticket}` — the **only** place an allowance is
+3. Open the Drime download (headers only, no body yet), refusing a malformed
+   `Range` with `416` before anything is fetched. If Drime cannot serve the
+   file, **nothing has been charged**.
+4. `POST {CLAIM_URL}/drive/claim/{ticket}` — the **only** place an allowance is
    spent. A repeated claim (resume, retry, second connection) is free, because the
-   API itself is idempotent per ticket.
-4. Forward `Range` to Drime and stream back, so an interrupted download resumes.
+   API itself is idempotent per ticket. A refused claim closes the Drime
+   response unread.
+5. Stream from Drime with `Range` forwarded, so an interrupted download resumes.
 
 Also available: `GET /healthz`.
 
@@ -63,13 +67,16 @@ and answers nothing.
 it decided:
 
 ```
-[run] command : gunicorn --workers 1 --threads 8 --timeout 0 --access-logfile - --bind 0.0.0.0:2747 panel_downloader.wsgi:application
+[run] command : gunicorn --workers 1 --threads 8 --timeout 0 --bind 0.0.0.0:2747 panel_downloader.wsgi:application
 ```
 
 - `--workers 1` — one process, so a ticket can never be claimed twice in parallel.
 - `--threads 8` — serving a file is nearly all waiting on the network.
 - `--timeout 0` — gunicorn's 30-second default would **cut every large download
   mid-transfer**. This one setting decides whether a book finishes.
+- No `--access-logfile` — the access log writes full request URLs, and a signed
+  download URL is a credential (the ticket alone claims for 24 h). Panel logs
+  must never contain one. Error logging still goes to stderr.
 
 ## Proving it works
 
@@ -100,6 +107,7 @@ file that opens.
 | `403 This download link is no longer valid` | The API rejected the ticket. |
 | `429 Daily download limit reached` | Correct behaviour. `Retry-After` says when to return. |
 | `404 Not found` | A `/dl/google/...` link, which this host does not serve yet, or a bad path. |
+| `416 Range not satisfiable` | The `Range` header was malformed (or past the end of the file). Nothing was fetched or charged. |
 | `502 Drime rejected the API key` | `DRIME_API_KEY` is wrong or expired. |
 | `502 Drime returned a page instead of the file` | Drime sent HTML, not a PDF. Refusing beats saving a broken file. |
 | `502 Drime did not honour the range request` | Drime answered 206 with a different window than asked. Refusing beats corrupting a resumed download. |

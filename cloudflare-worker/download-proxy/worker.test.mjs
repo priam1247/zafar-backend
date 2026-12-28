@@ -307,3 +307,27 @@ test("the ticket is inside the signature, so it cannot be stripped", async () =>
     globalThis.fetch = originalFetch;
   }
 });
+
+test("an upstream failure does not spend the allowance", async () => {
+  // Regression: the claim ran before the fetch, so an upstream outage or the
+  // HTML scan page charged the student for a download that never happened.
+  const originalFetch = globalThis.fetch;
+  let claimed = false;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("/drive/claim/")) {
+      claimed = true;
+      return new Response("{}", { status: 200 });
+    }
+    return new Response("<html>scan page</html>", {
+      status: 200,
+      headers: { "Content-Type": "text/html; charset=utf-8" },
+    });
+  };
+  try {
+    const response = await worker.fetch(await signedRequest(), env);
+    assert.equal(response.status, 502);
+    assert.equal(claimed, false, "no claim may be spent when upstream served no bytes");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
