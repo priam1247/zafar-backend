@@ -14,7 +14,11 @@ Safety rules (the workflow's contract):
   * __pycache__/ and .venv/ are skipped.
 
 Configuration comes from the environment (see the workflow):
-  PANEL_SFTP_HOST, PANEL_SFTP_PORT, PANEL_SFTP_USER, PANEL_SFTP_PASSWORD,
+  PANEL_SFTP_HOST, PANEL_SFTP_PORT, PANEL_SFTP_USER,
+  PANEL_SFTP_PASSWORD   panel account password, and/or
+  PANEL_SSH_PRIVATE_KEY private key whose public half is registered on the
+                        panel's SSH Keys page (tried first when set — some
+                        SFTP servers refuse plain password auth)
   PANEL_REMOTE_DIR  "." for the flat layout (server root) or a folder name
                     such as "panel_downloader".
 """
@@ -59,16 +63,74 @@ def ensure_remote_dir(sftp, path: str) -> None:
             sftp.mkdir(current)
 
 
+def _load_private_key(text: str):
+    """Parse a PEM private key of any common type, or return None."""
+    import io
+
+    import paramiko
+
+    for key_class in (paramiko.Ed25519Key, paramiko.RSAKey, paramiko.ECDSAKey):
+        try:
+            return key_class.from_private_key(io.StringIO(text))
+        except Exception:  # noqa: BLE001 - try the next key type
+            continue
+    return None
+
+
+def _allowed_auth_methods(transport, user: str) -> str:
+    """Ask the server which auth methods it accepts (diagnostic only)."""
+    try:
+        transport.auth_none(user)
+    except Exception as exc:  # noqa: BLE001 - the message is the diagnostic
+        return f"{type(exc).__name__}: {exc}"
+    return "none (server allowed unauthenticated access?!)"
+
+
+def _connect(transport, user: str, password: str, private_key_text: str) -> bool:
+    """Try key auth (when configured), then password auth. True on success.
+
+    Uses the low-level auth calls rather than Transport.connect(): those can
+    be retried sequentially on one transport, connect() cannot.
+    """
+    import paramiko
+
+    transport.start_client()
+    if private_key_text:
+        key = _load_private_key(private_key_text)
+        if key is None:
+            print("PANEL_SSH_PRIVATE_KEY is not a parseable private key — skipping key auth.", file=sys.stderr)
+        else:
+            try:
+                transport.auth_publickey(user, key)
+                print("Authenticated via SSH key (PANEL_SSH_PRIVATE_KEY).")
+                return True
+            except paramiko.AuthenticationException:
+                pass
+    if password:
+        try:
+            transport.auth_password(user, password)
+            print("Authenticated via password (PANEL_SFTP_PASSWORD).")
+            return True
+        except paramiko.AuthenticationException:
+            pass
+    return False
+
+
 def main(env: dict | None = None) -> int:
     env = os.environ if env is None else env
     host = env.get("PANEL_SFTP_HOST", "")
     port = int(env.get("PANEL_SFTP_PORT", "2022"))
     user = env.get("PANEL_SFTP_USER", "")
     password = env.get("PANEL_SFTP_PASSWORD", "")
+    private_key_text = env.get("PANEL_SSH_PRIVATE_KEY", "")
     base = remote_root(env.get("PANEL_REMOTE_DIR", "."))
 
-    if not (host and user and password):
-        print("Missing PANEL_SFTP_HOST / PANEL_SFTP_USER / PANEL_SFTP_PASSWORD.", file=sys.stderr)
+    if not host or not user or not (password or private_key_text):
+        print(
+            "Missing config: need PANEL_SFTP_HOST, PANEL_SFTP_USER and "
+            "PANEL_SFTP_PASSWORD and/or PANEL_SSH_PRIVATE_KEY.",
+            file=sys.stderr,
+        )
         return 2
 
     files = list(iter_upload_files())
@@ -82,20 +144,32 @@ def main(env: dict | None = None) -> int:
     transport = paramiko.Transport((host, port))
     try:
         try:
-            transport.connect(username=user, password=password)
-        except paramiko.AuthenticationException:
-            print(
-                "SFTP authentication failed for user "
-                f"{user!r}. Check the PANEL_SFTP_PASSWORD secret is the panel "
-                "account password.",
-                file=sys.stderr,
-            )
-            return 2
-        except OSError as exc:
+            connected = _connect(transport, user, password, private_key_text)
+        except (OSError, paramiko.SSHException) as exc:
             print(
                 f"Could not connect to {host}:{port} ({exc}). "
                 "Check the host/port variables, or whether the provider "
                 "blocks connections from datacenter IPs.",
+                file=sys.stderr,
+            )
+            return 2
+        if not connected:
+            tried = ", ".join(
+                label
+                for label, configured in (
+                    ("SSH key", private_key_text),
+                    ("password", password),
+                )
+                if configured
+            )
+            print(
+                f"SFTP authentication failed for user {user!r} (tried: {tried}). "
+                "Server reports auth options: "
+                + _allowed_auth_methods(transport, user)
+                + ". If only publickey is listed, register a key on the "
+                "panel's SSH Keys page and set PANEL_SSH_PRIVATE_KEY; "
+                "otherwise check PANEL_SFTP_PASSWORD is the current panel "
+                "account password.",
                 file=sys.stderr,
             )
             return 2

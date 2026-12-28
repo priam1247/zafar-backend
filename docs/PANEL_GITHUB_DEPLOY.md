@@ -33,7 +33,7 @@ fully hands-free.
 | Kind | Name | Value |
 | --- | --- | --- |
 | Secret | `PANEL_API_KEY` | Panel → **API Keys** (left sidebar) → create a key with server power permission. Copy it once; the panel shows it only at creation. |
-| Variable | `PANEL_SERVER_UUID` | Your server UUID, shown under the server's **Debug Information** (e.g. `7036c7ed-…`). |
+| Variable | `PANEL_SERVER_UUID` | Your server UUID, shown under the server's **Debug Information** (e.g. `7036c7ed-…`). Add it under **Variables** (not Secrets) — the workflow checks the variable first, then a same-named secret, so either works. |
 
 ### Optional overrides (Variables tab)
 
@@ -68,11 +68,25 @@ sit in the root, not in a `panel_downloader/` folder)
 
 ## SSH keys (the panel's "SSH Keys" page)
 
-Not needed for this setup — SFTP password auth is enough, and the deploy
-script (`scripts/deploy_panel.py`, paramiko) uses it. The panel's SSH Keys page manages keys for
-SSH/SFTP *key* authentication if you later want to drop the password: add a
-public key there, then the deploy can switch to key auth. Do not upload any
-private key to GitHub or anywhere else except GitHub Secrets.
+Some SFTP stacks refuse plain-password auth even with the correct password
+(the deploy log then says `SFTP authentication failed`). The fix is key
+auth, which the deploy script tries first when configured:
+
+1. On your own computer: `ssh-keygen -t ed25519 -f panel_deploy` (no
+   passphrase — GitHub Actions cannot type one).
+2. Paste the contents of **`panel_deploy.pub`** (the public half) into the
+   panel's **SSH Keys → Add SSH Key** page (your screenshot).
+3. Paste the contents of **`panel_deploy`** (the private half) into the
+   GitHub secret **`PANEL_SSH_PRIVATE_KEY`**. Nowhere else — never commit
+   it, never send it to anyone, including this chat.
+4. Re-run the workflow. The log should say
+   `Authenticated via SSH key (PANEL_SSH_PRIVATE_KEY).`
+
+On failure the script also prints the auth methods the server itself
+reports — if it lists only `publickey`, password auth will never work and
+the key route above is required. You can also sanity-check credentials
+first with any SFTP client (FileZilla/WinSCP) against
+`ca2.xsystemshosting.com:2022`.
 
 ## Try it / verify
 
@@ -91,7 +105,7 @@ private key to GitHub or anywhere else except GitHub Secrets.
 | Symptom | Cause / fix |
 | --- | --- |
 | Run ends with the "skipping panel deploy" warning | `PANEL_SFTP_PASSWORD` secret not set (or set under the wrong name). |
-| `414`/`Permission denied` from ssh | Wrong password, or the panel account password was changed since. Update the secret. |
+| `SFTP authentication failed` | Wrong password, **or** the server refuses password auth entirely (see SSH keys above — the log line lists what the server accepts). Test the same credentials in FileZilla to tell which. |
 | Uploads land but site serves old code | No `PANEL_API_KEY`/`PANEL_SERVER_UUID`, so no restart happened. Press Restart once, or add both settings. |
 | Files in the wrong place (`gunicorn: Failed to find application`) | `PANEL_REMOTE_DIR` disagrees with your startup command. Flat (current) ⇒ `.` + startup `python run.py`; folder layout ⇒ `panel_downloader` + startup `python panel_downloader/run.py`. |
 | `.env` secrets lost after a deploy | Should be impossible (excluded). If it happened, restore `.env` via the panel file manager — values are in Koyeb/Worker config, see `panel_downloader/env.example`. |
