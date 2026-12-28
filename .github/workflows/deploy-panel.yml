@@ -97,7 +97,10 @@ jobs:
                      -o ServerAliveInterval=15 -o ServerAliveCountMax=3)
           prefix=()
           if [ -n "${PANEL_SSH_PRIVATE_KEY:-}" ]; then
-            printf '%s\n' "$PANEL_SSH_PRIVATE_KEY" > ~/.ssh/panel_deploy
+            # Strip CR: a secret pasted from Windows Notepad arrives with
+            # CRLF endings, which can break OpenSSH's key parser.
+            printf '%s' "$PANEL_SSH_PRIVATE_KEY" | tr -d '\r' > ~/.ssh/panel_deploy
+            printf '\n' >> ~/.ssh/panel_deploy
             chmod 600 ~/.ssh/panel_deploy
             sftp_opts+=(-i ~/.ssh/panel_deploy -o IdentitiesOnly=yes -o BatchMode=yes)
           else
@@ -106,8 +109,12 @@ jobs:
             prefix=(sshpass -e)
             sftp_opts+=(-o PreferredAuthentications=password -o PubkeyAuthentication=no)
           fi
-          if ! timeout 180 "${prefix[@]}" sftp "${sftp_opts[@]}" -P "$PANEL_SFTP_PORT" -b "$RUNNER_TEMP/batch.txt" "$PANEL_SFTP_USER@$PANEL_SFTP_HOST"; then
-            echo "::error::SFTP upload failed or timed out (exit $?). See lines above."
+          rc=0
+          timeout 180 "${prefix[@]}" sftp "${sftp_opts[@]}" -P "$PANEL_SFTP_PORT" -b "$RUNNER_TEMP/batch.txt" "$PANEL_SFTP_USER@$PANEL_SFTP_HOST" > "$RUNNER_TEMP/sftp.log" 2>&1 || rc=$?
+          cat "$RUNNER_TEMP/sftp.log"
+          if [ "$rc" -ne 0 ]; then
+            grep -iE "denied|error|fail|timeout|timed out|connection|warning|uploading|sign_and_send_pubkey|Offering|Authentications" "$RUNNER_TEMP/sftp.log" | head -30 | while IFS= read -r line; do echo "::error::sftp: $line"; done
+            echo "::error::SFTP upload failed (exit $rc)"
             exit 1
           fi
           echo "Upload complete."
