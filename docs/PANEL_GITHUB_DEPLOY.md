@@ -46,12 +46,14 @@ these if the node changes:
 | `PANEL_SFTP_HOST` | `ca2.xsystemshosting.com` |
 | `PANEL_SFTP_PORT` | `2022` |
 | `PANEL_SFTP_USER` | `kunsa_155073.7036c7e` |
-| `PANEL_REMOTE_DIR` | `panel_downloader` — set to `.` **only** if your server uses the flat layout (files in the server root instead of a `panel_downloader/` folder) |
+| `PANEL_REMOTE_DIR` | `.` — the flat layout this server actually uses (files in the server root). Set to `panel_downloader` only if the server is moved to the folder layout |
 | `PANEL_BASE_URL` | `https://panel.xsystemshosting.com` |
 
 ## What the deploy does — and deliberately does not do
 
-- Uploads `panel_downloader/**` to `/panel_downloader/` on the server
+- Uploads `panel_downloader/**` to the server root on the server (this
+server uses the flat layout — `service.py`, `wsgi.py`, `run.py` and `.env`
+sit in the root, not in a `panel_downloader/` folder)
   (add/update only, **no deletions**).
 - **Never uploads `.env`.** Your server `.env` (real `STREAM_DL_SECRET`,
   `CLAIM_URL`, `DRIME_API_KEY`) is excluded by the workflow, so deploys
@@ -91,7 +93,7 @@ private key to GitHub or anywhere else except GitHub Secrets.
 | Run ends with the "skipping panel deploy" warning | `PANEL_SFTP_PASSWORD` secret not set (or set under the wrong name). |
 | `414`/`Permission denied` from ssh | Wrong password, or the panel account password was changed since. Update the secret. |
 | Uploads land but site serves old code | No `PANEL_API_KEY`/`PANEL_SERVER_UUID`, so no restart happened. Press Restart once, or add both settings. |
-| Files in the wrong place (`gunicorn: Failed to find application`) | `PANEL_REMOTE_DIR` disagrees with your startup command. Folder layout ⇒ `panel_downloader` + startup `python panel_downloader/run.py`; flat ⇒ `.` + `python run.py`. |
+| Files in the wrong place (`gunicorn: Failed to find application`) | `PANEL_REMOTE_DIR` disagrees with your startup command. Flat (current) ⇒ `.` + startup `python run.py`; folder layout ⇒ `panel_downloader` + startup `python panel_downloader/run.py`. |
 | `.env` secrets lost after a deploy | Should be impossible (excluded). If it happened, restore `.env` via the panel file manager — values are in Koyeb/Worker config, see `panel_downloader/env.example`. |
 
 ## Rollback
