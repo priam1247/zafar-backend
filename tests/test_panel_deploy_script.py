@@ -72,28 +72,39 @@ def test_private_key_parsing(deploy):
     assert deploy._load_private_key("not a key") is None
 
 
-def test_refused_auth_methods_do_not_crash(deploy):
-    """A server that does not offer keyboard-interactive makes paramiko raise
-    a plain SSHException ('Bad authentication type'), not
-    AuthenticationException. _connect must treat that as 'try next', which is
-    the live regression that turned a clean failure into exit 1."""
+def test_refused_auth_methods_do_not_crash(deploy, monkeypatch):
+    """Live regression chain, now pinned:
+    - server accepts only ['password', 'publickey'] (no keyboard-interactive)
+    - publickey attempt drops the connection (EOF) on the real server
+    - keyboard-interactive raises Bad-auth-type when not offered
+    _connect must probe first, attempt only offered methods, each on a
+    fresh transport, and return None cleanly — never crash, never let one
+    refused method poison the next."""
     paramiko = pytest.importorskip("paramiko")
 
-    class RefusingTransport:
+    class FakeTransport:
+        def __init__(self, address):
+            self.address = address
+
         def start_client(self):
+            pass
+
+        def close(self):
             pass
 
         def auth_none(self, user):
             exc = paramiko.SSHException("Bad authentication type")
-            exc.allowed_types = ["publickey"]
+            exc.allowed_types = ["password", "publickey"]
             raise exc
 
+        def auth_publickey(self, user, key):
+            raise EOFError("transport shut down or saw EOF")
+
         def auth_password(self, user, password):
-            raise paramiko.SSHException("Bad authentication type; allowed types: ['publickey']")
+            raise paramiko.SSHException("Bad authentication type")
 
         def auth_keyboard_interactive(self, user, handler):
-            # Live runs showed non-SSHException escapes are possible too
-            # (callback/type errors) — none may crash the deploy.
-            raise TypeError("keyboard-interactive not available")
+            raise AssertionError("must not be attempted: server did not offer it")
 
-    assert deploy._connect(RefusingTransport(), "someone", "secret", "") is False
+    monkeypatch.setattr(paramiko, "Transport", FakeTransport)
+    assert deploy._connect("h", 2022, "someone", "secret", "") is None

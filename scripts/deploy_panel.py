@@ -90,74 +90,95 @@ def _note(message: str) -> None:
     print(f"::error::{message}")
 
 
-def _allowed_auth_methods(transport, user: str) -> str:
-    """Ask the server which auth methods it accepts (diagnostic only).
+def _probe_allowed(host: str, port: int, user: str):
+    """Ask a virgin session which auth methods the server accepts.
 
-    Must run BEFORE any real auth attempt, on a fresh session: after failed
-    attempts paramiko's transport no longer answers auth_none ("No existing
-    session" — observed live). BadAuthenticationType carries the list in its
-    `allowed_types` attribute.
+    Returns the list (e.g. ['password', 'publickey']) or None when the
+    probe itself could not get an answer. Runs on its OWN transport,
+    before any real attempt: after failed attempts the session is often
+    dead ("No existing session" / EOF — both observed live), which is
+    exactly how the previous probe ended up useless.
     """
+    import paramiko
+
+    transport = paramiko.Transport((host, port))
     try:
-        transport.auth_none(user)
-    except Exception as exc:  # noqa: BLE001 - the message is the diagnostic
-        allowed = getattr(exc, "allowed_types", None)
-        detail = f"allowed_types={allowed}" if allowed is not None else str(exc)
-        return f"{type(exc).__name__}: {detail}"
-    return "none (server allowed unauthenticated access?!)"
+        transport.start_client()
+        try:
+            transport.auth_none(user)
+        except Exception as exc:  # noqa: BLE001 - BadAuthenticationType carries the list
+            allowed = getattr(exc, "allowed_types", None)
+            if allowed:
+                return list(allowed)
+            _note(f"AUTH-DIAG probe inconclusive: {type(exc).__name__}: {exc}")
+            return None
+        return ["none"]
+    finally:
+        transport.close()
 
 
-def _connect(transport, user: str, password: str, private_key_text: str) -> bool:
-    """Try key auth (when configured), then password auth. True on success.
+def _attempt(host: str, port: int, user: str, label: str, auth_call) -> object | None:
+    """One auth attempt on a FRESH transport. Returns it on success.
 
-    Uses the low-level auth calls rather than Transport.connect(): those can
-    be retried sequentially on one transport, connect() cannot.
+    Fresh-per-attempt is load-bearing: observed live, this server drops
+    the connection when offered an unregistered public key ("transport
+    shut down or saw EOF"), which poisoned every later attempt sharing
+    the session ("No existing session" for password). A refused attempt
+    must not be able to kill the next one.
     """
-    transport.start_client()
-    _note("AUTH-DIAG server-accepted methods: " + _allowed_auth_methods(transport, user))
-    # Catch broad Exception per attempt (SSHException "Bad authentication
-    # type", AuthenticationException, callback TypeErrors): a refused method
-    # must fall through to the next attempt, never crash the deploy, and the
-    # exact refusal is reported per attempt. When the server
-    # does not offer a method at all, paramiko raises a plain SSHException
-    # ("Bad authentication type") — a refused attempt must fall through to
-    # the next method, never crash the deploy. (Observed live: this exact
-    # crash turned a clean auth failure into exit 1.)
-    if private_key_text:
+    import paramiko
+
+    transport = paramiko.Transport((host, port))
+    try:
+        transport.start_client()
+        auth_call(transport)
+        print(f"Authenticated via {label}.")
+        return transport
+    except Exception as exc:  # noqa: BLE001 - refused method: report, next
+        _note(f"AUTH-DIAG {label} refused: {type(exc).__name__}: {exc} "
+              f"allowed_types={getattr(exc, 'allowed_types', None)}")
+        transport.close()
+        return None
+
+
+def _connect(host: str, port: int, user: str, password: str, private_key_text: str):
+    """Probe accepted methods, then attempt ONLY those, each freshly."""
+    allowed = _probe_allowed(host, port, user)
+    _note(f"AUTH-DIAG server-accepted methods: {allowed}")
+
+    def offered(method: str) -> bool:
+        # Unknown probe result: try everything configured (older behaviour).
+        return allowed is None or method in allowed
+
+    if private_key_text and offered("publickey"):
         key = _load_private_key(private_key_text)
         if key is None:
             _note("AUTH-DIAG SSH key: PANEL_SSH_PRIVATE_KEY is not a parseable private key")
         else:
-            try:
-                transport.auth_publickey(user, key)
-                print("Authenticated via SSH key (PANEL_SSH_PRIVATE_KEY).")
-                return True
-            except Exception as exc:  # noqa: BLE001 - refused method, try the next
-                _note(f"AUTH-DIAG publickey refused: {type(exc).__name__}: {exc} "
-                      f"allowed_types={getattr(exc, 'allowed_types', None)}")
-    if password:
-        # Plain "password" auth first...
-        try:
-            transport.auth_password(user, password)
-            print("Authenticated via password (PANEL_SFTP_PASSWORD).")
-            return True
-        except Exception as exc:  # noqa: BLE001 - refused method, try the next
-            _note(f"AUTH-DIAG password refused: {type(exc).__name__}: {exc} "
-                  f"allowed_types={getattr(exc, 'allowed_types', None)}")
-        # ...then keyboard-interactive. Many SSH servers (including Go-based
-        # SFTP stacks) accept ONLY keyboard-interactive, where auth_password
-        # is rejected even with the correct password — the panel web login
-        # working proves nothing about which SSH method the server accepts.
+            transport = _attempt(
+                host, port, user, "SSH key (PANEL_SSH_PRIVATE_KEY)",
+                lambda tr: tr.auth_publickey(user, key),
+            )
+            if transport is not None:
+                return transport
+    if password and offered("password"):
+        transport = _attempt(
+            host, port, user, "password (PANEL_SFTP_PASSWORD)",
+            lambda tr: tr.auth_password(user, password),
+        )
+        if transport is not None:
+            return transport
+    if password and offered("keyboard-interactive"):
         def _handler(title, instructions, prompts):
             return [password for _prompt, _echo in prompts]
 
-        try:
-            transport.auth_keyboard_interactive(user, _handler)
-            print("Authenticated via keyboard-interactive (PANEL_SFTP_PASSWORD).")
-            return True
-        except Exception:  # noqa: BLE001 - refused method, try the next
-            pass
-    return False
+        transport = _attempt(
+            host, port, user, "keyboard-interactive (PANEL_SFTP_PASSWORD)",
+            lambda tr: tr.auth_keyboard_interactive(user, _handler),
+        )
+        if transport is not None:
+            return transport
+    return None
 
 
 def main(env: dict | None = None) -> int:
@@ -187,35 +208,23 @@ def main(env: dict | None = None) -> int:
 
     transport = None
     try:
-        transport = paramiko.Transport((host, port))
         try:
-            connected = _connect(transport, user, password, private_key_text)
+            transport = _connect(host, port, user, password, private_key_text)
         except Exception as exc:  # noqa: BLE001 - reported just below
-            print(
-                f"Could not connect to {host}:{port} ({exc}). "
-                "Check the host/port variables, or whether the provider "
-                "blocks connections from datacenter IPs.",
-                file=sys.stderr,
-            )
+            _note(f"AUTH-DIAG could not connect to {host}:{port}: {type(exc).__name__}: {exc}")
             return 2
-        if not connected:
+        if transport is None:
             tried = ", ".join(
                 label
                 for label, configured in (
                     ("SSH key", private_key_text),
-                    ("password + keyboard-interactive", password),
+                    ("password", password),
                 )
                 if configured
             )
-            print(
+            _note(
                 f"SFTP authentication failed for user {user!r} (tried: {tried}). "
-                "Server reports auth options: "
-                + _allowed_auth_methods(transport, user)
-                + ". If only publickey is listed, register a key on the "
-                "panel's SSH Keys page and set PANEL_SSH_PRIVATE_KEY; "
-                "otherwise check PANEL_SFTP_PASSWORD is the current panel "
-                "account password.",
-                file=sys.stderr,
+                "Per-attempt AUTH-DIAG lines above name each refusal."
             )
             return 2
 
