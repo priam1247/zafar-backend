@@ -38,14 +38,14 @@ fully hands-free.
 ### Optional overrides (Variables tab)
 
 SFTP host/port/user already default to this server
-(`ca2.xsystemshosting.com:2022`, user `kunsa_155073.7036c7e`). Only touch
+(`ca2.xsystemshosting.com:2022`, user `kunsa_155073.7036c7ed`). Only touch
 these if the node changes:
 
 | Variable | Default |
 | --- | --- |
 | `PANEL_SFTP_HOST` | `ca2.xsystemshosting.com` |
 | `PANEL_SFTP_PORT` | `2022` |
-| `PANEL_SFTP_USER` | `kunsa_155073.7036c7e` |
+| `PANEL_SFTP_USER` | `kunsa_155073.7036c7ed` |
 | `PANEL_REMOTE_DIR` | `.` — the flat layout this server actually uses (files in the server root). Set to `panel_downloader` only if the server is moved to the folder layout |
 | `PANEL_BASE_URL` | `https://panel.xsystemshosting.com` |
 
