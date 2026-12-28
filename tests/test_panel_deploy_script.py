@@ -59,3 +59,14 @@ def test_remote_root_mapping(deploy, remote_dir, expected):
 
 def test_missing_password_is_a_clean_error_not_a_stack_trace(deploy, monkeypatch):
     assert deploy.main({"PANEL_SFTP_HOST": "h", "PANEL_SFTP_USER": "u", "PANEL_SFTP_PASSWORD": ""}) == 2
+
+
+def test_private_key_parsing(deploy):
+    paramiko = pytest.importorskip("paramiko")
+    import io
+
+    key = paramiko.RSAKey.generate(2048)
+    buf = io.StringIO()
+    key.write_private_key(buf)
+    assert deploy._load_private_key(buf.getvalue()) is not None
+    assert deploy._load_private_key("not a key") is None

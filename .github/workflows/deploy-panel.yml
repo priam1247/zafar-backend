@@ -8,6 +8,9 @@ name: deploy panel downloader
 #
 #   Secret  PANEL_SFTP_PASSWORD   panel account password (never commit it,
 #                                 never paste it anywhere else)
+#   Secret  PANEL_SSH_PRIVATE_KEY optional alternative to the password:
+#                                 private key whose PUBLIC half is registered
+#                                 on the panel's SSH Keys page. Tried first.
 #   Secret  PANEL_API_KEY         optional; enables the automatic restart.
 #                                 Panel -> API Keys -> create a client key.
 #   Var     PANEL_SERVER_UUID     optional; your server's UUID (shown in the
@@ -55,19 +58,20 @@ jobs:
       PANEL_REMOTE_DIR: ${{ vars.PANEL_REMOTE_DIR || '.' }}
       PANEL_SFTP_PASSWORD: ${{ secrets.PANEL_SFTP_PASSWORD }}
       PANEL_API_KEY: ${{ secrets.PANEL_API_KEY }}
-      PANEL_SERVER_UUID: ${{ vars.PANEL_SERVER_UUID }}
+      PANEL_SSH_PRIVATE_KEY: ${{ secrets.PANEL_SSH_PRIVATE_KEY }}
+      PANEL_SERVER_UUID: ${{ vars.PANEL_SERVER_UUID || secrets.PANEL_SERVER_UUID }}
       PANEL_BASE_URL: ${{ vars.PANEL_BASE_URL || 'https://panel.xsystemshosting.com' }}
     steps:
       - uses: actions/checkout@v5
 
       - name: Skip until the SFTP secret exists
-        if: env.PANEL_SFTP_PASSWORD == ''
+        if: env.PANEL_SFTP_PASSWORD == '' && env.PANEL_SSH_PRIVATE_KEY == ''
         run: |
           echo "::warning::PANEL_SFTP_PASSWORD secret is not set — skipping panel deploy. See docs/PANEL_GITHUB_DEPLOY.md."
           exit 0
 
       - name: Upload panel_downloader over SFTP
-        if: env.PANEL_SFTP_PASSWORD != ''
+        if: env.PANEL_SFTP_PASSWORD != '' || env.PANEL_SSH_PRIVATE_KEY != ''
         # scripts/deploy_panel.py does the transfer (paramiko): it prints a
         # plain-English line per failure stage, excludes the server .env at
         # any depth, and never deletes anything. Password comes from the
@@ -77,7 +81,7 @@ jobs:
           python3 scripts/deploy_panel.py
 
       - name: Restart the server via the panel API
-        if: env.PANEL_SFTP_PASSWORD != '' && env.PANEL_API_KEY != '' && env.PANEL_SERVER_UUID != ''
+        if: (env.PANEL_SFTP_PASSWORD != '' || env.PANEL_SSH_PRIVATE_KEY != '') && env.PANEL_API_KEY != '' && env.PANEL_SERVER_UUID != ''
         continue-on-error: true
         run: |
           echo "Asking the panel to restart server $PANEL_SERVER_UUID ..."
@@ -90,6 +94,6 @@ jobs:
           echo
 
       - name: Note when no restart was requested
-        if: env.PANEL_SFTP_PASSWORD != '' && (env.PANEL_API_KEY == '' || env.PANEL_SERVER_UUID == '')
+        if: (env.PANEL_SFTP_PASSWORD != '' || env.PANEL_SSH_PRIVATE_KEY != '') && (env.PANEL_API_KEY == '' || env.PANEL_SERVER_UUID == '')
         run: |
           echo "::notice::Files uploaded, but no automatic restart: set the PANEL_API_KEY secret and PANEL_SERVER_UUID variable to enable it (docs/PANEL_GITHUB_DEPLOY.md), or press Restart on the server in the panel."
