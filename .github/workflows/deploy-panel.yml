@@ -12,10 +12,12 @@ name: deploy panel downloader
 #                                 Panel -> API Keys -> create a client key.
 #   Var     PANEL_SERVER_UUID     optional; your server's UUID (shown in the
 #                                 panel's server "Debug Information").
-#   Var     PANEL_REMOTE_DIR      optional; upload target on the server,
-#                                 default "panel_downloader" (folder layout).
-#                                 Set to "." only for the flat layout where
-#                                 the files sit in the server root.
+#   Var     PANEL_REMOTE_DIR      optional; upload target on the server.
+#                                 Default "." — the flat layout, which is how
+#                                 the studymalawi server is actually laid out
+#                                 (service.py/wsgi.py/run.py in the server
+#                                 root). Set to "panel_downloader" only if the
+#                                 server is moved to the folder layout.
 #
 # SFTP host/port/user default to the studymalawi server on CA-Node-3 and can be
 # overridden with repo variables PANEL_SFTP_HOST / PANEL_SFTP_PORT /
@@ -49,7 +51,7 @@ jobs:
       PANEL_SFTP_HOST: ${{ vars.PANEL_SFTP_HOST || 'ca2.xsystemshosting.com' }}
       PANEL_SFTP_PORT: ${{ vars.PANEL_SFTP_PORT || '2022' }}
       PANEL_SFTP_USER: ${{ vars.PANEL_SFTP_USER || 'kunsa_155073.7036c7e' }}
-      PANEL_REMOTE_DIR: ${{ vars.PANEL_REMOTE_DIR || 'panel_downloader' }}
+      PANEL_REMOTE_DIR: ${{ vars.PANEL_REMOTE_DIR || '.' }}
       PANEL_SFTP_PASSWORD: ${{ secrets.PANEL_SFTP_PASSWORD }}
       PANEL_API_KEY: ${{ secrets.PANEL_API_KEY }}
       PANEL_SERVER_UUID: ${{ vars.PANEL_SERVER_UUID }}
