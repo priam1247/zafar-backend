@@ -90,6 +90,26 @@ def _note(message: str) -> None:
     print(f"::error::{message}")
 
 
+CONNECTION_TIMEOUT = 30
+
+
+def _transport(host: str, port: int):
+    """A Transport on a socket with a connect/banner timeout.
+
+    Paramiko's default is NO timeout: a stalled peer hangs the deploy
+    forever (observed live — a run sat in the upload step for 12+ minutes
+    with no output). 30s turns any stall into a named, annotated failure.
+    """
+    import socket
+
+    import paramiko
+
+    sock = socket.create_connection((host, port), timeout=CONNECTION_TIMEOUT)
+    sock.settimeout(CONNECTION_TIMEOUT)
+    return paramiko.Transport(sock)
+
+
+
 def _probe_allowed(host: str, port: int, user: str):
     """Ask a virgin session which auth methods the server accepts.
 
@@ -99,9 +119,8 @@ def _probe_allowed(host: str, port: int, user: str):
     dead ("No existing session" / EOF — both observed live), which is
     exactly how the previous probe ended up useless.
     """
-    import paramiko
 
-    transport = paramiko.Transport((host, port))
+    transport = _transport(host, port)
     try:
         transport.start_client()
         try:
@@ -126,13 +145,13 @@ def _attempt(host: str, port: int, user: str, label: str, auth_call) -> object |
     the session ("No existing session" for password). A refused attempt
     must not be able to kill the next one.
     """
-    import paramiko
 
-    transport = paramiko.Transport((host, port))
+    transport = _transport(host, port)
     try:
         transport.start_client()
         auth_call(transport)
         print(f"Authenticated via {label}.")
+        _note(f"AUTH-DIAG authenticated via {label}; starting upload")
         return transport
     except Exception as exc:  # noqa: BLE001 - refused method: report, next
         _note(f"AUTH-DIAG {label} refused: {type(exc).__name__}: {exc} "

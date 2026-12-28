@@ -106,5 +106,5 @@ def test_refused_auth_methods_do_not_crash(deploy, monkeypatch):
         def auth_keyboard_interactive(self, user, handler):
             raise AssertionError("must not be attempted: server did not offer it")
 
-    monkeypatch.setattr(paramiko, "Transport", FakeTransport)
+    monkeypatch.setattr(deploy, "_transport", lambda host, port: FakeTransport((host, port)))
     assert deploy._connect("h", 2022, "someone", "secret", "") is None
