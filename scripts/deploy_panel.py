@@ -95,6 +95,11 @@ def _connect(transport, user: str, password: str, private_key_text: str) -> bool
     import paramiko
 
     transport.start_client()
+    # Catch SSHException, not just AuthenticationException: when the server
+    # does not offer a method at all, paramiko raises a plain SSHException
+    # ("Bad authentication type") — a refused attempt must fall through to
+    # the next method, never crash the deploy. (Observed live: this exact
+    # crash turned a clean auth failure into exit 1.)
     if private_key_text:
         key = _load_private_key(private_key_text)
         if key is None:
@@ -104,7 +109,7 @@ def _connect(transport, user: str, password: str, private_key_text: str) -> bool
                 transport.auth_publickey(user, key)
                 print("Authenticated via SSH key (PANEL_SSH_PRIVATE_KEY).")
                 return True
-            except paramiko.AuthenticationException:
+            except paramiko.SSHException:
                 pass
     if password:
         # Plain "password" auth first...
@@ -112,7 +117,7 @@ def _connect(transport, user: str, password: str, private_key_text: str) -> bool
             transport.auth_password(user, password)
             print("Authenticated via password (PANEL_SFTP_PASSWORD).")
             return True
-        except paramiko.AuthenticationException:
+        except paramiko.SSHException:
             pass
         # ...then keyboard-interactive. Many SSH servers (including Go-based
         # SFTP stacks) accept ONLY keyboard-interactive, where auth_password
@@ -125,7 +130,7 @@ def _connect(transport, user: str, password: str, private_key_text: str) -> bool
             transport.auth_keyboard_interactive(user, _handler)
             print("Authenticated via keyboard-interactive (PANEL_SFTP_PASSWORD).")
             return True
-        except paramiko.AuthenticationException:
+        except paramiko.SSHException:
             pass
     return False
 
