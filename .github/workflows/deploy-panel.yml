@@ -123,14 +123,32 @@ jobs:
         if: (env.PANEL_SFTP_PASSWORD != '' || env.PANEL_SSH_PRIVATE_KEY != '') && env.PANEL_API_KEY != '' && env.PANEL_SERVER_UUID != ''
         continue-on-error: true
         run: |
+          # Trim whitespace/CRLF that can creep into a pasted secret value.
+          PANEL_API_KEY="$(printf '%s' "$PANEL_API_KEY" | tr -d '[:space:]')"
           echo "Asking the panel to restart server $PANEL_SERVER_UUID ..."
-          curl -fsS -X POST \
+          body_file="$RUNNER_TEMP/power-response.txt"
+          http_code="$(curl -sS -o "$body_file" -w '%{http_code}' -X POST \
             "$PANEL_BASE_URL/api/client/servers/$PANEL_SERVER_UUID/power" \
             -H "Authorization: Bearer $PANEL_API_KEY" \
             -H "Content-Type: application/json" \
             -H "Accept: application/json" \
-            -d '{"signal":"restart"}'
-          echo
+            -d '{"signal":"restart"}')" || http_code="curl-failed"
+          echo "Panel replied HTTP $http_code"
+          snippet=""
+          if [ -s "$body_file" ]; then
+            snippet="$(head -c 300 "$body_file" | tr '\n\r' '  ')"
+            echo "Panel response: $snippet"
+          fi
+          case "$http_code" in
+            2*)
+              echo "::notice::Panel accepted the restart (HTTP $http_code)."
+              ;;
+            *)
+              echo "::error::Panel restart rejected (HTTP $http_code): $snippet"
+              echo "::error::Hint: /power needs a client API key (ptlc_...) from the panel account's API credentials, plus the full server UUID in PANEL_SERVER_UUID. An application/admin key (ptla_...) is rejected here."
+              exit 1
+              ;;
+          esac
 
       - name: Note when no restart was requested
         if: (env.PANEL_SFTP_PASSWORD != '' || env.PANEL_SSH_PRIVATE_KEY != '') && (env.PANEL_API_KEY == '' || env.PANEL_SERVER_UUID == '')
