@@ -123,8 +123,28 @@ jobs:
         if: (env.PANEL_SFTP_PASSWORD != '' || env.PANEL_SSH_PRIVATE_KEY != '') && env.PANEL_API_KEY != '' && env.PANEL_SERVER_UUID != ''
         continue-on-error: true
         run: |
-          # Trim whitespace/CRLF that can creep into a pasted secret value.
+          # Trim whitespace/CRLF that can creep into pasted secret values.
           PANEL_API_KEY="$(printf '%s' "$PANEL_API_KEY" | tr -d '[:space:]')"
+          PANEL_SERVER_UUID="$(printf '%s' "$PANEL_SERVER_UUID" | tr -d '[:space:]')"
+          # Sanity-check the key + UUID first: a GET on the server resource.
+          # 404 here (but auth accepted) means the UUID in the secret does not
+          # match a server owned by the key's account.
+          lookup_file="$RUNNER_TEMP/server-lookup.txt"
+          lookup_code="$(curl -sS -o "$lookup_file" -w '%{http_code}' \
+            "$PANEL_BASE_URL/api/client/servers/$PANEL_SERVER_UUID" \
+            -H "Authorization: Bearer $PANEL_API_KEY" \
+            -H "Accept: application/json")" || lookup_code="curl-failed"
+          echo "Server lookup HTTP $lookup_code"
+          case "$lookup_code" in
+            2*) ;;
+            *)
+              lookup_snippet=""
+              [ -s "$lookup_file" ] && lookup_snippet="$(head -c 300 "$lookup_file" | tr '\n\r' '  ')"
+              echo "::error::Panel server lookup failed (HTTP $lookup_code): $lookup_snippet"
+              echo "::error::Hint: check that PANEL_SERVER_UUID is the full server UUID from the panel's Debug Information, with no spaces, and that PANEL_API_KEY is a client API key (ptlc_...) belonging to the panel account that owns the server."
+              exit 1
+              ;;
+          esac
           echo "Asking the panel to restart server $PANEL_SERVER_UUID ..."
           body_file="$RUNNER_TEMP/power-response.txt"
           http_code="$(curl -sS -o "$body_file" -w '%{http_code}' -X POST \
