@@ -70,3 +70,23 @@ def test_private_key_parsing(deploy):
     key.write_private_key(buf)
     assert deploy._load_private_key(buf.getvalue()) is not None
     assert deploy._load_private_key("not a key") is None
+
+
+def test_refused_auth_methods_do_not_crash(deploy):
+    """A server that does not offer keyboard-interactive makes paramiko raise
+    a plain SSHException ('Bad authentication type'), not
+    AuthenticationException. _connect must treat that as 'try next', which is
+    the live regression that turned a clean failure into exit 1."""
+    paramiko = pytest.importorskip("paramiko")
+
+    class RefusingTransport:
+        def start_client(self):
+            pass
+
+        def auth_password(self, user, password):
+            raise paramiko.SSHException("Bad authentication type; allowed types: ['publickey']")
+
+        def auth_keyboard_interactive(self, user, handler):
+            raise paramiko.SSHException("Bad authentication type; allowed types: ['publickey']")
+
+    assert deploy._connect(RefusingTransport(), "someone", "secret", "") is False
