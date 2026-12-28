@@ -1,0 +1,106 @@
+name: deploy panel downloader
+
+# Auto-deploy panel_downloader/ to the X Systems hosting server (Hydrodactyl /
+# Pterodactyl-style panel) over SFTP on every push to main that touches it,
+# then restart the server through the panel API so the new code takes effect.
+#
+# One-time setup (GitHub repo -> Settings -> Secrets and variables -> Actions):
+#
+#   Secret  PANEL_SFTP_PASSWORD   panel account password (never commit it,
+#                                 never paste it anywhere else)
+#   Secret  PANEL_API_KEY         optional; enables the automatic restart.
+#                                 Panel -> API Keys -> create a client key.
+#   Var     PANEL_SERVER_UUID     optional; your server's UUID (shown in the
+#                                 panel's server "Debug Information").
+#   Var     PANEL_REMOTE_DIR      optional; upload target on the server,
+#                                 default "panel_downloader" (folder layout).
+#                                 Set to "." only for the flat layout where
+#                                 the files sit in the server root.
+#
+# SFTP host/port/user default to the studymalawi server on CA-Node-3 and can be
+# overridden with repo variables PANEL_SFTP_HOST / PANEL_SFTP_PORT /
+# PANEL_SFTP_USER. Full walkthrough: docs/PANEL_GITHUB_DEPLOY.md.
+#
+# Until PANEL_SFTP_PASSWORD is set the job exits green with a warning instead
+# of failing — the first run after this lands has nothing to deploy with yet.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "panel_downloader/**"
+      - ".github/workflows/deploy-panel.yml"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+# Deploys must never overlap: two uploads racing could leave a mix of old and
+# new files on the server. Queue instead of cancelling mid-upload.
+concurrency:
+  group: deploy-panel
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: SFTP panel_downloader to X Systems panel
+    runs-on: ubuntu-latest
+    env:
+      PANEL_SFTP_HOST: ${{ vars.PANEL_SFTP_HOST || 'ca2.xsystemshosting.com' }}
+      PANEL_SFTP_PORT: ${{ vars.PANEL_SFTP_PORT || '2022' }}
+      PANEL_SFTP_USER: ${{ vars.PANEL_SFTP_USER || 'kunsa_155073.7036c7e' }}
+      PANEL_REMOTE_DIR: ${{ vars.PANEL_REMOTE_DIR || 'panel_downloader' }}
+      PANEL_SFTP_PASSWORD: ${{ secrets.PANEL_SFTP_PASSWORD }}
+      PANEL_API_KEY: ${{ secrets.PANEL_API_KEY }}
+      PANEL_SERVER_UUID: ${{ vars.PANEL_SERVER_UUID }}
+      PANEL_BASE_URL: ${{ vars.PANEL_BASE_URL || 'https://panel.xsystemshosting.com' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Skip until the SFTP secret exists
+        if: env.PANEL_SFTP_PASSWORD == ''
+        run: |
+          echo "::warning::PANEL_SFTP_PASSWORD secret is not set — skipping panel deploy. See docs/PANEL_GITHUB_DEPLOY.md."
+          exit 0
+
+      - name: Upload panel_downloader over SFTP
+        if: env.PANEL_SFTP_PASSWORD != ''
+        env:
+          SSHPASS: ${{ secrets.PANEL_SFTP_PASSWORD }}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq lftp sshpass
+          remote_dir="/${PANEL_REMOTE_DIR}"
+          echo "Uploading panel_downloader/ -> sftp://${PANEL_SFTP_HOST}:${PANEL_SFTP_PORT}${remote_dir}"
+          # --exclude .env is load-bearing: the server's .env holds the real
+          # STREAM_DL_SECRET / DRIME_API_KEY and must survive every deploy.
+          # No --delete: a deploy adds/updates files, it never removes things
+          # it does not own (the server .env, panel-managed files).
+          lftp -u "$PANEL_SFTP_USER" -p "$PANEL_SFTP_PORT" \
+            -e "
+              set sftp:verify-host-key no;
+              set sftp:connect-program 'sshpass -e ssh -a -x -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR';
+              mirror --reverse --no-perms --verbose=1 \
+                --exclude '.env' \
+                --exclude '__pycache__' \
+                --exclude '.venv' \
+                panel_downloader \"$remote_dir\";
+              bye
+            " "sftp://$PANEL_SFTP_HOST"
+
+      - name: Restart the server via the panel API
+        if: env.PANEL_SFTP_PASSWORD != '' && env.PANEL_API_KEY != '' && env.PANEL_SERVER_UUID != ''
+        continue-on-error: true
+        run: |
+          echo "Asking the panel to restart server $PANEL_SERVER_UUID ..."
+          curl -fsS -X POST \
+            "$PANEL_BASE_URL/api/client/servers/$PANEL_SERVER_UUID/power" \
+            -H "Authorization: Bearer $PANEL_API_KEY" \
+            -H "Content-Type: application/json" \
+            -H "Accept: application/json" \
+            -d '{"signal":"restart"}'
+          echo
+
+      - name: Note when no restart was requested
+        if: env.PANEL_SFTP_PASSWORD != '' && (env.PANEL_API_KEY == '' || env.PANEL_SERVER_UUID == '')
+        run: |
+          echo "::notice::Files uploaded, but no automatic restart: set the PANEL_API_KEY secret and PANEL_SERVER_UUID variable to enable it (docs/PANEL_GITHUB_DEPLOY.md), or press Restart on the server in the panel."
