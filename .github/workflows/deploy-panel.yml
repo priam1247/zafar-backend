@@ -31,6 +31,7 @@ on:
     branches: [main]
     paths:
       - "panel_downloader/**"
+      - "scripts/deploy_panel.py"
       - ".github/workflows/deploy-panel.yml"
   workflow_dispatch: {}
 
@@ -57,7 +58,7 @@ jobs:
       PANEL_SERVER_UUID: ${{ vars.PANEL_SERVER_UUID }}
       PANEL_BASE_URL: ${{ vars.PANEL_BASE_URL || 'https://panel.xsystemshosting.com' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Skip until the SFTP secret exists
         if: env.PANEL_SFTP_PASSWORD == ''
@@ -67,27 +68,13 @@ jobs:
 
       - name: Upload panel_downloader over SFTP
         if: env.PANEL_SFTP_PASSWORD != ''
-        env:
-          SSHPASS: ${{ secrets.PANEL_SFTP_PASSWORD }}
+        # scripts/deploy_panel.py does the transfer (paramiko): it prints a
+        # plain-English line per failure stage, excludes the server .env at
+        # any depth, and never deletes anything. Password comes from the
+        # PANEL_SFTP_PASSWORD env var already set at job level.
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq lftp sshpass
-          remote_dir="/${PANEL_REMOTE_DIR}"
-          echo "Uploading panel_downloader/ -> sftp://${PANEL_SFTP_HOST}:${PANEL_SFTP_PORT}${remote_dir}"
-          # --exclude .env is load-bearing: the server's .env holds the real
-          # STREAM_DL_SECRET / DRIME_API_KEY and must survive every deploy.
-          # No --delete: a deploy adds/updates files, it never removes things
-          # it does not own (the server .env, panel-managed files).
-          lftp -u "$PANEL_SFTP_USER" -p "$PANEL_SFTP_PORT" \
-            -e "
-              set sftp:verify-host-key no;
-              set sftp:connect-program 'sshpass -e ssh -a -x -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR';
-              mirror --reverse --no-perms --verbose=1 \
-                --exclude '.env' \
-                --exclude '__pycache__' \
-                --exclude '.venv' \
-                panel_downloader \"$remote_dir\";
-              bye
-            " "sftp://$PANEL_SFTP_HOST"
+          python3 -m pip install -q paramiko
+          python3 scripts/deploy_panel.py
 
       - name: Restart the server via the panel API
         if: env.PANEL_SFTP_PASSWORD != '' && env.PANEL_API_KEY != '' && env.PANEL_SERVER_UUID != ''
