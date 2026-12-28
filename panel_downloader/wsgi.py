@@ -30,16 +30,15 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 try:
     from panel_downloader.service import (  # noqa: E402
         config_from,
+        cors_headers,
         handle_download,
     )
 except ModuleNotFoundError:
     sys.path.insert(0, _HERE)
-    from service import config_from, handle_download  # noqa: E402
+    from service import config_from, cors_headers, handle_download  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("panel_downloader")
-
-_HEADERS_CACHE: dict[int, dict[str, str]] = {}
 
 
 def _config():
@@ -111,8 +110,9 @@ def application(environ, start_response):
 
 
 def _cors_for(request, config) -> dict[str, str]:
-    from panel_downloader.service import cors_headers
-
+    # cors_headers comes from the top-of-file import, which already handles
+    # both upload layouts. Importing it here from the package crashed every
+    # preflight in the flat layout (files in the server root, no package).
     return {
         **cors_headers(request.headers.get("origin"), config.allowed_origins),
         "Access-Control-Allow-Methods": "GET, OPTIONS",

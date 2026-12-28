@@ -42,7 +42,7 @@ def config(**overrides) -> Config:
         claim_url="https://api.example.test",
         drime_api_key="drime-key",
         drime_api_base="https://app.drime.cloud/api/v1",
-        allowed_origins="https://studywm.netlibrary.dpdns.org",
+        allowed_origins="https://studymw.netlibrary.dpdns.org",
     )
     values.update(overrides)
     return Config(**values)
@@ -241,6 +241,7 @@ def test_a_206_passes_content_range_through(monkeypatch):
 
 def test_a_spent_allowance_passes_the_retry_after_through(monkeypatch):
     patch_claim(monkeypatch, (429, "4321"))
+    patch_drime(monkeypatch, FakeResponse(b"x", 200))
     reply = handle_download(query_for(), {}, None, "drime", "f1", config())
     assert reply.status == 429
     assert reply.headers["Retry-After"] == "4321"
@@ -249,16 +250,19 @@ def test_a_spent_allowance_passes_the_retry_after_through(monkeypatch):
 
 def test_a_rejected_ticket_is_403(monkeypatch):
     patch_claim(monkeypatch, (403, ""))
+    patch_drime(monkeypatch, FakeResponse(b"x", 200))
     assert handle_download(query_for(), {}, None, "drime", "f1", config()).status == 403
 
 
 def test_an_unreachable_api_is_502(monkeypatch):
     patch_claim(monkeypatch, (502, ""))
+    patch_drime(monkeypatch, FakeResponse(b"x", 200))
     assert handle_download(query_for(), {}, None, "drime", "f1", config()).status == 502
 
 
 def test_missing_claim_url_refuses_to_serve_free_bytes(monkeypatch):
     patch_claim(monkeypatch, (503, ""))
+    patch_drime(monkeypatch, FakeResponse(b"x", 200))
     assert handle_download(query_for(), {}, None, "drime", "f1", config(claim_url="")).status == 503
 
 
@@ -431,7 +435,7 @@ def test_disposition_keeps_the_real_name_and_is_safe():
 
 
 def test_cors_echoes_only_an_allowed_origin():
-    allowed = "https://studywm.netlibrary.dpdns.org"
+    allowed = "https://studymw.netlibrary.dpdns.org"
     assert cors_headers(allowed, allowed)["Access-Control-Allow-Origin"] == allowed
     assert cors_headers("https://evil.example", allowed) == {}
 
@@ -771,3 +775,113 @@ def test_a_redirect_within_the_same_host_keeps_the_key():
         k.lower(): v for k, v in following.unredirected_hdrs.items()
     }
     assert sent.get("authorization") == "Bearer secret"
+
+
+# --- the WSGI entrypoint in the flat layout ---------------------------------
+# service.py/run.py are unit-tested above, but wsgi.py itself had no test, and
+# it crashed exactly where its whole fallback exists for: with the files dropped
+# straight into the server root (no panel_downloader package), _cors_for imported
+# cors_headers from the package, so every browser preflight died with
+# ModuleNotFoundError while /healthz kept answering fine.
+
+
+def test_flat_layout_wsgi_answers_preflight_and_healthz(tmp_path):
+    import shutil
+    import subprocess
+    import sys
+
+    here = tmp_path
+    for name in ("service.py", "wsgi.py"):
+        shutil.copy(__file__.replace("test_service.py", name), here / name)
+
+    script = (
+        "from werkzeug.test import create_environ\n"
+        "import wsgi\n"
+        "seen = {}\n"
+        "def sr(status, headers, exc_info=None):\n"
+        "    seen['status'] = status\n"
+        "    seen['headers'] = dict(headers)\n"
+        "env = create_environ(path='/dl/drime/f1', method='OPTIONS',\n"
+        "                     headers={'Origin': 'https://studymw.netlibrary.dpdns.org'})\n"
+        "b''.join(wsgi.application(env, sr))\n"
+        "assert seen['status'].startswith('204'), seen\n"
+        "assert seen['headers'].get('Access-Control-Allow-Origin') == 'https://studymw.netlibrary.dpdns.org', seen\n"
+        "env = create_environ(path='/healthz', method='GET')\n"
+        "body = b''.join(wsgi.application(env, sr))\n"
+        "assert body == b'{\"status\":\"ok\",\"source\":\"drime\"}', body\n"
+        "print('ok')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(here),
+        capture_output=True,
+        text=True,
+        env={
+            **__import__("os").environ,
+            "STREAM_DL_SECRET": "s",
+            "CLAIM_URL": "https://api.example.test",
+            "DRIME_API_KEY": "k",
+            "ALLOWED_ORIGINS": "https://studymw.netlibrary.dpdns.org",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert "ok" in result.stdout
+
+
+# --- claim only once Drime can actually serve the file -----------------------
+# Regression: the claim used to run before open_drime(), so a Drime outage,
+# a rejected key or an HTML error page spent the student's allowance on a
+# download that never existed.
+
+
+def test_a_drime_outage_does_not_spend_the_allowance(monkeypatch):
+    claimed = []
+    monkeypatch.setattr(
+        "panel_downloader.service.claim", lambda *a, **k: claimed.append(a) or (200, "")
+    )
+
+    def boom(*a, **k):
+        from panel_downloader.service import UpstreamError
+
+        raise UpstreamError("Could not reach Drime", 502)
+
+    monkeypatch.setattr("panel_downloader.service.open_drime", boom)
+    reply = handle_download(query_for(), {}, None, "drime", "f1", config())
+    assert reply.status == 502
+    assert claimed == [], "a file Drime never served must not cost an allowance unit"
+
+
+def test_a_refused_claim_closes_the_upstream_unread(monkeypatch):
+    closed = []
+
+    class TrackingResponse(FakeResponse):
+        def close(self):
+            closed.append(True)
+
+    patch_claim(monkeypatch, (429, "4321"))
+    patch_drime(monkeypatch, TrackingResponse(b"secret-bytes", 200))
+    reply = handle_download(query_for(), {}, None, "drime", "f1", config())
+    assert reply.status == 429
+    assert closed == [True], "a refused claim must close the upstream, not stream it"
+    assert b"secret-bytes" not in reply.body
+
+
+@pytest.mark.parametrize("header", ["bytes=abc", "bytes=5-2", "bytes=-0", "bytes=", "nonsense", "bytes=-"])
+def test_a_malformed_range_is_416_and_never_fetches_or_claims(monkeypatch, header):
+    called = []
+    monkeypatch.setattr(
+        "panel_downloader.service.claim", lambda *a, **k: called.append("claim") or (200, "")
+    )
+    monkeypatch.setattr(
+        "panel_downloader.service.open_drime", lambda *a, **k: called.append("fetch")
+    )
+    reply = handle_download(query_for(), {}, header, "drime", "f1", config())
+    assert reply.status == 416
+    assert called == [], "a malformed Range must be refused before fetching or claiming"
+
+
+@pytest.mark.parametrize("header", [None, "", "bytes=0-9", "bytes=90-", "bytes=-10", "bytes=0-9,20-29"])
+def test_well_formed_ranges_pass_the_syntax_check(header):
+    from panel_downloader.service import well_formed_range
+
+    assert well_formed_range(header) is True

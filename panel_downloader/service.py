@@ -11,10 +11,13 @@ What it does with a request
 1. Verify `sig`, an HMAC-SHA256 over "drime.{fileId}.{exp}.{ticket}" using
    STREAM_DL_SECRET. The ticket is inside the signature so it cannot be stripped
    to skip the allowance.
-2. Refuse an expired `exp`.
-3. POST {CLAIM_URL}/drive/claim/{ticket} — the one and only place an allowance is
+2. Refuse an expired `exp` and a syntactically malformed Range (416) — both
+   before anything is fetched or charged.
+3. Open the Drime download. If Drime cannot serve the file, nothing has been
+   charged yet: claiming first used to burn a student's allowance on a 502.
+4. POST {CLAIM_URL}/drive/claim/{ticket} — the one and only place an allowance is
    spent. Its 429 and Retry-After are passed through unchanged.
-4. Stream from Drime with the Range header forwarded, so a dropped connection
+5. Stream from Drime with the Range header forwarded, so a dropped connection
    resumes instead of restarting.
 
 Only Python's standard library plus gunicorn is used. No requests, no Flask, no
@@ -206,6 +209,42 @@ def parse_range(range_header: str | None, total: int) -> tuple[ByteRange | None,
     if start >= total or start < 0 or end < start:
         return None, 416
     return ByteRange(start, min(end, total - 1)), 206
+
+
+def well_formed_range(range_header: str | None) -> bool:
+    """True when a Range header is syntactically a single byte range.
+
+    Total-independent counterpart of parse_range(): the student's Range is
+    checked *before* Drime is fetched or an allowance is claimed, so a garbage
+    header ("bytes=abc", "bytes=5-2", "bytes=-0", "nonsense") is a clean 416
+    instead of a forwarded request that fails upstream as an unexplained 502.
+    Whether the range fits the actual file can only be known once Drime
+    answers — that stays Drime's 416 plus verify_upstream_range(). Only the
+    first spec of a multi-range header is validated; the header itself is
+    still forwarded unchanged.
+    """
+    if not range_header:
+        return True
+    unit, sep, spec = range_header.partition("=")
+    if not sep or unit.strip().lower() != "bytes":
+        return False
+    spec = spec.split(",", 1)[0].strip()
+    first, dash, last = spec.partition("-")
+    if not dash or (not first and not last):
+        return False
+
+    def _digits(text: str) -> bool:
+        return text.isascii() and text.isdigit()
+
+    if first and not _digits(first):
+        return False
+    if last and not _digits(last):
+        return False
+    if not first:
+        return int(last) > 0  # suffix range: "bytes=-0" asks for nothing
+    if last:
+        return int(last) >= int(first)
+    return True
 
 
 def verify_upstream_range(range_header: str | None, response) -> bool:
@@ -538,19 +577,17 @@ def handle_download(query: dict[str, list[str]], headers: dict[str, str], range_
         return _error(403, "Invalid signature", config, origin)
     if is_expired(expiry):
         return _error(403, "Link expired - request a fresh one", config, origin)
+    if not well_formed_range(range_header):
+        # A malformed Range is the client's bug, answered 416 before Drime is
+        # fetched or an allowance is spent — never forwarded upstream to fail
+        # there as an unexplained 502.
+        return _error(416, "Range not satisfiable", config, origin)
 
-    status, retry_after = claim(config.claim_url, ticket)
-    if status == 429:
-        # The student must be told when to come back, not that something broke.
-        return _error(429, "Daily download limit reached", config, origin,
-                      {"Retry-After": retry_after} if retry_after else None)
-    if status == 403:
-        return _error(403, "This download link is no longer valid", config, origin)
-    if status == 503:
-        return _error(503, "Download service is not configured", config, origin)
-    if status != 200:
-        return _error(502, "The download could not be started. Please try again.", config, origin)
-
+    # Open Drime BEFORE claiming. Claiming first charged the allowance even
+    # when Drime then refused the file (bad key, outage, HTML error page), so
+    # a student paid a Books unit for a download that never existed. Opening
+    # only reads response headers; no body bytes move until the claim below
+    # has passed, and a refused claim closes the upstream unread.
     try:
         upstream = open_drime(config, file_id, range_header)
     except UpstreamError as exc:
@@ -559,6 +596,19 @@ def handle_download(query: dict[str, list[str]], headers: dict[str, str], range_
         logger.warning("download %s failed: status=%s upstream=%s detail=%s",
                        file_id, exc.status, exc.upstream_status, exc.upstream_detail or "-")
         return _error(exc.status, str(exc), config, origin)
+
+    status, retry_after = claim(config.claim_url, ticket)
+    if status != 200:
+        upstream.close()
+        if status == 429:
+            # The student must be told when to come back, not that something broke.
+            return _error(429, "Daily download limit reached", config, origin,
+                          {"Retry-After": retry_after} if retry_after else None)
+        if status == 403:
+            return _error(403, "This download link is no longer valid", config, origin)
+        if status == 503:
+            return _error(503, "Download service is not configured", config, origin)
+        return _error(502, "The download could not be started. Please try again.", config, origin)
 
     response_headers = base_headers(origin, config)
     response_headers["Content-Disposition"] = content_disposition(name, file_id)
