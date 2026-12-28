@@ -54,7 +54,7 @@ jobs:
     env:
       PANEL_SFTP_HOST: ${{ vars.PANEL_SFTP_HOST || 'ca2.xsystemshosting.com' }}
       PANEL_SFTP_PORT: ${{ vars.PANEL_SFTP_PORT || '2022' }}
-      PANEL_SFTP_USER: ${{ vars.PANEL_SFTP_USER || 'kunsa_155073.7036c7e' }}
+      PANEL_SFTP_USER: ${{ vars.PANEL_SFTP_USER || 'kunsa_155073.7036c7ed' }}
       PANEL_REMOTE_DIR: ${{ vars.PANEL_REMOTE_DIR || '.' }}
       PANEL_SFTP_PASSWORD: ${{ secrets.PANEL_SFTP_PASSWORD }}
       PANEL_API_KEY: ${{ secrets.PANEL_API_KEY }}
