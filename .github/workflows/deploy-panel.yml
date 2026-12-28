@@ -72,13 +72,45 @@ jobs:
 
       - name: Upload panel_downloader over SFTP
         if: env.PANEL_SFTP_PASSWORD != '' || env.PANEL_SSH_PRIVATE_KEY != ''
-        # scripts/deploy_panel.py does the transfer (paramiko): it prints a
-        # plain-English line per failure stage, excludes the server .env at
-        # any depth, and never deletes anything. Password comes from the
-        # PANEL_SFTP_PASSWORD env var already set at job level.
+        # OpenSSH sftp (batch mode), not paramiko: paramiko's SFTP put hangs
+        # against this server's SFTP stack (observed live: auth succeeds,
+        # first file truncated to 0 bytes on the server, transfer stalls).
+        # The file list (with .env excluded at any depth) comes from
+        # scripts/deploy_panel.py:iter_upload_files — the tested logic stays,
+        # only the transport changes. `timeout 180` bounds the whole step.
         run: |
-          python3 -m pip install -q paramiko
-          python3 scripts/deploy_panel.py
+          python3 - <<'PYEOF' > "$RUNNER_TEMP/batch.txt"
+          import os, posixpath, sys
+          sys.path.insert(0, os.getcwd())
+          from scripts.deploy_panel import iter_upload_files, remote_root
+          base = remote_root(os.environ.get("PANEL_REMOTE_DIR", "."))
+          if base != "/":
+              print(f"-mkdir {base.strip('/')}")
+          for local, rel in iter_upload_files():
+              remote = posixpath.join(base, rel.replace(os.sep, "/"))
+              print(f"put {local} {remote}")
+          PYEOF
+          cat "$RUNNER_TEMP/batch.txt"
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          sftp_opts=(-o ConnectTimeout=30 -o StrictHostKeyChecking=no
+                     -o UserKnownHostsFile=/dev/null
+                     -o ServerAliveInterval=15 -o ServerAliveCountMax=3)
+          prefix=()
+          if [ -n "${PANEL_SSH_PRIVATE_KEY:-}" ]; then
+            printf '%s\n' "$PANEL_SSH_PRIVATE_KEY" > ~/.ssh/panel_deploy
+            chmod 600 ~/.ssh/panel_deploy
+            sftp_opts+=(-i ~/.ssh/panel_deploy -o IdentitiesOnly=yes -o BatchMode=yes)
+          else
+            sudo apt-get install -y -qq sshpass
+            export SSHPASS="$PANEL_SFTP_PASSWORD"
+            prefix=(sshpass -e)
+            sftp_opts+=(-o PreferredAuthentications=password -o PubkeyAuthentication=no)
+          fi
+          if ! timeout 180 "${prefix[@]}" sftp "${sftp_opts[@]}" -P "$PANEL_SFTP_PORT" -b "$RUNNER_TEMP/batch.txt" "$PANEL_SFTP_USER@$PANEL_SFTP_HOST"; then
+            echo "::error::SFTP upload failed or timed out (exit $?). See lines above."
+            exit 1
+          fi
+          echo "Upload complete."
 
       - name: Restart the server via the panel API
         if: (env.PANEL_SFTP_PASSWORD != '' || env.PANEL_SSH_PRIVATE_KEY != '') && env.PANEL_API_KEY != '' && env.PANEL_SERVER_UUID != ''
