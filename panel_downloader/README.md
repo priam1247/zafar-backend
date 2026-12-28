@@ -113,6 +113,13 @@ file that opens.
 | `502 Drime did not honour the range request` | Drime answered 206 with a different window than asked. Refusing beats corrupting a resumed download. |
 | `502 The download could not be started` | The panel could not reach `CLAIM_URL`. Check the API is up. |
 
+## Auto-deploy from GitHub
+
+Pushes to `main` under `panel_downloader/` deploy to this panel over SFTP
+(and restart it, when configured). One-time setup is in
+`docs/PANEL_GITHUB_DEPLOY.md` — the server `.env` is excluded from deploys
+and is never overwritten.
+
 ## Turning it on for the website
 
 Not done, and not needed to test. When you want it:

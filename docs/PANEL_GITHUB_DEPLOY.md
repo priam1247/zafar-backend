@@ -1,0 +1,102 @@
+# Auto-deploy the panel downloader from GitHub
+
+Pushing a change under `panel_downloader/` to `main` uploads it to the
+X Systems server (`studymalawi`, CA-Node-3) over SFTP and — when configured —
+restarts the server through the panel API. Workflow:
+`.github/workflows/deploy-panel.yml`.
+
+```
+push to main ──► GitHub Actions ──SFTP──► /panel_downloader/ on the server
+                                  panel API ──► restart ──► new code live
+```
+
+## One-time setup (about 3 minutes)
+
+All values go into the **GitHub repository's** settings — never into chat,
+never into a file in this repo.
+
+`github.com/priam1247/zafar-backend` → **Settings → Secrets and variables →
+Actions**:
+
+### Secret (required)
+
+| Name | Value |
+| --- | --- |
+| `PANEL_SFTP_PASSWORD` | Your X Systems **panel account password** (the one you log in with). SFTP on this panel authenticates with the account password. |
+
+### Optional, for automatic restart after each deploy
+
+Without these, files upload but the running gunicorn keeps serving the old
+code until you press **Restart** on the server page. With them, deploys are
+fully hands-free.
+
+| Kind | Name | Value |
+| --- | --- | --- |
+| Secret | `PANEL_API_KEY` | Panel → **API Keys** (left sidebar) → create a key with server power permission. Copy it once; the panel shows it only at creation. |
+| Variable | `PANEL_SERVER_UUID` | Your server UUID, shown under the server's **Debug Information** (e.g. `7036c7ed-…`). |
+
+### Optional overrides (Variables tab)
+
+SFTP host/port/user already default to this server
+(`ca2.xsystemshosting.com:2022`, user `kunsa_155073.7036c7e`). Only touch
+these if the node changes:
+
+| Variable | Default |
+| --- | --- |
+| `PANEL_SFTP_HOST` | `ca2.xsystemshosting.com` |
+| `PANEL_SFTP_PORT` | `2022` |
+| `PANEL_SFTP_USER` | `kunsa_155073.7036c7e` |
+| `PANEL_REMOTE_DIR` | `panel_downloader` — set to `.` **only** if your server uses the flat layout (files in the server root instead of a `panel_downloader/` folder) |
+| `PANEL_BASE_URL` | `https://panel.xsystemshosting.com` |
+
+## What the deploy does — and deliberately does not do
+
+- Uploads `panel_downloader/**` to `/panel_downloader/` on the server
+  (add/update only, **no deletions**).
+- **Never uploads `.env`.** Your server `.env` (real `STREAM_DL_SECRET`,
+  `CLAIM_URL`, `DRIME_API_KEY`) is excluded by the workflow, so deploys
+  cannot wipe it. Editing secrets stays a manual SFTP/file-manager job.
+- Skips `__pycache__/` and `.venv/`.
+- Restarts the server via the panel API **only if** `PANEL_API_KEY` and
+  `PANEL_SERVER_UUID` are both set. If the panel's API shape ever differs,
+  that step warns but the upload still counts as deployed — restart by hand.
+- Until `PANEL_SFTP_PASSWORD` exists, the workflow exits green with a
+  warning and uploads nothing. The first run after setup therefore does
+  nothing visible; use the manual run below to prove the path.
+
+## SSH keys (the panel's "SSH Keys" page)
+
+Not needed for this setup — SFTP password auth is enough, and the workflow's
+`sshpass`-wrapped `ssh` uses it. The panel's SSH Keys page manages keys for
+SSH/SFTP *key* authentication if you later want to drop the password: add a
+public key there, then the deploy can switch to key auth. Do not upload any
+private key to GitHub or anywhere else except GitHub Secrets.
+
+## Try it / verify
+
+1. Repo → **Actions → deploy panel downloader → Run workflow** (on `main`).
+2. Green run = uploaded. With the API key set, the server restarts itself
+   seconds later; without it, press **Restart** on the server page once.
+3. Check the service is the new code:
+   ```bash
+   curl https://study.xsystemsdomains.xyz/healthz
+   # {"status":"ok","source":"drime"}
+   ```
+4. From then on, every merge touching `panel_downloader/` deploys itself.
+
+## Troubleshooting
+
+| Symptom | Cause / fix |
+| --- | --- |
+| Run ends with the "skipping panel deploy" warning | `PANEL_SFTP_PASSWORD` secret not set (or set under the wrong name). |
+| `414`/`Permission denied` from ssh | Wrong password, or the panel account password was changed since. Update the secret. |
+| Uploads land but site serves old code | No `PANEL_API_KEY`/`PANEL_SERVER_UUID`, so no restart happened. Press Restart once, or add both settings. |
+| Files in the wrong place (`gunicorn: Failed to find application`) | `PANEL_REMOTE_DIR` disagrees with your startup command. Folder layout ⇒ `panel_downloader` + startup `python panel_downloader/run.py`; flat ⇒ `.` + `python run.py`. |
+| `.env` secrets lost after a deploy | Should be impossible (excluded). If it happened, restore `.env` via the panel file manager — values are in Koyeb/Worker config, see `panel_downloader/env.example`. |
+
+## Rollback
+
+Deploys only add/update files. To roll back: revert the offending commit on
+`main` (or re-run the workflow from an older `main`), and restart the server.
+The server `.env` is untouched by deploys, so a rollback never needs secret
+changes.
