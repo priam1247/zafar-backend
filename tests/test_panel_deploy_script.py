@@ -83,6 +83,11 @@ def test_refused_auth_methods_do_not_crash(deploy):
         def start_client(self):
             pass
 
+        def auth_none(self, user):
+            exc = paramiko.SSHException("Bad authentication type")
+            exc.allowed_types = ["publickey"]
+            raise exc
+
         def auth_password(self, user, password):
             raise paramiko.SSHException("Bad authentication type; allowed types: ['publickey']")
 

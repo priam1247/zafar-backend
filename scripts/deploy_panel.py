@@ -67,6 +67,8 @@ def _load_private_key(text: str):
     """Parse a PEM private key of any common type, or return None."""
     import io
 
+    text = text.replace("\r\n", "\n").strip()
+
     import paramiko
 
     for key_class in (paramiko.Ed25519Key, paramiko.RSAKey, paramiko.ECDSAKey):
@@ -77,12 +79,31 @@ def _load_private_key(text: str):
     return None
 
 
+def _note(message: str) -> None:
+    """Print a diagnostic AND emit it as a GitHub Actions annotation.
+
+    Annotations are readable via the Checks API, unlike raw job logs — so a
+    failed deploy's key facts (per-attempt errors, server-accepted methods)
+    can be read without downloading the log blob.
+    """
+    print(message, file=sys.stderr)
+    print(f"::error::{message}")
+
+
 def _allowed_auth_methods(transport, user: str) -> str:
-    """Ask the server which auth methods it accepts (diagnostic only)."""
+    """Ask the server which auth methods it accepts (diagnostic only).
+
+    Must run BEFORE any real auth attempt, on a fresh session: after failed
+    attempts paramiko's transport no longer answers auth_none ("No existing
+    session" — observed live). BadAuthenticationType carries the list in its
+    `allowed_types` attribute.
+    """
     try:
         transport.auth_none(user)
     except Exception as exc:  # noqa: BLE001 - the message is the diagnostic
-        return f"{type(exc).__name__}: {exc}"
+        allowed = getattr(exc, "allowed_types", None)
+        detail = f"allowed_types={allowed}" if allowed is not None else str(exc)
+        return f"{type(exc).__name__}: {detail}"
     return "none (server allowed unauthenticated access?!)"
 
 
@@ -93,7 +114,11 @@ def _connect(transport, user: str, password: str, private_key_text: str) -> bool
     be retried sequentially on one transport, connect() cannot.
     """
     transport.start_client()
-    # Catch SSHException, not just AuthenticationException: when the server
+    _note("AUTH-DIAG server-accepted methods: " + _allowed_auth_methods(transport, user))
+    # Catch broad Exception per attempt (SSHException "Bad authentication
+    # type", AuthenticationException, callback TypeErrors): a refused method
+    # must fall through to the next attempt, never crash the deploy, and the
+    # exact refusal is reported per attempt. When the server
     # does not offer a method at all, paramiko raises a plain SSHException
     # ("Bad authentication type") — a refused attempt must fall through to
     # the next method, never crash the deploy. (Observed live: this exact
@@ -101,22 +126,24 @@ def _connect(transport, user: str, password: str, private_key_text: str) -> bool
     if private_key_text:
         key = _load_private_key(private_key_text)
         if key is None:
-            print("PANEL_SSH_PRIVATE_KEY is not a parseable private key — skipping key auth.", file=sys.stderr)
+            _note("AUTH-DIAG SSH key: PANEL_SSH_PRIVATE_KEY is not a parseable private key")
         else:
             try:
                 transport.auth_publickey(user, key)
                 print("Authenticated via SSH key (PANEL_SSH_PRIVATE_KEY).")
                 return True
-            except Exception:  # noqa: BLE001 - refused method, try the next
-                pass
+            except Exception as exc:  # noqa: BLE001 - refused method, try the next
+                _note(f"AUTH-DIAG publickey refused: {type(exc).__name__}: {exc} "
+                      f"allowed_types={getattr(exc, 'allowed_types', None)}")
     if password:
         # Plain "password" auth first...
         try:
             transport.auth_password(user, password)
             print("Authenticated via password (PANEL_SFTP_PASSWORD).")
             return True
-        except Exception:  # noqa: BLE001 - refused method, try the next
-            pass
+        except Exception as exc:  # noqa: BLE001 - refused method, try the next
+            _note(f"AUTH-DIAG password refused: {type(exc).__name__}: {exc} "
+                  f"allowed_types={getattr(exc, 'allowed_types', None)}")
         # ...then keyboard-interactive. Many SSH servers (including Go-based
         # SFTP stacks) accept ONLY keyboard-interactive, where auth_password
         # is rejected even with the correct password — the panel web login
