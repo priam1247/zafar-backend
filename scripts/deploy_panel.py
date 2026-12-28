@@ -107,9 +107,23 @@ def _connect(transport, user: str, password: str, private_key_text: str) -> bool
             except paramiko.AuthenticationException:
                 pass
     if password:
+        # Plain "password" auth first...
         try:
             transport.auth_password(user, password)
             print("Authenticated via password (PANEL_SFTP_PASSWORD).")
+            return True
+        except paramiko.AuthenticationException:
+            pass
+        # ...then keyboard-interactive. Many SSH servers (including Go-based
+        # SFTP stacks) accept ONLY keyboard-interactive, where auth_password
+        # is rejected even with the correct password — the panel web login
+        # working proves nothing about which SSH method the server accepts.
+        def _handler(title, instructions, prompts):
+            return [password for _prompt, _echo in prompts]
+
+        try:
+            transport.auth_keyboard_interactive(user, _handler)
+            print("Authenticated via keyboard-interactive (PANEL_SFTP_PASSWORD).")
             return True
         except paramiko.AuthenticationException:
             pass
@@ -158,7 +172,7 @@ def main(env: dict | None = None) -> int:
                 label
                 for label, configured in (
                     ("SSH key", private_key_text),
-                    ("password", password),
+                    ("password + keyboard-interactive", password),
                 )
                 if configured
             )

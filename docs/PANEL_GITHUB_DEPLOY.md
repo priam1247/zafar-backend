@@ -105,7 +105,7 @@ first with any SFTP client (FileZilla/WinSCP) against
 | Symptom | Cause / fix |
 | --- | --- |
 | Run ends with the "skipping panel deploy" warning | `PANEL_SFTP_PASSWORD` secret not set (or set under the wrong name). |
-| `SFTP authentication failed` | Wrong password, **or** the server refuses password auth entirely (see SSH keys above — the log line lists what the server accepts). Test the same credentials in FileZilla to tell which. |
+| `SFTP authentication failed` | The script already tries password **and** keyboard-interactive (some servers accept only the latter, even when the panel web login works). If it still fails, the log line lists the auth methods the server accepts — if only `publickey`, use SSH keys below. |
 | Uploads land but site serves old code | No `PANEL_API_KEY`/`PANEL_SERVER_UUID`, so no restart happened. Press Restart once, or add both settings. |
 | Files in the wrong place (`gunicorn: Failed to find application`) | `PANEL_REMOTE_DIR` disagrees with your startup command. Flat (current) ⇒ `.` + startup `python run.py`; folder layout ⇒ `panel_downloader` + startup `python panel_downloader/run.py`. |
 | `.env` secrets lost after a deploy | Should be impossible (excluded). If it happened, restore `.env` via the panel file manager — values are in Koyeb/Worker config, see `panel_downloader/env.example`. |
