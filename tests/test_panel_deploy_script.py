@@ -87,6 +87,8 @@ def test_refused_auth_methods_do_not_crash(deploy):
             raise paramiko.SSHException("Bad authentication type; allowed types: ['publickey']")
 
         def auth_keyboard_interactive(self, user, handler):
-            raise paramiko.SSHException("Bad authentication type; allowed types: ['publickey']")
+            # Live runs showed non-SSHException escapes are possible too
+            # (callback/type errors) — none may crash the deploy.
+            raise TypeError("keyboard-interactive not available")
 
     assert deploy._connect(RefusingTransport(), "someone", "secret", "") is False

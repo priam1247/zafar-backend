@@ -92,8 +92,6 @@ def _connect(transport, user: str, password: str, private_key_text: str) -> bool
     Uses the low-level auth calls rather than Transport.connect(): those can
     be retried sequentially on one transport, connect() cannot.
     """
-    import paramiko
-
     transport.start_client()
     # Catch SSHException, not just AuthenticationException: when the server
     # does not offer a method at all, paramiko raises a plain SSHException
@@ -109,7 +107,7 @@ def _connect(transport, user: str, password: str, private_key_text: str) -> bool
                 transport.auth_publickey(user, key)
                 print("Authenticated via SSH key (PANEL_SSH_PRIVATE_KEY).")
                 return True
-            except paramiko.SSHException:
+            except Exception:  # noqa: BLE001 - refused method, try the next
                 pass
     if password:
         # Plain "password" auth first...
@@ -117,7 +115,7 @@ def _connect(transport, user: str, password: str, private_key_text: str) -> bool
             transport.auth_password(user, password)
             print("Authenticated via password (PANEL_SFTP_PASSWORD).")
             return True
-        except paramiko.SSHException:
+        except Exception:  # noqa: BLE001 - refused method, try the next
             pass
         # ...then keyboard-interactive. Many SSH servers (including Go-based
         # SFTP stacks) accept ONLY keyboard-interactive, where auth_password
@@ -130,7 +128,7 @@ def _connect(transport, user: str, password: str, private_key_text: str) -> bool
             transport.auth_keyboard_interactive(user, _handler)
             print("Authenticated via keyboard-interactive (PANEL_SFTP_PASSWORD).")
             return True
-        except paramiko.SSHException:
+        except Exception:  # noqa: BLE001 - refused method, try the next
             pass
     return False
 
@@ -160,11 +158,12 @@ def main(env: dict | None = None) -> int:
 
     import paramiko
 
-    transport = paramiko.Transport((host, port))
+    transport = None
     try:
+        transport = paramiko.Transport((host, port))
         try:
             connected = _connect(transport, user, password, private_key_text)
-        except (OSError, paramiko.SSHException) as exc:
+        except Exception as exc:  # noqa: BLE001 - reported just below
             print(
                 f"Could not connect to {host}:{port} ({exc}). "
                 "Check the host/port variables, or whether the provider "
@@ -203,8 +202,19 @@ def main(env: dict | None = None) -> int:
         print("Upload complete.")
         return 0
     finally:
-        transport.close()
+        if transport is not None:
+            transport.close()
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # Last-resort guard: this script must never die with a bare traceback
+    # (exit 1) before printing why. Two live runs did exactly that.
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except Exception:  # noqa: BLE001 - flushing is best-effort
+        pass
+    try:
+        sys.exit(main())
+    except Exception as exc:  # noqa: BLE001 - reported, then exit 2
+        print(f"Unexpected deploy error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        sys.exit(2)
