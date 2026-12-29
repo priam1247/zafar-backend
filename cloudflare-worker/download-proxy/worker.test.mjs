@@ -384,3 +384,40 @@ test("a backend 500 on claim stays download_failed", async () => {
     globalThis.fetch = originalFetch;
   }
 });
+
+
+test("a claim fetch that fails once is retried and then succeeds", async () => {
+  const originalFetch = globalThis.fetch;
+  let attempts = 0;
+  globalThis.fetch = async (url, options) => {
+    if (String(url).includes("/drive/claim/")) {
+      attempts += 1;
+      if (attempts === 1) throw new TypeError("fetch failed");
+      return new Response("{}", { status: 200 });
+    }
+    return new Response("%PDF-bytes", { status: 200 });
+  };
+  try {
+    const response = await worker.fetch(await signedRequest(), env);
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), "%PDF-bytes");
+    assert.equal(attempts, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("a 404 from the claim route is coded claim_not_found (wrong CLAIM_URL host)", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    if (String(url).includes("/drive/claim/")) return new Response("{}", { status: 404 });
+    return new Response("%PDF-bytes", { status: 200 });
+  };
+  try {
+    const response = await worker.fetch(await signedRequest(), env);
+    assert.equal(response.status, 502);
+    assert.match(await response.text(), /claim_not_found/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
