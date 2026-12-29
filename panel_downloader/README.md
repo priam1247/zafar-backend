@@ -142,27 +142,3 @@ deploy either way.
   not implemented.
 - **It trusts the API** for the allowance. If `CLAIM_URL` is unreachable, it
   refuses to serve rather than serve uncharged.
-
-## Copying Drive files into Drime
-
-The panel can copy a Google Drive folder into Drime in the background
-(`/admin/copy-drive`), preserving the folder structure and skipping
-files Drime already has. It needs a Google credential in `.env`:
-either `GOOGLE_SERVICE_ACCOUNT_JSON` (the backend's service-account
-JSON, one unquoted line; private folders) or `GOOGLE_API_KEY`
-(public folders only; listing with the key, downloads anonymous).
-`DRIVE_ROOT_FOLDER_ID` optionally defaults the source folder.
-
-Both endpoints demand the panel secret as a Bearer token:
-
-    curl -X POST https://<panel-host>/admin/copy-drive \
-      -H "Authorization: Bearer <STREAM_DL_SECRET>" \
-      -H "Content-Type: application/json" \
-      -d '{"folderId": "<drive-folder-id>"}'
-
-    curl https://<panel-host>/admin/copy-drive/status \
-      -H "Authorization: Bearer <STREAM_DL_SECRET>"
-
-Progress (`copy uploaded ...`, `copy skipped ...`,
-`copy failed ...`) goes to the panel log; the status endpoint carries
-counts and the last failures. One copy runs at a time.
