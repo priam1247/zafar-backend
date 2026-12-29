@@ -13,6 +13,7 @@ mangled secret in .env, an HTML error page saved as a PDF, an unexpanded port.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 import urllib.error
@@ -1111,3 +1112,30 @@ def test_claim_gives_up_after_the_configured_attempts(monkeypatch):
     )
     assert svc.claim("https://api.example.test", "ticket-1") == (502, "")
     assert len(calls) == 3  # first attempt + the two patched-in retries
+
+
+# --- activity logs -----------------------------------------------------------
+# Successful serves used to be silent in the panel console (only errors logged),
+# which made "is the panel actually serving?" unanswerable from the server log.
+
+
+def test_serving_from_drime_logs_an_activity_line(monkeypatch, caplog):
+    patch_claim(monkeypatch, (200, ""))
+    patch_drime(monkeypatch, FakeResponse(b"%PDF-1.4 data", 200, {"Content-Length": "13"}))
+    with caplog.at_level(logging.INFO, logger="panel_downloader"):
+        reply = handle_download(
+            query_for(file_id="logtest1"), {}, None, "drime", "logtest1", config()
+        )
+    assert reply.status == 200
+    assert "served Book.pdf from Drime status=200 bytes=13" in caplog.text
+
+
+def test_an_invalid_signature_logs_a_warning(monkeypatch, caplog):
+    patch_claim(monkeypatch, (200, ""))
+    patch_drime(monkeypatch, FakeResponse(b"x", 200))
+    bad = query_for()
+    bad["sig"] = ["AAAA"]
+    with caplog.at_level(logging.WARNING, logger="panel_downloader"):
+        reply = handle_download(bad, {}, None, "drime", "f1", config())
+    assert reply.status == 403
+    assert "invalid signature for f1" in caplog.text

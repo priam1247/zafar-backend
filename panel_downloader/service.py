@@ -687,6 +687,7 @@ def _serve_cached(path, config, name, origin, range_header, ticket):
         finally:
             handle.close()
 
+    logger.info("served %s from cache status=%s bytes=%s", name, status, end - start + 1)
     return Reply(status, headers, stream=body())
 
 
@@ -773,6 +774,7 @@ def handle_download(query: dict[str, list[str]], headers: dict[str, str], range_
         return _error(403, "Missing or invalid signature", config, origin)
     # Signature before anything else: a bad link costs nothing and reveals nothing.
     if not verify_signature(config.secret, source, file_id, expiry, signature, ticket):
+        logger.warning("invalid signature for %s", file_id)
         return _error(403, "Invalid signature", config, origin)
     if is_expired(expiry):
         return _error(403, "Link expired - request a fresh one", config, origin)
@@ -869,4 +871,8 @@ def handle_download(query: dict[str, list[str]], headers: dict[str, str], range_
                 elif tmp_path:
                     _unlink_quietly(tmp_path)
 
+    logger.info(
+        "served %s from Drime status=%s bytes=%s",
+        name, upstream.status_code, response_headers.get("Content-Length", "-"),
+    )
     return Reply(upstream.status_code, response_headers, stream=body())
