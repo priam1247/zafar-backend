@@ -711,3 +711,48 @@ def test_drive_shortcut_entries_are_skipped_not_listed(monkeypatch):
     files = drive_service.list_files_recursive("root", force_refresh=True)
     drive_service.clear_cache()
     assert [f["id"] for f in files] == ["pdf-1"]
+
+
+def test_broadcast_reuses_one_smtp_session_and_stops_at_daily_ceiling(db_session, monkeypatch):
+    import email_utils
+    from config import settings
+
+    instances = []
+    sent_msgs = []
+
+    class FakeSMTP:
+        def __init__(self, *args, **kwargs):
+            instances.append(self)
+
+        def starttls(self, context=None):
+            pass
+
+        def login(self, user, password):
+            pass
+
+        def send_message(self, msg):
+            sent_msgs.append(msg)
+
+        def quit(self):
+            pass
+
+    monkeypatch.setattr(email_utils.smtplib, "SMTP", FakeSMTP)
+
+    db = db_session()
+    sent, failed, deferred = email_utils.send_broadcast(
+        db, ["a@example.com", "b@example.com", "c@example.com"], "Update", "Body"
+    )
+    db.close()
+    assert (sent, failed, deferred) == (3, 0, 0)
+    assert len(instances) == 1
+    assert all(m["From"] == f"Study Malawi <{settings.smtp_user}>" for m in sent_msgs)
+
+    # At the daily ceiling nothing is attempted and everyone is deferred.
+    monkeypatch.setattr(settings, "email_daily_limit", 0)
+    db = db_session()
+    sent, failed, deferred = email_utils.send_broadcast(
+        db, ["a@example.com"], "Update", "Body"
+    )
+    db.close()
+    assert (sent, failed, deferred) == (0, 0, 1)
+    assert len(instances) == 1
