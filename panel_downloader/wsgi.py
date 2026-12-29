@@ -8,6 +8,8 @@ plumbing.
 """
 from __future__ import annotations
 
+import hmac
+import json
 import logging
 import os
 import sys
@@ -44,6 +46,17 @@ except ModuleNotFoundError:
         cors_headers,
         handle_download,
     )
+
+# The copy job is additive, so its module is optional: a panel uploaded
+# without drive_copy.py (easy to miss in the File Manager) must keep serving
+# downloads. A missing module disables only /admin/copy-drive, never the panel.
+try:
+    from panel_downloader import drive_copy  # noqa: E402
+except ImportError:
+    try:
+        import drive_copy  # noqa: E402
+    except ImportError:
+        drive_copy = None  # type: ignore[assignment]
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("panel_downloader")
@@ -118,9 +131,51 @@ def application(environ, start_response):
             direct_passthrough=reply.stream is not None,
         )(environ, start_response)
 
+    # /admin/copy-drive[/status] -- Drive -> Drime copy job (see drive_copy.py).
+    if path in ("/admin/copy-drive", "/admin/copy-drive/status"):
+        return _copy_admin(request, path, config)(environ, start_response)
+
     return Response('{"detail":"Not found"}', status=404, mimetype="application/json")(
         environ, start_response
     )
+
+
+def _json_response(payload, status=200):
+    return Response(json.dumps(payload), status=status, mimetype="application/json")
+
+
+def _copy_admin(request, path, config):
+    # This panel is reachable from the internet, so the copy endpoints demand
+    # the signing secret as a Bearer token. Reusing it means one fewer secret
+    # to manage on this host; it travels in a header, never in a URL (URLs and
+    # their query strings are exactly what this service refuses to log).
+    given = request.headers.get("Authorization") or ""
+    if not config.secret or not hmac.compare_digest(given, f"Bearer {config.secret}"):
+        return _json_response({"detail": "Unauthorized"}, status=401)
+    if drive_copy is None:
+        return _json_response(
+            {"detail": "Copy job is not installed on this panel (drive_copy.py missing)"},
+            status=503,
+        )
+    if path == "/admin/copy-drive/status":
+        if request.method != "GET":
+            return _json_response({"detail": "Method not allowed"}, status=405)
+        return _json_response(drive_copy.copy_status())
+    if request.method != "POST":
+        return _json_response({"detail": "Method not allowed"}, status=405)
+    body = request.get_json(silent=True) or {}
+    try:
+        started = drive_copy.start_copy(
+            config, body.get("folderId") or "", body.get("prefix") or ""
+        )
+    except drive_copy.CopyError as error:
+        return _json_response({"detail": str(error)}, status=400)
+    if not started:
+        return _json_response(
+            {"detail": "A copy job is already running", "status": drive_copy.copy_status()},
+            status=409,
+        )
+    return _json_response({"started": True, "status": drive_copy.copy_status()}, status=202)
 
 
 def _cors_for(request, config) -> dict[str, str]:
