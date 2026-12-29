@@ -17,7 +17,10 @@ against a real key in test_drive_copy.py.
 
 Configuration (panel .env, see env.example):
     GOOGLE_SERVICE_ACCOUNT_JSON  the same service-account JSON the backend
-                                 uses, as one unquoted line
+                                 uses, as one unquoted line, OR
+    GOOGLE_API_KEY             a bare Google API key (public folders
+                                 only): listing uses the key, downloads
+                                 are anonymous. No JSON involved.
     DRIVE_ROOT_FOLDER_ID         folder to copy from when the request does
                                  not pass folderId
 """
@@ -25,10 +28,12 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import html
 import json
 import logging
 import mimetypes
 import os
+import re
 import secrets
 import shutil
 import tempfile
@@ -53,6 +58,12 @@ PART_SIZE = 5 * 1024 * 1024
 API_TIMEOUT = 60.0
 TRANSFER_TIMEOUT = 300.0
 READ_CHUNK = 1024 * 1024
+# Same browser string the downloader uses; the anonymous uc? download page
+# is friendlier to browsers than to Python-urllib.
+_BROWSER_UA = (
+    "Mozilla/5.0 (Linux; Android 13; Termux) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36"
+)
 
 
 class CopyError(RuntimeError):
@@ -282,7 +293,9 @@ def _rfc3339_ms(value) -> int | None:
     return int(parsed.timestamp() * 1000)
 
 
-def _drive_list_page(token: str, folder_id: str, page_token: str | None) -> dict:
+def _drive_list_page(
+    token: str | None, folder_id: str, page_token: str | None, api_key: str = ""
+) -> dict:
     params = {
         "q": f"'{folder_id}' in parents and trashed = false",
         "fields": "nextPageToken,files(id,name,mimeType,size,modifiedTime)",
@@ -293,17 +306,32 @@ def _drive_list_page(token: str, folder_id: str, page_token: str | None) -> dict
     }
     if page_token:
         params["pageToken"] = page_token
+    headers: dict[str, str] = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    elif api_key:
+        # API-key mode: the key identifies the project, the folder's public
+        # sharing does the access control. No token, no JSON.
+        params["key"] = api_key
     url = f"{GOOGLE_API}/files?{urllib.parse.urlencode(params)}"
-    status, parsed, _raw = _send_json(
-        "GET", url, {"Authorization": f"Bearer {token}"}, None
-    )
+    status, parsed, _raw = _send_json("GET", url, headers, None)
     if status != 200 or parsed is None:
         raise CopyError(f"Drive listing failed ({status})")
     return parsed
 
 
-def walk_drive(sa_json: str, root_id: str):
-    """(files, skipped) under root_id. Paths are '/Section/Sub/file.pdf'."""
+def walk_drive(sa_json: str, root_id: str, api_key: str = ""):
+    """(files, skipped) under root_id. Paths are '/Section/Sub/file.pdf'.
+
+    Credential modes: service-account JSON (token mode; private folders) or
+    a bare API key (public folders; Drive's API demands a credential even
+    for public data, and a key is the smallest one there is).
+    """
+    if not sa_json and not api_key:
+        raise CopyError(
+            "no Google credential for listing: set GOOGLE_SERVICE_ACCOUNT_JSON "
+            "or GOOGLE_API_KEY in .env"
+        )
     files: list[dict] = []
     skipped: list[tuple[str, str]] = []
     stack = [(root_id, [])]
@@ -311,8 +339,8 @@ def walk_drive(sa_json: str, root_id: str):
         folder_id, parts = stack.pop()
         page_token = None
         while True:
-            token = google_access_token(sa_json)
-            page = _drive_list_page(token, folder_id, page_token)
+            token = google_access_token(sa_json) if sa_json else None
+            page = _drive_list_page(token, folder_id, page_token, api_key=api_key)
             for entry in page.get("files", []):
                 name = entry.get("name") or ""
                 mime = entry.get("mimeType") or ""
@@ -345,21 +373,8 @@ def walk_drive(sa_json: str, root_id: str):
     return files, skipped
 
 
-def _download(token: str, file_id: str, dest: str):
-    """Stream one Drive file to dest; returns (size, sha256_hex)."""
-    url = (
-        f"{GOOGLE_API}/files/{urllib.parse.quote(file_id, safe='')}"
-        "?alt=media&supportsAllDrives=true"
-    )
-    request = _request("GET", url, {"Authorization": f"Bearer {token}"})
-    try:
-        response = _open(request, timeout=TRANSFER_TIMEOUT)
-    except urllib.error.HTTPError as error:
-        raise CopyError(f"Drive download failed ({error.code})")
-    except (urllib.error.URLError, TimeoutError, OSError):
-        raise CopyError("Drive download unreachable")
-    if getattr(response, "status", 200) not in (200, 206):
-        raise CopyError(f"Drive download failed ({response.status})")
+def _stream_to_file(response, dest: str):
+    """Stream an open response to dest; returns (size, sha256_hex)."""
     digest = hashlib.sha256()
     size = 0
     with response, open(dest, "wb") as out:
@@ -371,6 +386,83 @@ def _download(token: str, file_id: str, dest: str):
             digest.update(chunk)
             size += len(chunk)
     return size, digest.hexdigest()
+
+
+def _open_download(url: str, headers: dict, data: bytes | None = None, method: str = "GET"):
+    request = _request(method, url, headers, data)
+    try:
+        return _open(request, timeout=TRANSFER_TIMEOUT)
+    except urllib.error.HTTPError as error:
+        raise CopyError(f"Drive download failed ({error.code})")
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise CopyError("Drive download unreachable")
+
+
+def _download(token: str, file_id: str, dest: str):
+    """Stream one Drive file (token mode) to dest; returns (size, sha256_hex)."""
+    url = (
+        f"{GOOGLE_API}/files/{urllib.parse.quote(file_id, safe='')}"
+        "?alt=media&supportsAllDrives=true"
+    )
+    response = _open_download(url, {"Authorization": f"Bearer {token}"})
+    if getattr(response, "status", 200) not in (200, 206):
+        raise CopyError(f"Drive download failed ({response.status})")
+    return _stream_to_file(response, dest)
+
+
+def _download_public(file_id: str, dest: str):
+    """Anonymous uc? download for public files (API-key copy mode).
+
+    Small public files come back as bytes directly; large ones get Google's
+    interstitial confirm page, whose form is posted back -- the same dance
+    the old Worker download path used to do.
+    """
+    headers = {"User-Agent": _BROWSER_UA}
+    url = (
+        "https://drive.google.com/uc?export=download&id="
+        + urllib.parse.quote(file_id, safe="")
+    )
+    response = _open_download(url, headers)
+    content_type = (response.headers.get("Content-Type") or "").lower()
+    if "text/html" not in content_type:
+        if getattr(response, "status", 200) not in (200, 206):
+            raise CopyError(f"Drive download failed ({response.status})")
+        return _stream_to_file(response, dest)
+    with response:
+        page = response.read(2 * 1024 * 1024).decode("utf-8", "replace")
+    confirmed = _confirm_download(page, headers)
+    content_type = (confirmed.headers.get("Content-Type") or "").lower()
+    if "text/html" in content_type:
+        with confirmed:
+            confirmed.read(4096)
+        raise CopyError("Drive download returned a page instead of the file")
+    if getattr(confirmed, "status", 200) not in (200, 206):
+        raise CopyError(f"Drive download failed ({confirmed.status})")
+    return _stream_to_file(confirmed, dest)
+
+
+def _confirm_download(page: str, headers: dict):
+    """Second request after Google's interstitial page: confirm form or link."""
+    fields: dict[str, str] = {}
+    for name, value in re.findall(r'<input[^>]*name="([^"]+)"[^>]*value="([^"]*)"', page):
+        fields[name] = value
+    for value, name in re.findall(r'<input[^>]*value="([^"]*)"[^>]*name="([^"]+)"', page):
+        fields.setdefault(name, value)
+    match = re.search(r'<form[^>]*action="([^"]+)"', page)
+    if match and fields:
+        action = html.unescape(match.group(1))
+        body = urllib.parse.urlencode(fields).encode()
+        post_headers = {**headers, "Content-Type": "application/x-www-form-urlencoded"}
+        return _open_download(action, post_headers, data=body, method="POST")
+    match = re.search(r'href="([^"]*uc\?export=download[^"]*)"', page)
+    if match:
+        href = html.unescape(match.group(1))
+        if href.startswith("/"):
+            href = "https://drive.google.com" + href
+        return _open_download(href, headers)
+    raise CopyError(
+        "Drive download returned a page instead of the file (is the folder public?)"
+    )
 
 
 # --- Drime duplicate check -----------------------------------------------------
@@ -640,10 +732,12 @@ def _record_failure(path: str, error: str) -> None:
 
 def start_copy(config, folder_id: str = "", prefix: str = "") -> bool:
     """Start the background copy. False when one is already running."""
-    if not getattr(config, "google_service_account_json", ""):
+    if not getattr(config, "google_service_account_json", "") and not getattr(
+        config, "google_api_key", ""
+    ):
         raise CopyError(
-            "copy is not configured on this panel: set GOOGLE_SERVICE_ACCOUNT_JSON "
-            "in .env and restart"
+            "copy needs a Google credential to list Drive: set "
+            "GOOGLE_SERVICE_ACCOUNT_JSON or GOOGLE_API_KEY in .env and restart"
         )
     if not config.drime_api_key:
         raise CopyError("copy is not configured on this panel: DRIME_API_KEY is missing")
@@ -669,7 +763,9 @@ def _run_copy(config, folder_id: str, prefix: str) -> None:
     tmpdir = tempfile.mkdtemp(prefix="drive-copy-")
     logger.info("copy started: folder=%s prefix=%r", folder_id, prefix)
     try:
-        files, skipped_native = walk_drive(config.google_service_account_json, folder_id)
+        sa_json = config.google_service_account_json
+        api_key = getattr(config, "google_api_key", "")
+        files, skipped_native = walk_drive(sa_json, folder_id, api_key=api_key)
         clean_prefix = prefix.strip("/") if prefix else ""
         if clean_prefix:
             for item in files:
@@ -693,8 +789,11 @@ def _run_copy(config, folder_id: str, prefix: str) -> None:
                 logger.info("copy skipped (already on Drime): %s", item["relpath"])
                 continue
             try:
-                token = google_access_token(config.google_service_account_json)
-                downloaded, sha256hex = _download(token, item["id"], tmp_path)
+                if sa_json:
+                    token = google_access_token(sa_json)
+                    downloaded, sha256hex = _download(token, item["id"], tmp_path)
+                else:
+                    downloaded, sha256hex = _download_public(item["id"], tmp_path)
                 item["size"] = downloaded
                 upload_file(config, tmp_path, item, sha256hex)
             except CopyError as error:
