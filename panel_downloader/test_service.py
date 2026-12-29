@@ -13,6 +13,7 @@ mangled secret in .env, an HTML error page saved as a PDF, an unexpanded port.
 from __future__ import annotations
 
 import json
+import os
 import time
 import urllib.error
 
@@ -808,7 +809,7 @@ def test_flat_layout_wsgi_answers_preflight_and_healthz(tmp_path):
         "assert seen['headers'].get('Access-Control-Allow-Origin') == 'https://studymw.netlibrary.dpdns.org', seen\n"
         "env = create_environ(path='/healthz', method='GET')\n"
         "body = b''.join(wsgi.application(env, sr))\n"
-        "assert body == b'{\"status\":\"ok\",\"source\":\"drime\"}', body\n"
+        "assert b'cache_files' in body and b'cache_bytes' in body, body\n"
         "print('ok')\n"
     )
     result = subprocess.run(
@@ -885,3 +886,139 @@ def test_well_formed_ranges_pass_the_syntax_check(header):
     from panel_downloader.service import well_formed_range
 
     assert well_formed_range(header) is True
+
+
+# --- disk cache: hot Drime files live on this host -----------------------------
+
+def _counting_drime(monkeypatch, body, calls):
+    def fake(*args, **kwargs):
+        calls.append(1)
+        return Upstream(
+            FakeResponse(body, 200, {"Content-Length": str(len(body))}),
+            200,
+            {"Content-Length": str(len(body))},
+        )
+
+    monkeypatch.setattr("panel_downloader.service.open_drime", fake)
+
+
+def test_full_download_is_cached_and_served_locally_afterwards(tmp_path, monkeypatch):
+    patch_claim(monkeypatch, (200, ""))
+    calls = []
+    _counting_drime(monkeypatch, b"%PDF-CACHED", calls)
+    cfg = config(cache_dir=str(tmp_path), cache_max_bytes=10_000)
+
+    first = handle_download(query_for("f1"), {}, None, "drime", "f1", cfg)
+    assert first.status == 200
+    assert body_of(first) == b"%PDF-CACHED"
+    assert calls == [1]
+    assert (tmp_path / "f1").read_bytes() == b"%PDF-CACHED"
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("upstream must not be called for a cached file")
+
+    monkeypatch.setattr("panel_downloader.service.open_drime", forbidden)
+    second = handle_download(query_for("f1", ticket="tok-2"), {}, None, "drime", "f1", cfg)
+    assert second.status == 200
+    assert body_of(second) == b"%PDF-CACHED"
+
+
+def test_cached_download_honours_range_without_touching_upstream(tmp_path, monkeypatch):
+    (tmp_path / "f1").write_bytes(b"0123456789")
+    patch_claim(monkeypatch, (200, ""))
+    monkeypatch.setattr(
+        "panel_downloader.service.open_drime",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("no upstream on a cache hit")),
+    )
+    cfg = config(cache_dir=str(tmp_path), cache_max_bytes=10_000)
+    reply = handle_download(query_for("f1"), {}, "bytes=2-5", "drime", "f1", cfg)
+    assert reply.status == 206
+    assert reply.headers["Content-Range"] == "bytes 2-5/10"
+    assert body_of(reply) == b"2345"
+
+
+def test_cached_download_still_claims_before_serving(tmp_path, monkeypatch):
+    """A cache hit must not become a free download: the allowance still gates it."""
+    (tmp_path / "f1").write_bytes(b"data")
+    cfg = config(cache_dir=str(tmp_path), cache_max_bytes=10_000)
+
+    patch_claim(monkeypatch, (403, ""))
+    refused = handle_download(query_for("f1"), {}, None, "drime", "f1", cfg)
+    assert refused.status == 403
+
+    patch_claim(monkeypatch, (429, "60"))
+    limited = handle_download(query_for("f1"), {}, None, "drime", "f1", cfg)
+    assert limited.status == 429
+    assert limited.headers["Retry-After"] == "60"
+
+
+def test_aborted_stream_is_not_cached(tmp_path, monkeypatch):
+    patch_claim(monkeypatch, (200, ""))
+
+    class FlakyResponse(FakeResponse):
+        def __init__(self):
+            super().__init__(b"0123456789" * 4, 200, {"Content-Length": "40"})
+            self.reads = 0
+
+        def read(self, size=-1):
+            self.reads += 1
+            if self.reads > 1:
+                raise ConnectionResetError("client went away")
+            return super().read(4)
+
+    monkeypatch.setattr(
+        "panel_downloader.service.open_drime",
+        lambda *a, **k: Upstream(FlakyResponse(), 200, {"Content-Length": "40"}),
+    )
+    cfg = config(cache_dir=str(tmp_path), cache_max_bytes=10_000)
+    reply = handle_download(query_for("f1"), {}, None, "drime", "f1", cfg)
+    assert reply.status == 200
+    with pytest.raises(ConnectionResetError):
+        body_of(reply)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_range_response_is_not_cached(tmp_path, monkeypatch):
+    patch_claim(monkeypatch, (200, ""))
+    patch_drime(
+        monkeypatch,
+        FakeResponse(b"partial", 206, {"Content-Range": "bytes 2-8/20", "Content-Length": "7"}),
+    )
+    cfg = config(cache_dir=str(tmp_path), cache_max_bytes=10_000)
+    reply = handle_download(query_for("f1"), {}, "bytes=2-8", "drime", "f1", cfg)
+    assert reply.status == 206
+    assert body_of(reply) == b"partial"
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_cache_evicts_oldest_files_over_the_limit(tmp_path, monkeypatch):
+    patch_claim(monkeypatch, (200, ""))
+    bodies = {"fa": b"AAAAAA", "fb": b"BBBBBB"}
+
+    def fake(_config, file_id, range_header=None):
+        body = bodies[file_id]
+        return Upstream(
+            FakeResponse(body, 200, {"Content-Length": str(len(body))}),
+            200,
+            {"Content-Length": str(len(body))},
+        )
+
+    monkeypatch.setattr("panel_downloader.service.open_drime", fake)
+    cfg = config(cache_dir=str(tmp_path), cache_max_bytes=10)
+
+    assert body_of(handle_download(query_for("fa"), {}, None, "drime", "fa", cfg)) == b"AAAAAA"
+    os.utime(tmp_path / "fa", (1_000_000, 1_000_000))  # make fa unambiguously oldest
+    assert body_of(handle_download(query_for("fb"), {}, None, "drime", "fb", cfg)) == b"BBBBBB"
+
+    assert not (tmp_path / "fa").exists()
+    assert (tmp_path / "fb").read_bytes() == b"BBBBBB"
+
+
+def test_cache_disabled_when_max_bytes_is_zero(tmp_path, monkeypatch):
+    patch_claim(monkeypatch, (200, ""))
+    calls = []
+    _counting_drime(monkeypatch, b"DATA", calls)
+    cfg = config(cache_dir=str(tmp_path), cache_max_bytes=0)
+    assert body_of(handle_download(query_for("f1"), {}, None, "drime", "f1", cfg)) == b"DATA"
+    assert calls == [1]
+    assert list(tmp_path.iterdir()) == []

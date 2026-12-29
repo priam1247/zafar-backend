@@ -29,13 +29,14 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 # when neither works says exactly what to look for.
 try:
     from panel_downloader.service import (  # noqa: E402
+        _cache_stats,
         config_from,
         cors_headers,
         handle_download,
     )
 except ModuleNotFoundError:
     sys.path.insert(0, _HERE)
-    from service import config_from, cors_headers, handle_download  # noqa: E402
+    from service import _cache_stats, config_from, cors_headers, handle_download  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("panel_downloader")
@@ -56,21 +57,26 @@ def application(environ, start_response):
         # health check that passes while any of those is missing is worse than
         # none, because it makes the failure look like the downloader's problem.
         ready = config.ready
-        body = (
-            '{"status":"ok","source":"drime"}'
-            if ready
-            else '{"status":"unconfigured","missing":"'
-            + ",".join(
-                name
-                for name, value in (
-                    ("STREAM_DL_SECRET", config.secret),
-                    ("CLAIM_URL", config.claim_url),
-                    ("DRIME_API_KEY", config.drime_api_key),
-                )
-                if not value
+        if ready:
+            cache_files, cache_bytes = _cache_stats(config)
+            body = (
+                '{"status":"ok","source":"drime"'
+                f',"cache_files":{cache_files},"cache_bytes":{cache_bytes}}}'
             )
-            + '"}'
-        )
+        else:
+            body = (
+                '{"status":"unconfigured","missing":"'
+                + ",".join(
+                    name
+                    for name, value in (
+                        ("STREAM_DL_SECRET", config.secret),
+                        ("CLAIM_URL", config.claim_url),
+                        ("DRIME_API_KEY", config.drime_api_key),
+                    )
+                    if not value
+                )
+                + '"}'
+            )
         return Response(body, status=200 if ready else 503, mimetype="application/json")(
             environ, start_response
         )

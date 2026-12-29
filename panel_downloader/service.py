@@ -48,6 +48,7 @@ CHUNK = 64 * 1024
 CLAIM_TIMEOUT = 10.0
 UPSTREAM_TIMEOUT = 60.0
 MAX_FILE_ID = 256
+DEFAULT_CACHE_MAX_BYTES = 2_000_000_000  # ~2 GB of the panel's 20 GB disk
 # Same shape as the browser string used by the working uploader. Drime, like most
 # file hosts, refuses the default "Python-urllib/3.x" agent.
 BROWSER_UA = (
@@ -74,6 +75,8 @@ class Config:
     drime_api_base: str
     allowed_origins: str
     drime_workspace_id: str = "0"
+    cache_dir: str = ""
+    cache_max_bytes: int = DEFAULT_CACHE_MAX_BYTES
 
     @property
     def ready(self) -> bool:
@@ -116,6 +119,13 @@ def load_env_file(path: str) -> dict[str, str]:
     return values
 
 
+def _env_int(get, name: str, default: int) -> int:
+    try:
+        return int(get(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
 def config_from(env: dict[str, str] | None = None, env_file: str | None = None) -> Config:
     env = os.environ if env is None else env
     file_values = load_env_file(env_file or os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
@@ -135,6 +145,11 @@ def config_from(env: dict[str, str] | None = None, env_file: str | None = None) 
         drime_api_base=get("DRIME_API_BASE", DEFAULT_DRIME_API).rstrip("/"),
         allowed_origins=get("ALLOWED_ORIGINS"),
         drime_workspace_id=get("DRIME_WORKSPACE_ID", "0") or "0",
+        cache_dir=get("PANEL_CACHE_DIR")
+        or os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache"),
+        cache_max_bytes=max(
+            0, _env_int(get, "PANEL_CACHE_MAX_BYTES", DEFAULT_CACHE_MAX_BYTES)
+        ),
     )
 
 
@@ -491,6 +506,156 @@ def open_drime(config: Config, file_id: str, range_header: str | None) -> Upstre
 # --- responses ------------------------------------------------------------------
 
 
+
+# --- disk cache -----------------------------------------------------------------
+# Hot Drime files live on this host's disk (a few GB of the panel's 20 GB)
+# after their first full download, so repeat downloads -- and resumed
+# ranges -- are served locally instead of re-streaming from Drime through
+# this process every time. Only complete, full-file 200 streams are stored:
+# a partial or aborted transfer is discarded, never served half-written.
+
+
+def _cache_path(config: Config, file_id: str) -> str | None:
+    """Cache file for a Drime id, or None when caching can't apply to it."""
+    if not config.cache_dir or config.cache_max_bytes <= 0:
+        return None
+    safe = "".join(ch for ch in file_id if ch.isalnum() or ch in "-_")
+    if not safe or safe != file_id:
+        return None  # odd ids are served upstream, never guessed at on disk
+    return os.path.join(config.cache_dir, safe)
+
+
+def _cache_stats(config: Config) -> tuple[int, int]:
+    """(files, bytes) currently in the cache dir; (0, 0) when unavailable."""
+    if not config.cache_dir:
+        return 0, 0
+    files = total = 0
+    try:
+        names = os.listdir(config.cache_dir)
+    except OSError:
+        return 0, 0
+    for name in names:
+        if ".part-" in name:
+            continue
+        path = os.path.join(config.cache_dir, name)
+        try:
+            if os.path.isfile(path):
+                files += 1
+                total += os.path.getsize(path)
+        except OSError:
+            continue
+    return files, total
+
+
+def _evict_cache(config: Config, keep_path: str) -> None:
+    """Drop oldest cached files until the dir fits cache_max_bytes."""
+    try:
+        entries = []
+        for name in os.listdir(config.cache_dir):
+            if ".part-" in name:
+                continue
+            path = os.path.join(config.cache_dir, name)
+            try:
+                entries.append((os.path.getmtime(path), os.path.getsize(path), path))
+            except OSError:
+                continue
+    except OSError:
+        return
+    total = sum(size for _mtime, size, _path in entries)
+    for _mtime, size, path in sorted(entries):
+        if total <= config.cache_max_bytes:
+            break
+        if path == keep_path:
+            continue
+        try:
+            os.unlink(path)
+            total -= size
+        except OSError:
+            continue
+
+
+def _unlink_quietly(path) -> None:
+    if not path:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _range_is_full_start(range_header: str | None) -> bool:
+    """True when this request starts at byte 0 and wants the whole file."""
+    if not range_header:
+        return True
+    return range_header.strip() in ("bytes=0-", "bytes=0")
+
+
+def _claim_failure(status: int, retry_after: str, config: Config, origin: str | None) -> Reply:
+    """The claim-refusal replies, shared by the upstream and cache paths."""
+    if status == 429:
+        # The student must be told when to come back, not that something broke.
+        return _error(429, "Daily download limit reached", config, origin,
+                      {"Retry-After": retry_after} if retry_after else None)
+    if status == 403:
+        return _error(403, "This download link is no longer valid", config, origin)
+    if status == 503:
+        return _error(503, "Download service is not configured", config, origin)
+    return _error(502, "The download could not be started. Please try again.", config, origin)
+
+
+def _serve_cached(path, config, name, origin, range_header, ticket):
+    """Serve a cached file: claim first, then the requested slice.
+
+    Returns None when there is nothing usable on disk, so the caller falls
+    through to the upstream path. An unsatisfiable range is a 416 answered
+    before claiming, exactly like the upstream path.
+    """
+    try:
+        total = os.path.getsize(path)
+        handle = open(path, "rb")  # eager: an eviction elsewhere can't orphan the stream
+    except OSError:
+        return None
+    if total <= 0:
+        handle.close()
+        return None
+    byte_range, status = parse_range(range_header, total)
+    if status == 416:
+        handle.close()
+        return _error(416, "Range not satisfiable", config, origin)
+    claim_status, retry_after = claim(config.claim_url, ticket)
+    if claim_status != 200:
+        handle.close()
+        return _claim_failure(claim_status, retry_after, config, origin)
+    try:
+        os.utime(path, None)  # LRU: a hit makes this file the newest
+    except OSError:
+        pass
+    start = byte_range.start if byte_range else 0
+    end = byte_range.end if byte_range else total - 1
+    headers = base_headers(origin, config)
+    headers["Content-Disposition"] = content_disposition(name, os.path.basename(path))
+    headers["Accept-Ranges"] = "bytes"
+    headers["Content-Type"] = mimetypes.guess_type(name)[0] or "application/pdf"
+    headers["Content-Length"] = str(end - start + 1)
+    if byte_range:
+        headers["Content-Range"] = byte_range.header(total)
+
+    def body():
+        remaining = end - start + 1
+        try:
+            handle.seek(start)
+            while remaining > 0:
+                chunk = handle.read(min(CHUNK, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+        finally:
+            handle.close()
+
+    return Reply(status, headers, stream=body())
+
+
 def content_disposition(name: str, fallback: str) -> str:
     """An attachment filename that is safe for any client.
 
@@ -583,6 +748,12 @@ def handle_download(query: dict[str, list[str]], headers: dict[str, str], range_
         # there as an unexplained 502.
         return _error(416, "Range not satisfiable", config, origin)
 
+    cache_path = _cache_path(config, file_id)
+    if cache_path is not None:
+        cached = _serve_cached(cache_path, config, name, origin, range_header, ticket)
+        if cached is not None:
+            return cached
+
     # Open Drime BEFORE claiming. Claiming first charged the allowance even
     # when Drime then refused the file (bad key, outage, HTML error page), so
     # a student paid a Books unit for a download that never existed. Opening
@@ -600,15 +771,7 @@ def handle_download(query: dict[str, list[str]], headers: dict[str, str], range_
     status, retry_after = claim(config.claim_url, ticket)
     if status != 200:
         upstream.close()
-        if status == 429:
-            # The student must be told when to come back, not that something broke.
-            return _error(429, "Daily download limit reached", config, origin,
-                          {"Retry-After": retry_after} if retry_after else None)
-        if status == 403:
-            return _error(403, "This download link is no longer valid", config, origin)
-        if status == 503:
-            return _error(503, "Download service is not configured", config, origin)
-        return _error(502, "The download could not be started. Please try again.", config, origin)
+        return _claim_failure(status, retry_after, config, origin)
 
     response_headers = base_headers(origin, config)
     response_headers["Content-Disposition"] = content_disposition(name, file_id)
@@ -620,10 +783,56 @@ def handle_download(query: dict[str, list[str]], headers: dict[str, str], range_
         if upstream.headers.get(header):
             response_headers[header] = upstream.headers[header]
 
-    def body():
+    store = None
+    tmp_path = None
+    written = 0
+    if (
+        cache_path is not None
+        and upstream.status_code == 200
+        and _range_is_full_start(range_header)
+    ):
         try:
-            yield from upstream.iter_bytes()
+            declared_size = int(upstream.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            declared_size = 0
+        if declared_size <= config.cache_max_bytes:
+            try:
+                os.makedirs(config.cache_dir, exist_ok=True)
+                tmp_path = f"{cache_path}.part-{os.getpid()}-{id(upstream)}"
+                store = open(tmp_path, "wb")
+            except OSError:
+                logger.warning("cache store unavailable for %s", file_id, exc_info=True)
+                store = None
+                tmp_path = None
+
+    def body():
+        nonlocal store, tmp_path, written
+        completed = False
+        try:
+            for chunk in upstream.iter_bytes():
+                if store is not None:
+                    written += len(chunk)
+                    if written > config.cache_max_bytes:
+                        store.close()
+                        store = None
+                        _unlink_quietly(tmp_path)
+                        tmp_path = None
+                    else:
+                        store.write(chunk)
+                yield chunk
+            completed = True
         finally:
             upstream.close()
+            if store is not None:
+                store.close()
+                if completed and written > 0 and tmp_path:
+                    try:
+                        os.replace(tmp_path, cache_path)
+                        _evict_cache(config, cache_path)
+                    except OSError:
+                        logger.warning("cache store failed for %s", file_id, exc_info=True)
+                        _unlink_quietly(tmp_path)
+                elif tmp_path:
+                    _unlink_quietly(tmp_path)
 
     return Reply(upstream.status_code, response_headers, stream=body())
