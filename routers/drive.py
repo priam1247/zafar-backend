@@ -197,7 +197,10 @@ def _settle(future, source: str) -> tuple[list[dict], Exception | None]:
     try:
         return future.result(), None
     except Exception as exc:  # noqa: BLE001 — deliberately contained per source
-        logger.warning("Library source %s failed; returning the other source only: %s", source, exc)
+        # First line only, capped: upstream errors embed whole response bodies,
+        # and a down source would otherwise spam multi-line JSON per request.
+        detail = str(exc).splitlines()[0][:200] if str(exc) else type(exc).__name__
+        logger.warning("Library source %s failed; returning the other source only: %s", source, detail)
         return [], exc
 
 
