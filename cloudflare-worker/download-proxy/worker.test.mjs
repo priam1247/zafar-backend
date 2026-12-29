@@ -9,17 +9,38 @@ const source = await readFile(new URL("./worker.js", import.meta.url), "utf8");
 const workerModule = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
 const worker = workerModule.default;
 const testOrigin = "https://library.example.test";
+// Real RSA keypair so service-account JWT signing exercises the real WebCrypto path.
+const testKeyPair = await crypto.subtle.generateKey(
+  { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, hash: "SHA-256", publicExponent: new Uint8Array([1, 0, 1]) },
+  true, ["sign", "verify"],
+);
+const testKeyDer = new Uint8Array(await crypto.subtle.exportKey("pkcs8", testKeyPair.privateKey));
+let testKeyBinary = "";
+for (const byte of testKeyDer) testKeyBinary += String.fromCharCode(byte);
+const testPrivateKeyPem =
+  `-----BEGIN PRIVATE KEY-----\n${btoa(testKeyBinary).match(/.{1,64}/g).join("\n")}\n-----END PRIVATE KEY-----\n`;
+
 const env = {
   ALLOWED_ORIGINS: testOrigin,
   DL_SECRET: "unit-test-signing-secret",
   CLAIM_URL: "https://api.example.test",
   CLAIM_RETRY_DELAYS: "0,0,0,0",
   PANEL_BASE_URL: "https://panel.example.test",
+  GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({ client_email: "test@project.iam.gserviceaccount.com", private_key: testPrivateKeyPem }),
 };
 
-/** Stub fetch: the claim always succeeds, everything else is `upstream`. */
+let tokenCalls = 0;
+function tokenResponse() {
+  tokenCalls += 1;
+  return new Response(
+    JSON.stringify({ access_token: "test-token", expires_in: 3600 }),
+    { status: 200, headers: { "Content-Type": "application/json" } }
+  );
+}
+
 function stubFetch(upstream) {
   return async (url, options) => {
+    if (String(url).includes("oauth2.googleapis.com/token")) return tokenResponse();
     if (String(url).includes("/drive/claim/")) return new Response("{}", { status: 200 });
     return upstream(url, options);
   };
@@ -63,21 +84,37 @@ test("only the new production domain receives CORS permission", async () => {
   assert.equal(denied.headers.get("Access-Control-Allow-Origin"), null);
 });
 
-test("HTML Drive interstitial returns an uncached 502", async () => {
+test("media download uses a cached service-account token", async () => {
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = stubFetch(async () => new Response("<html>scan page</html>", {
-    status: 200,
-    headers: { "Content-Type": "text/html; charset=utf-8" },
-  }));
+  const seen = [];
+  globalThis.fetch = async (url, options) => {
+    seen.push({ url: String(url), options });
+    if (String(url).includes("oauth2.googleapis.com/token")) return tokenResponse();
+    if (String(url).includes("/drive/claim/")) return new Response("{}", { status: 200 });
+    return new Response("%PDF-media", {
+      status: 206,
+      headers: { "Content-Range": "bytes 0-9/100", "Content-Type": "application/pdf" },
+    });
+  };
   try {
-    const response = await worker.fetch(await signedRequest(), env);
-    assert.equal(response.status, 502);
-    assert.equal(response.headers.get("Cache-Control"), "no-store, private");
-    assert.equal(response.headers.get("Cloudflare-CDN-Cache-Control"), "no-store");
-    assert.equal(response.headers.get("X-Content-Type-Options"), "nosniff");
-    assert.equal(response.headers.get("X-Frame-Options"), "DENY");
-    assert.equal(response.headers.get("Referrer-Policy"), "no-referrer");
-    assert.match(await response.text(), /too large for the public download path/);
+    const first = await worker.fetch(await signedRequest("google", { Range: "bytes=0-9" }), env);
+    assert.equal(first.status, 206);
+    assert.equal(await first.text(), "%PDF-media");
+    const mediaCalls = seen.filter((s) => s.url.includes("drive/v3/files/"));
+    assert.equal(mediaCalls.length, 1);
+    assert.ok(mediaCalls[0].url.endsWith("?alt=media"));
+    assert.equal(mediaCalls[0].options.headers.get("Authorization"), "Bearer test-token");
+    assert.equal(mediaCalls[0].options.headers.get("Range"), "bytes=0-9");
+    const tokenCall = seen.find((s) => s.url.includes("oauth2.googleapis.com/token"));
+    assert.ok(tokenCall, "first download exchanges the service-account JWT");
+    const assertion = new URLSearchParams(tokenCall.options.body).get("assertion");
+    const payload = JSON.parse(Buffer.from(assertion.split(".")[1], "base64url").toString());
+    assert.equal(payload.iss, "test@project.iam.gserviceaccount.com");
+    assert.match(payload.scope, /drive\.readonly/);
+    const tokenCallsBefore = tokenCalls;
+    const second = await worker.fetch(await signedRequest("google", {}, "tok-second"), env);
+    assert.equal(second.status, 206);
+    assert.equal(tokenCalls, tokenCallsBefore, "second download reuses the cached token");
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -87,6 +124,7 @@ test("Drime paths proxy to the panel with path, signed query and Range intact", 
   const originalFetch = globalThis.fetch;
   const seen = [];
   globalThis.fetch = async (url, options) => {
+    if (String(url).includes("oauth2.googleapis.com/token")) return tokenResponse();
     seen.push({ url: String(url), options });
     return new Response("%PDF-panel-bytes", {
       status: 206,
@@ -124,6 +162,7 @@ test("the Drime proxy never claims at the backend - the panel claims", async () 
   const originalFetch = globalThis.fetch;
   let claimCalls = 0;
   globalThis.fetch = async (url) => {
+    if (String(url).includes("oauth2.googleapis.com/token")) return tokenResponse();
     if (String(url).includes("/drive/claim/")) claimCalls += 1;
     return new Response("%PDF-panel-bytes", { status: 200 });
   };
@@ -211,6 +250,7 @@ test("the allowance is spent by the proxy, on the first byte range", async () =>
   const calls = [];
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (url, options) => {
+    if (String(url).includes("oauth2.googleapis.com/token")) return tokenResponse();
     calls.push({ url: String(url), method: options?.method });
     if (String(url).includes("/drive/claim/")) return new Response("{}", { status: 200 });
     return new Response("pdf-bytes", { status: 206, headers: { "Content-Type": "application/pdf" } });
@@ -224,7 +264,7 @@ test("the allowance is spent by the proxy, on the first byte range", async () =>
     assert.equal(claimCall.method, "POST");
     assert.match(claimCall.url, /\/drive\/claim\/tok-1$/);
     // The upstream request still carries the byte range, so transfers resume.
-    assert.ok(calls.some((call) => call.url.includes("drive.google.com")));
+    assert.ok(calls.some((call) => call.url.includes("googleapis.com/drive/v3/files/")));
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -233,6 +273,7 @@ test("the allowance is spent by the proxy, on the first byte range", async () =>
 test("a spent allowance is reported as 429, not as a generic failure", async () => {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (url) => {
+    if (String(url).includes("oauth2.googleapis.com/token")) return tokenResponse();
     if (String(url).includes("/drive/claim/")) {
       // The backend sets X-Error-Code; the proxy must forward it so the SPA
       // can show "daily allowance reached" instead of "too many requests".
@@ -292,32 +333,17 @@ test("a missing ticket is refused rather than served uncharged", async () => {
   }
 });
 
-test("Drive large-file interstitial is followed to the real bytes", async () => {
+test("a media 404 from Drive answers upstream_error", async () => {
   const originalFetch = globalThis.fetch;
-  let call = 0;
-  globalThis.fetch = stubFetch(async () => {
-    call += 1;
-    if (call === 1) {
-      // First response: the "can't scan for viruses" HTML page with a hidden
-      // follow form carrying a one-time confirm token — exactly what Drive
-      // returns for large books.
-      const html =
-        "<html><body>" +
-        '<form action="https://drive.usercontent.google.com/download" method="get">' +
-        '<input type="hidden" name="id" value="drive-file-123">' +
-        '<input type="hidden" name="export" value="download">' +
-        '<input type="hidden" name="confirm" value="AbCdEf">' +
-        '<input type="hidden" name="uuid" value="xyz">' +
-        "</form></body></html>";
-      return new Response(html, { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } });
-    }
-    // Second response: the actual file bytes once the form is followed.
-    return new Response("large-book-bytes", { status: 200, headers: { "Content-Type": "application/pdf" } });
-  });
+  globalThis.fetch = async (url, options) => {
+    if (String(url).includes("oauth2.googleapis.com/token")) return tokenResponse();
+    if (String(url).includes("/drive/claim/")) return new Response("{}", { status: 200 });
+    return new Response("{}", { status: 404, headers: { "Content-Type": "application/json" } });
+  };
   try {
     const response = await worker.fetch(await signedRequest(), env);
-    assert.equal(response.status, 200);
-    assert.equal(await response.text(), "large-book-bytes");
+    assert.equal(response.status, 502);
+    assert.match(await response.text(), /upstream_error/);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -356,18 +382,19 @@ test("the ticket is inside the signature, so it cannot be stripped", async () =>
 });
 
 test("an upstream failure does not spend the allowance", async () => {
-  // Regression: the claim ran before the fetch, so an upstream outage or the
-  // HTML scan page charged the student for a download that never happened.
+  // Regression: the claim ran before the fetch, so an upstream outage
+  // charged the student for a download that never happened.
   const originalFetch = globalThis.fetch;
   let claimed = false;
   globalThis.fetch = async (url) => {
+    if (String(url).includes("oauth2.googleapis.com/token")) return tokenResponse();
     if (String(url).includes("/drive/claim/")) {
       claimed = true;
       return new Response("{}", { status: 200 });
     }
-    return new Response("<html>scan page</html>", {
-      status: 200,
-      headers: { "Content-Type": "text/html; charset=utf-8" },
+    return new Response("{}", {
+      status: 500,
+      headers: { "Content-Type": "application/json" },
     });
   };
   try {
@@ -422,6 +449,7 @@ test("an unreachable claim endpoint answers download_failed after all retries", 
   const originalFetch = globalThis.fetch;
   let claimAttempts = 0;
   globalThis.fetch = async (url, options) => {
+    if (String(url).includes("oauth2.googleapis.com/token")) return tokenResponse();
     if (String(url).includes("/drive/claim/")) {
       claimAttempts += 1;
       throw new TypeError("fetch failed");
@@ -442,6 +470,7 @@ test("an unreachable claim endpoint answers download_failed after all retries", 
 test("a backend 500 on claim stays download_failed", async () => {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (url, options) => {
+    if (String(url).includes("oauth2.googleapis.com/token")) return tokenResponse();
     if (String(url).includes("/drive/claim/")) return new Response("{}", { status: 500 });
     return new Response("%PDF-bytes", { status: 200 });
   };
@@ -459,6 +488,7 @@ test("a claim fetch that fails once is retried and then succeeds", async () => {
   const originalFetch = globalThis.fetch;
   let attempts = 0;
   globalThis.fetch = async (url, options) => {
+    if (String(url).includes("oauth2.googleapis.com/token")) return tokenResponse();
     if (String(url).includes("/drive/claim/")) {
       attempts += 1;
       if (attempts === 1) throw new TypeError("fetch failed");
@@ -479,6 +509,7 @@ test("a claim fetch that fails once is retried and then succeeds", async () => {
 test("a 404 from the claim route answers download_failed", async () => {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (url, options) => {
+    if (String(url).includes("oauth2.googleapis.com/token")) return tokenResponse();
     if (String(url).includes("/drive/claim/")) return new Response("{}", { status: 404 });
     return new Response("%PDF-bytes", { status: 200 });
   };
@@ -486,6 +517,24 @@ test("a 404 from the claim route answers download_failed", async () => {
     const response = await worker.fetch(await signedRequest(), env);
     assert.equal(response.status, 502);
     assert.match(await response.text(), /download_failed/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+
+test("a missing service account config is a coded 503 before any upstream fetch", async () => {
+  const originalFetch = globalThis.fetch;
+  let fetched = false;
+  globalThis.fetch = async () => { fetched = true; return new Response("x", { status: 200 }); };
+  try {
+    const response = await worker.fetch(
+      await signedRequest(),
+      { ...env, GOOGLE_SERVICE_ACCOUNT_JSON: "" }
+    );
+    assert.equal(response.status, 503);
+    assert.match(await response.text(), /service_unavailable/);
+    assert.equal(fetched, false);
   } finally {
     globalThis.fetch = originalFetch;
   }
