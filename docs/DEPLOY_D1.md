@@ -110,6 +110,13 @@ deleted because production never routed through it and it hard-coded an origin
 that would silently go stale. The only Worker in this repo is
 `cloudflare-worker/download-proxy/`, which serves file bytes and is configured
 with `DOWNLOAD_PROXY_BASE_URL` / `DOWNLOAD_SIGNING_SECRET`.
+Drime-sourced files can be split onto the panel downloader instead: set
+`DRIME_PROXY_BASE_URL=https://study.xsystemsdomains.xyz` (the panel host)
+and signed Drime links go to the panel's `/dl/drime/...` while Google links
+keep using the Worker via `DOWNLOAD_PROXY_BASE_URL`. Blank (the default)
+keeps Drime on the Worker. The signing secret must match everywhere:
+`DOWNLOAD_SIGNING_SECRET` here, `DL_SECRET` on the Worker, and
+`STREAM_DL_SECRET` in the panel `.env`.
 
 Koyeb's Free plan may sleep an idle service, so the first request after a quiet
 period can be slow. D1 itself adds no wake-up delay.
