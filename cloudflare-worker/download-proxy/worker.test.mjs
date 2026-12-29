@@ -315,3 +315,25 @@ test("an upstream failure does not spend the allowance", async () => {
     globalThis.fetch = originalFetch;
   }
 });
+
+
+test("a throwing Cache API degrades to asking the backend, never a 500", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalCaches = globalThis.caches;
+  globalThis.caches = {
+    default: {
+      match: async () => { throw new TypeError("Invalid URL"); },
+      put: async () => { throw new TypeError("Invalid URL"); },
+    },
+  };
+  globalThis.fetch = stubFetch(async () => new Response("%PDF-bytes", { status: 200 }));
+  try {
+    const response = await worker.fetch(await signedRequest(), env);
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), "%PDF-bytes");
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalCaches === undefined) delete globalThis.caches;
+    else globalThis.caches = originalCaches;
+  }
+});
