@@ -186,13 +186,21 @@ async function claimTicket(env, ticket) {
     if (seen) return null;
   }
 
-  // One retry on network errors and 502/503/504: the backend may be waking
-  // from sleep (Koyeb free tier) and the first claim fetch pays for that.
-  // The claim is idempotent, so a retry can never double-charge.
+  // Retry transient claim failures with backoff: the backend may be asleep
+  // (Koyeb free tier), and a single 1.5s pause is far shorter than its boot
+  // time -- the claim then fails with download_failed even though the
+  // backend answers seconds later. Same schedule the panel downloader uses
+  // (2s/4s/8s/16s between attempts). The claim is idempotent, so retrying
+  // cannot double-charge. Delays are comma-separated milliseconds,
+  // overridable via CLAIM_RETRY_DELAYS (tests set zeroes to stay fast).
+  const retryDelays = (env.CLAIM_RETRY_DELAYS || "2000,4000,8000,16000")
+    .split(",")
+    .map((part) => Number(part.trim()))
+    .filter((n) => Number.isFinite(n) && n >= 0);
   const claimUrl = `${env.CLAIM_URL.replace(/\/$/, "")}/drive/claim/${encodeURIComponent(ticket)}`;
   let response = null;
   let lastError = null;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
     try {
       response = await fetch(claimUrl, {
         method: "POST",
@@ -205,8 +213,8 @@ async function claimTicket(env, ticket) {
     }
     const retryable = lastError !== null
       || response.status === 502 || response.status === 503 || response.status === 504;
-    if (!retryable || attempt === 1) break;
-    await new Promise((resolve) => setTimeout(resolve, 1500));
+    if (!retryable || attempt === retryDelays.length) break;
+    await new Promise((resolve) => setTimeout(resolve, retryDelays[attempt]));
   }
   if (lastError) {
     // Browsers open several speculative connections and abandon most of them, so

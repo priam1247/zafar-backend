@@ -13,6 +13,7 @@ const env = {
   ALLOWED_ORIGINS: testOrigin,
   DL_SECRET: "unit-test-signing-secret",
   CLAIM_URL: "https://api.example.test",
+  CLAIM_RETRY_DELAYS: "0,0,0,0",
   DRIME_API_KEY: "unit-test-drime-key",
 };
 
@@ -223,6 +224,7 @@ test("a throwing Cache API degrades to asking the backend, never a 500", async (
 
 test("an unreachable claim endpoint is coded claim_unreachable, distinct from a backend error", async () => {
   const originalFetch = globalThis.fetch;
+  claimCalls = [];
   globalThis.fetch = stubFetch(
     async () => new Response("%PDF-bytes", { status: 200 }),
     () => { throw new TypeError("fetch failed"); }
@@ -231,6 +233,8 @@ test("an unreachable claim endpoint is coded claim_unreachable, distinct from a 
     const response = await worker.fetch(await signedRequest(), env);
     assert.equal(response.status, 502);
     assert.match(await response.text(), /claim_unreachable/);
+    // First attempt + the four configured backoff retries (delays zeroed in env).
+    assert.equal(claimCalls.length, 5);
   } finally {
     globalThis.fetch = originalFetch;
   }
