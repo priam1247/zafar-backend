@@ -181,3 +181,19 @@ test("a refused claim (429) reaches the student with Retry-After and the backend
     globalThis.fetch = originalFetch;
   }
 });
+
+
+test("the root path answers a health payload instead of throwing", async () => {
+  const response = await worker.fetch(
+    new Request("https://worker.example.test/"),
+    env
+  );
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { status: "ok", source: "drime-worker" });
+});
+
+test("a missing env binding degrades to a coded 503, never a thrown exception", async () => {
+  const response = await worker.fetch(await signedRequest());
+  assert.equal(response.status, 503);
+  assert.match(await response.text(), /service_unavailable/);
+});
