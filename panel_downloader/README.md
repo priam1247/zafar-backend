@@ -147,9 +147,11 @@ deploy either way.
 
 The panel can copy a Google Drive folder into Drime in the background
 (`/admin/copy-drive`), preserving the folder structure and skipping
-files Drime already has. It needs `GOOGLE_SERVICE_ACCOUNT_JSON` in
-`.env` (the same service-account JSON the backend uses, one unquoted
-line) and optionally `DRIVE_ROOT_FOLDER_ID` as the default folder.
+files Drime already has. It needs a Google credential in `.env`:
+either `GOOGLE_SERVICE_ACCOUNT_JSON` (the backend's service-account
+JSON, one unquoted line; private folders) or `GOOGLE_API_KEY`
+(public folders only; listing with the key, downloads anonymous).
+`DRIVE_ROOT_FOLDER_ID` optionally defaults the source folder.
 
 Both endpoints demand the panel secret as a Bearer token:
 

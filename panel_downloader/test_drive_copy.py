@@ -34,6 +34,7 @@ def config(**overrides):
         drime_api_key="drime-key",
         drime_api_base="https://app.drime.cloud/api/v1",
         drime_workspace_id="0",
+        google_api_key="",
     )
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -535,3 +536,86 @@ def test_config_from_reads_copy_settings():
     )
     assert cfg.google_service_account_json == '{"type":"service_account"}'
     assert cfg.drive_root_folder_id == "folder99"
+
+
+# --- API-key mode (public folder, no service-account JSON) ----------------------
+
+
+def test_walk_with_api_key_sends_key_and_no_bearer(monkeypatch):
+    seen = {}
+    pages = {"root123": [{"files": [file_entry("f1", "one.pdf", 10)]}]}
+    base = drive_pages(pages)
+
+    def handler(request):
+        seen["auth"] = request.get_header("Authorization")
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(request.full_url).query)
+        seen["key"] = qs.get("key")
+        return base(request)
+
+    install_transport(monkeypatch, [("googleapis.com/drive/v3/files?", handler)])
+    files, skipped = drive_copy.walk_drive("", "root123", api_key="testkey")
+    assert [f["name"] for f in files] == ["one.pdf"]
+    assert seen == {"auth": None, "key": ["testkey"]}
+
+
+def test_walk_without_any_credential_raises():
+    with pytest.raises(CopyError):
+        drive_copy.walk_drive("", "root123")
+
+
+def test_public_download_direct(monkeypatch, tmp_path):
+    install_transport(
+        monkeypatch,
+        [
+            (
+                "drive.google.com/uc",
+                lambda r: FakeResp(b"PDFDATA", 200, {"Content-Type": "application/pdf"}),
+            )
+        ],
+    )
+    dest = str(tmp_path / "out")
+    size, sha = drive_copy._download_public("f1", dest)
+    assert size == 7 and sha == hashlib.sha256(b"PDFDATA").hexdigest()
+    assert (tmp_path / "out").read_bytes() == b"PDFDATA"
+
+
+def test_public_download_follows_confirm_form(monkeypatch, tmp_path):
+    page = (
+        b'<form method="post" action="https://drive.google.com/uc?export=download&amp;id=f1">'
+        b'<input type="hidden" name="id" value="f1">'
+        b'<input type="hidden" name="confirm" value="t">'
+        b'<input type="hidden" name="uuid" value="u-9"></form>'
+    )
+    seen = {}
+
+    def first(request):
+        return FakeResp(page, 200, {"Content-Type": "text/html; charset=utf-8"})
+
+    def confirm(request):
+        seen["method"] = method_of(request)
+        seen["form"] = urllib.parse.parse_qs(request.data.decode())
+        seen["url"] = request.full_url
+        return FakeResp(b"BIGPDF", 200, {"Content-Type": "application/pdf"})
+
+    def router(request):
+        return confirm(request) if method_of(request) == "POST" else first(request)
+
+    install_transport(monkeypatch, [("drive.google.com/uc", router)])
+    dest = str(tmp_path / "out")
+    size, _sha = drive_copy._download_public("f1", dest)
+    assert size == 6
+    assert seen["form"] == {"id": ["f1"], "confirm": ["t"], "uuid": ["u-9"]}
+    assert "export=download&id=f1" in seen["url"]
+
+
+def test_start_copy_with_api_key_only(monkeypatch):
+    monkeypatch.setattr(drive_copy, "_run_copy", lambda *a: None)
+    cfg = config(google_service_account_json="", google_api_key="k")
+    assert drive_copy.start_copy(cfg, "root123") is True
+
+
+def test_config_from_reads_google_api_key():
+    from panel_downloader.service import config_from
+
+    cfg = config_from(env={"GOOGLE_API_KEY": "key123"}, env_file="/nonexistent/.env")
+    assert cfg.google_api_key == "key123"
