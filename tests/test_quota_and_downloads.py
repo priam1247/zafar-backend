@@ -131,6 +131,23 @@ def test_make_signed_download_url_is_verifiable(monkeypatch):
     assert drime_params["sig"] == base64.urlsafe_b64encode(drime_sig).decode().rstrip("=")
 
 
+def test_drime_signed_url_uses_panel_base_when_configured(monkeypatch):
+    import config
+    monkeypatch.setattr(config.settings, "download_proxy_base_url", "https://zafar-dl.example.workers.dev")
+    monkeypatch.setattr(config.settings, "drime_proxy_base_url", "https://study.example.test")
+    monkeypatch.setattr(config.settings, "download_signing_secret", "test-signing-secret")
+
+    from auth import make_signed_download_url
+
+    google_url = make_signed_download_url("file-1", "Paper.pdf", ticket="tok-g")
+    assert google_url.startswith("https://zafar-dl.example.workers.dev/dl/google/file-1?")
+
+    drime_url = make_signed_download_url(
+        "hash-1", "Paper.pdf", source="drime", ticket="tok-d"
+    )
+    assert drime_url.startswith("https://study.example.test/dl/drime/hash-1?")
+
+
 def test_a_download_url_cannot_be_minted_without_a_ticket(monkeypatch):
     import config
     monkeypatch.setattr(config.settings, "download_proxy_base_url", "https://zafar-dl.example.workers.dev")

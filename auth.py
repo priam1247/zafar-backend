@@ -217,7 +217,12 @@ def make_signed_download_url(
     msg = f"{source}.{file_id}.{expiry}.{ticket}".encode()
     sig = hmac.new(settings.download_signing_secret.encode(), msg, hashlib.sha256).digest()
     sig_b64 = base64.urlsafe_b64encode(sig).decode().rstrip("=")
-    base = settings.download_proxy_base_url.rstrip("/")
+    base = settings.download_proxy_base_url
+    if source == "drime" and settings.drime_proxy_base_url:
+        # Drime bytes come from the panel downloader (a drime-only host);
+        # Google bytes keep using the Worker via the main proxy base.
+        base = settings.drime_proxy_base_url
+    base = base.rstrip("/")
     return (
         f"{base}/dl/{source}/{quote(file_id, safe='')}"
         f"?exp={expiry}&sig={sig_b64}&name={quote(file_name)}"

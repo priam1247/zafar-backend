@@ -78,6 +78,10 @@ class Settings(BaseSettings):
     public_base_url: str = ""
 
     download_proxy_base_url: str = ""
+    # Optional separate base for Drime-sourced files: the panel downloader,
+    # which only serves /dl/drime/... . When blank, Drime links fall back to
+    # download_proxy_base_url (the Worker), keeping the single-proxy setup.
+    drime_proxy_base_url: str = ""
     download_signing_secret: str = ""
     # Long on purpose. The signed URL is also the *resume* handle: a student whose
     # connection drops mid-file asks for the next byte range with the same URL.
