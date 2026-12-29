@@ -293,6 +293,41 @@ async function claimTicket(env, ticket) {
   return null;
 }
 
+async function proxyDrime(request, env, url) {
+  // Drime is served by the panel downloader: its own Drime API client, disk
+  // cache and claim backoff. This Worker is only the front door -- the
+  // signed query string is forwarded untouched, and the panel verifies the
+  // signature and spends the allowance itself, so there is exactly one
+  // claim per download and no Drime logic (or API key) in this Worker.
+  if (!env.PANEL_BASE_URL) {
+    console.error("PANEL_BASE_URL is not configured; cannot proxy Drime downloads to the panel");
+    return withCors(errorResponse("Download service unavailable", 503, "panel_unconfigured"), request, env);
+  }
+  if (!["GET", "HEAD", "OPTIONS"].includes(request.method)) {
+    return withCors(errorResponse("Method not allowed", 405, "method_not_allowed"), request, env);
+  }
+  const target = `${env.PANEL_BASE_URL.replace(/\/$/, "")}${url.pathname}${url.search}`;
+  const headers = new Headers();
+  for (const name of ["Range", "If-Range", "Origin"]) {
+    const value = request.headers.get(name);
+    if (value) headers.set(name, value);
+  }
+  let panelResponse;
+  try {
+    panelResponse = await fetch(target, { method: request.method, headers, redirect: "manual" });
+  } catch (error) {
+    console.error("panel proxy fetch failed", error instanceof Error ? error.name : "unknown error");
+    return withCors(errorResponse("The download could not be started. Please try again.", 502, "panel_unreachable"), request, env);
+  }
+  // Panel responses already carry CORS and cache headers; pass them through
+  // untouched so there is exactly one CORS authority per download.
+  return new Response(panelResponse.body, {
+    status: panelResponse.status,
+    statusText: panelResponse.statusText,
+    headers: panelResponse.headers,
+  });
+}
+
 async function handleRequest(request, env) {
     env = env || {};
     const url = new URL(request.url);
@@ -305,6 +340,10 @@ async function handleRequest(request, env) {
         request,
         env,
       );
+    }
+    const drimeMatch = url.pathname.match(/^\/dl\/(drime)\/([A-Za-z0-9_-]{1,256})$/);
+    if (drimeMatch) {
+      return proxyDrime(request, env, url);
     }
     const match = url.pathname.match(/^\/dl\/(google)\/([A-Za-z0-9_-]{1,256})$/);
     if (!match) return withCors(errorResponse("Not found", 404, "not_found"), request, env);

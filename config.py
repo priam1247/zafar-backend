@@ -81,7 +81,8 @@ class Settings(BaseSettings):
     # Base for Drime-sourced files: a Drime-only host -- the Drime Worker
     # (cloudflare-worker/download-proxy-drime/) or the panel downloader.
     # Required for Drime downloads -- without it, minting a Drime link fails
-    # loudly (503) instead of pointing at the Google Worker.
+    # loudly (503). Point this at the download Worker, which proxies Drime
+    # to the panel -- the same base URL as download_proxy_base_url.
     drime_proxy_base_url: str = ""
     download_signing_secret: str = ""
     # Long on purpose. The signed URL is also the *resume* handle: a student whose
