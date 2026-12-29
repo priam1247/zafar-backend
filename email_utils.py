@@ -3,6 +3,7 @@ import smtplib
 import ssl
 from datetime import datetime, timezone
 from email.mime.text import MIMEText
+from email.utils import formataddr
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -11,6 +12,13 @@ from config import settings
 from errors import APIError
 
 logger = logging.getLogger(__name__)
+
+# Displayed sender name on every outgoing mail. The address itself must stay
+# the authenticated Gmail account (Gmail rejects forged From addresses), but
+# a bare personal address reads as spam to students; the brand name is what
+# they recognize. Sending from a real domain address instead needs a domain
+# we own plus DNS verification (e.g. Resend) -- until then this is the brand.
+FROM_DISPLAY_NAME = "Study Malawi"
 
 
 class EmailDeliveryError(RuntimeError):
@@ -58,7 +66,7 @@ def reserve_daily_email_send(db: Session) -> int:
 def _send(email: str, subject: str, body: str) -> None:
     msg = MIMEText(body)
     msg["Subject"] = subject
-    msg["From"] = settings.smtp_user
+    msg["From"] = formataddr((FROM_DISPLAY_NAME, settings.smtp_user))
     msg["To"] = email
     try:
         with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=15) as server:
