@@ -51,7 +51,6 @@ jobs:
   deploy:
     name: SFTP panel_downloader to X Systems panel
     runs-on: ubuntu-latest
-    timeout-minutes: 45
     env:
       PANEL_SFTP_HOST: ${{ vars.PANEL_SFTP_HOST || 'ca2.xsystemshosting.com' }}
       PANEL_SFTP_PORT: ${{ vars.PANEL_SFTP_PORT || '2022' }}
@@ -110,63 +109,15 @@ jobs:
             prefix=(sshpass -e)
             sftp_opts+=(-o PreferredAuthentications=password -o PubkeyAuthentication=no)
           fi
-          # This server's SFTP endpoint intermittently drops or times out
-          # connections from GitHub's runners (observed live: whole runs
-          # dying at connect with "Connection timed out" / "Connection
-          # closed" while the identical command succeeded on other runs).
-          # A single attempt is therefore not enough: retry the whole batch
-          # with backoff. Re-running is safe -- puts overwrite in place and
-          # nothing is ever deleted, so a half-uploaded attempt is healed by
-          # the next one.
-          max_attempts=5
-          rc=1
-          for attempt in $(seq 1 "$max_attempts"); do
-            echo "SFTP upload attempt $attempt of $max_attempts..."
-            rc=0
-            timeout 180 "${prefix[@]}" sftp "${sftp_opts[@]}" -P "$PANEL_SFTP_PORT" -b "$RUNNER_TEMP/batch.txt" "$PANEL_SFTP_USER@$PANEL_SFTP_HOST" > "$RUNNER_TEMP/sftp.log" 2>&1 || rc=$?
-            cat "$RUNNER_TEMP/sftp.log"
-            if [ "$rc" -eq 0 ]; then
-              echo "Upload complete (attempt $attempt)."
-              break
-            fi
-            if [ "$attempt" -lt "$max_attempts" ]; then
-              delay=$((attempt * 30))
-              echo "::warning::SFTP attempt $attempt failed (exit $rc); retrying in ${delay}s..."
-              sleep "$delay"
-            fi
-          done
+          rc=0
+          timeout 180 "${prefix[@]}" sftp "${sftp_opts[@]}" -P "$PANEL_SFTP_PORT" -b "$RUNNER_TEMP/batch.txt" "$PANEL_SFTP_USER@$PANEL_SFTP_HOST" > "$RUNNER_TEMP/sftp.log" 2>&1 || rc=$?
+          cat "$RUNNER_TEMP/sftp.log"
           if [ "$rc" -ne 0 ]; then
             grep -iE "denied|error|fail|timeout|timed out|connection|warning|uploading|sign_and_send_pubkey|Offering|Authentications" "$RUNNER_TEMP/sftp.log" | head -30 | while IFS= read -r line; do echo "::error::sftp: $line"; done
-            echo "::error::SFTP upload failed after $max_attempts attempts (last exit $rc)"
+            echo "::error::SFTP upload failed (exit $rc)"
             exit 1
           fi
-
-      - name: Verify the uploaded files via the panel API
-        if: (env.PANEL_SFTP_PASSWORD != '' || env.PANEL_SSH_PRIVATE_KEY != '') && env.PANEL_API_KEY != '' && env.PANEL_SERVER_UUID != ''
-        continue-on-error: true
-        run: |
-          # Proof the files actually landed (panel API file listing),
-          # independent of the restart below. Non-failing: a flaky API
-          # listing must not turn a good upload red, and the upload log
-          # above already shows what was sent.
-          PANEL_API_KEY="$(printf '%s' "$PANEL_API_KEY" | tr -d '[:space:]')"
-          PANEL_SERVER_UUID="$(printf '%s' "$PANEL_SERVER_UUID" | tr -d '[:space:]')"
-          dir="${PANEL_REMOTE_DIR#/}"
-          dir="${dir%/}"
-          if [ "$dir" = "." ]; then dir=""; fi
-          list_file="$RUNNER_TEMP/file-list.txt"
-          code="$(curl -sS -o "$list_file" -w '%{http_code}' \
-            "$PANEL_BASE_URL/api/client/servers/$PANEL_SERVER_UUID/files/list?directory=/$dir" \
-            -H "Authorization: Bearer $PANEL_API_KEY" \
-            -H "Accept: application/json")" || code="curl-failed"
-          echo "File list HTTP $code (directory /$dir)"
-          if [ "$code" = "200" ]; then
-            jq -r '.data[]? | "  \(.attributes.name)  \(.attributes.size) bytes"' "$list_file" \
-              || head -c 300 "$list_file"
-          else
-            head -c 300 "$list_file" 2>/dev/null || true
-          fi
-          echo
+          echo "Upload complete."
 
       - name: Restart the server via the panel API
         if: (env.PANEL_SFTP_PASSWORD != '' || env.PANEL_SSH_PRIVATE_KEY != '') && env.PANEL_API_KEY != '' && env.PANEL_SERVER_UUID != ''
