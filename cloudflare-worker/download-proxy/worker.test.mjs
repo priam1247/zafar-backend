@@ -145,10 +145,10 @@ test("Drime proxy without PANEL_BASE_URL is a coded 503, not a crash", async () 
     { ...env, PANEL_BASE_URL: "" }
   );
   assert.equal(response.status, 503);
-  assert.match(await response.text(), /panel_unconfigured/);
+  assert.match(await response.text(), /service_unavailable/);
 });
 
-test("an unreachable panel is a coded 502 panel_unreachable", async () => {
+test("an unreachable panel is a coded 502 upstream_error", async () => {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () => { throw new TypeError("fetch failed"); };
   try {
@@ -157,7 +157,7 @@ test("an unreachable panel is a coded 502 panel_unreachable", async () => {
       env
     );
     assert.equal(response.status, 502);
-    assert.match(await response.text(), /panel_unreachable/);
+    assert.match(await response.text(), /upstream_error/);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -418,7 +418,7 @@ test("a missing env binding degrades to a coded 503, never a thrown exception", 
 });
 
 
-test("an unreachable claim endpoint is coded claim_unreachable, distinct from a backend error", async () => {
+test("an unreachable claim endpoint answers download_failed after all retries", async () => {
   const originalFetch = globalThis.fetch;
   let claimAttempts = 0;
   globalThis.fetch = async (url, options) => {
@@ -431,7 +431,7 @@ test("an unreachable claim endpoint is coded claim_unreachable, distinct from a 
   try {
     const response = await worker.fetch(await signedRequest(), env);
     assert.equal(response.status, 502);
-    assert.match(await response.text(), /claim_unreachable/);
+    assert.match(await response.text(), /download_failed/);
     // First attempt + the four configured backoff retries (delays zeroed in env).
     assert.equal(claimAttempts, 5);
   } finally {
@@ -476,7 +476,7 @@ test("a claim fetch that fails once is retried and then succeeds", async () => {
   }
 });
 
-test("a 404 from the claim route is coded claim_not_found (wrong CLAIM_URL host)", async () => {
+test("a 404 from the claim route answers download_failed", async () => {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (url, options) => {
     if (String(url).includes("/drive/claim/")) return new Response("{}", { status: 404 });
@@ -485,7 +485,7 @@ test("a 404 from the claim route is coded claim_not_found (wrong CLAIM_URL host)
   try {
     const response = await worker.fetch(await signedRequest(), env);
     assert.equal(response.status, 502);
-    assert.match(await response.text(), /claim_not_found/);
+    assert.match(await response.text(), /download_failed/);
   } finally {
     globalThis.fetch = originalFetch;
   }

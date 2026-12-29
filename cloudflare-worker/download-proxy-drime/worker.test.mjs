@@ -222,7 +222,7 @@ test("a throwing Cache API degrades to asking the backend, never a 500", async (
 });
 
 
-test("an unreachable claim endpoint is coded claim_unreachable, distinct from a backend error", async () => {
+test("an unreachable claim endpoint answers download_failed after all retries", async () => {
   const originalFetch = globalThis.fetch;
   claimCalls = [];
   globalThis.fetch = stubFetch(
@@ -232,7 +232,7 @@ test("an unreachable claim endpoint is coded claim_unreachable, distinct from a 
   try {
     const response = await worker.fetch(await signedRequest(), env);
     assert.equal(response.status, 502);
-    assert.match(await response.text(), /claim_unreachable/);
+    assert.match(await response.text(), /download_failed/);
     // First attempt + the four configured backoff retries (delays zeroed in env).
     assert.equal(claimCalls.length, 5);
   } finally {
@@ -278,7 +278,7 @@ test("a claim fetch that fails once is retried and then succeeds", async () => {
   }
 });
 
-test("a 404 from the claim route is coded claim_not_found (wrong CLAIM_URL host)", async () => {
+test("a 404 from the claim route answers download_failed", async () => {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = stubFetch(
     async () => new Response("%PDF-bytes", { status: 200 }),
@@ -287,7 +287,7 @@ test("a 404 from the claim route is coded claim_not_found (wrong CLAIM_URL host)
   try {
     const response = await worker.fetch(await signedRequest(), env);
     assert.equal(response.status, 502);
-    assert.match(await response.text(), /claim_not_found/);
+    assert.match(await response.text(), /download_failed/);
   } finally {
     globalThis.fetch = originalFetch;
   }

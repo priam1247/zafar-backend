@@ -187,11 +187,8 @@ async function claimTicket(env, ticket) {
     return errorResponse("Download service unavailable", 503, "service_unavailable");
   }
 
-  // One claim per ticket per isolate lifetime. After this, only the backend
-  // decides -- and it is idempotent, so even a lost cache entry is harmless.
-  // The Cache API key must be an absolute URL string in Workers (a bare
-  // "claim:..." key throws), and any cache failure must degrade to asking
-  // the backend -- never break the download.
+  // One claim per ticket. Cache key must be an absolute URL in Workers;
+  // any cache failure degrades to asking the backend (idempotent).
   const cacheKey = `https://claim-cache.internal/claim/${encodeURIComponent(ticket)}`;
   const cache = globalThis.caches?.default;
   if (cache) {
@@ -204,13 +201,8 @@ async function claimTicket(env, ticket) {
     if (seen) return null;
   }
 
-  // Retry transient claim failures with backoff: the backend may be asleep
-  // (Koyeb free tier), and a single 1.5s pause is far shorter than its boot
-  // time -- the claim then fails with download_failed even though the
-  // backend answers seconds later. Same schedule the panel downloader uses
-  // (2s/4s/8s/16s between attempts). The claim is idempotent, so retrying
-  // cannot double-charge. Delays are comma-separated milliseconds,
-  // overridable via CLAIM_RETRY_DELAYS (tests set zeroes to stay fast).
+  // Retry transient claim failures with backoff (backend may be asleep);
+  // claims are idempotent. Delays: CLAIM_RETRY_DELAYS env (ms, csv).
   const retryDelays = (env.CLAIM_RETRY_DELAYS || "2000,4000,8000,16000")
     .split(",")
     .map((part) => Number(part.trim()))
@@ -235,20 +227,11 @@ async function claimTicket(env, ticket) {
     await new Promise((resolve) => setTimeout(resolve, retryDelays[attempt]));
   }
   if (lastError) {
-    // Browsers open several speculative connections and abandon most of them, so
-    // an aborted claim is routine, not an outage. Only real failures are logged.
-    // A distinct code (claim_unreachable) separates "the Worker could not reach
-    // CLAIM_URL at all" (wrong value, bad scheme, backend asleep) from "the
-    // backend answered with an error" (download_failed below) -- identical to
-    // students, so the code carries the difference.
     const name = lastError instanceof Error ? lastError.name : "";
     if (name !== "AbortError") {
-      const message = lastError instanceof Error
-        ? lastError.message.split(ticket).join("[ticket]").slice(0, 200)
-        : name;
-      console.error("claim request failed", name || "unknown error", message);
+      console.error("claim request failed", name || "unknown error");
     }
-    return errorResponse("The download could not be started. Please try again.", 502, "claim_unreachable");
+    return errorResponse("The download could not be started. Please try again.", 502, "download_failed");
   }
 
   if (response.status === 429) {
@@ -274,12 +257,6 @@ async function claimTicket(env, ticket) {
       return errorResponse("This download link is no longer valid", 403, "link_invalid");
     }
     console.error(`claim returned ${response.status}`);
-    if (response.status === 404) {
-      // The claim route itself was not found: CLAIM_URL almost certainly
-      // points at the wrong host (or carries a path suffix). Name it so the
-      // owner fixes the variable instead of debugging the backend.
-      return errorResponse("The download could not be started. Please try again.", 502, "claim_not_found");
-    }
     return errorResponse("The download could not be started. Please try again.", 502, "download_failed");
   }
 
@@ -294,14 +271,11 @@ async function claimTicket(env, ticket) {
 }
 
 async function proxyDrime(request, env, url) {
-  // Drime is served by the panel downloader: its own Drime API client, disk
-  // cache and claim backoff. This Worker is only the front door -- the
-  // signed query string is forwarded untouched, and the panel verifies the
-  // signature and spends the allowance itself, so there is exactly one
-  // claim per download and no Drime logic (or API key) in this Worker.
+  // Drime is served by the panel (verifies sig, claims, caches, calls the
+  // Drime API). Forward the signed URL untouched; the panel does the rest.
   if (!env.PANEL_BASE_URL) {
     console.error("PANEL_BASE_URL is not configured; cannot proxy Drime downloads to the panel");
-    return withCors(errorResponse("Download service unavailable", 503, "panel_unconfigured"), request, env);
+    return withCors(errorResponse("Download service unavailable", 503, "service_unavailable"), request, env);
   }
   if (!["GET", "HEAD", "OPTIONS"].includes(request.method)) {
     return withCors(errorResponse("Method not allowed", 405, "method_not_allowed"), request, env);
@@ -317,10 +291,9 @@ async function proxyDrime(request, env, url) {
     panelResponse = await fetch(target, { method: request.method, headers, redirect: "manual" });
   } catch (error) {
     console.error("panel proxy fetch failed", error instanceof Error ? error.name : "unknown error");
-    return withCors(errorResponse("The download could not be started. Please try again.", 502, "panel_unreachable"), request, env);
+    return withCors(errorResponse("The download could not be started. Please try again.", 502, "upstream_error"), request, env);
   }
-  // Panel responses already carry CORS and cache headers; pass them through
-  // untouched so there is exactly one CORS authority per download.
+  // Pass the panel response through untouched (it sets its own CORS).
   return new Response(panelResponse.body, {
     status: panelResponse.status,
     statusText: panelResponse.statusText,
@@ -485,18 +458,5 @@ async function handleRequest(request, env) {
 }
 
 export default {
-  async fetch(request, env) {
-    try {
-      return await handleRequest(request, env);
-    } catch (error) {
-      // A thrown exception becomes Cloudflare Error 1101 with no useful body;
-      // answer JSON instead so the student (and the owner, in Workers Logs)
-      // sees a real, coded error. The message is logged server-side only.
-      console.error(
-        "google worker error",
-        error instanceof Error ? `${error.name}: ${error.message}`.slice(0, 200) : "unknown error",
-      );
-      return errorResponse("Download service unavailable", 500, "worker_error");
-    }
-  },
+  fetch: handleRequest,
 };
