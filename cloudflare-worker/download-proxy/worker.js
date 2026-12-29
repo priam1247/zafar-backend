@@ -42,7 +42,7 @@ function errorResponse(message, status, code) {
 }
 
 function allowedOrigins(env) {
-  return (env.ALLOWED_ORIGINS || "")
+  return ((env && env.ALLOWED_ORIGINS) || "")
     .split(",")
     .map((value) => value.trim())
     .filter((value) => {
@@ -182,7 +182,7 @@ function extractDriveInterstitial(html) {
  * Returns null when the claim is allowed, or an error Response to send instead.
  */
 async function claimTicket(env, ticket) {
-  if (!env.CLAIM_URL) {
+  if (!env || !env.CLAIM_URL) {
     console.error("CLAIM_URL is not configured; cannot spend a download allowance");
     return errorResponse("Download service unavailable", 503, "service_unavailable");
   }
@@ -256,9 +256,19 @@ async function claimTicket(env, ticket) {
   return null;
 }
 
-export default {
-  async fetch(request, env) {
+async function handleRequest(request, env) {
+    env = env || {};
     const url = new URL(request.url);
+    if (url.pathname === "/") {
+      return withCors(
+        new Response(JSON.stringify({ status: "ok", source: "google-worker" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+        request,
+        env,
+      );
+    }
     const match = url.pathname.match(/^\/dl\/(google)\/([A-Za-z0-9_-]{1,256})$/);
     if (!match) return withCors(errorResponse("Not found", 404, "not_found"), request, env);
 
@@ -396,5 +406,21 @@ export default {
       statusText: upstreamResponse.statusText,
       headers,
     }), request, env);
+}
+
+export default {
+  async fetch(request, env) {
+    try {
+      return await handleRequest(request, env);
+    } catch (error) {
+      // A thrown exception becomes Cloudflare Error 1101 with no useful body;
+      // answer JSON instead so the student (and the owner, in Workers Logs)
+      // sees a real, coded error. The message is logged server-side only.
+      console.error(
+        "google worker error",
+        error instanceof Error ? `${error.name}: ${error.message}`.slice(0, 200) : "unknown error",
+      );
+      return errorResponse("Download service unavailable", 500, "worker_error");
+    }
   },
 };
