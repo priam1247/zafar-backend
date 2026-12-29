@@ -305,6 +305,10 @@ app.add_middleware(GZipMiddleware, minimum_size=1024)
 # unbounded-allocation advisories, and limit_concurrency=50 bounds concurrency
 # but not per-request memory.
 MAX_REQUEST_BODY_BYTES = 64 * 1024
+# The owner-only announcement-image upload (routers/admin.py) is the one
+# route that legitimately carries file bytes: 1 MB image (enforced in the
+# endpoint, after auth) plus multipart framing.
+MAX_IMAGE_UPLOAD_BODY_BYTES = 1_100_000
 # 413 sits outside the app's 4xx conventions but is the correct status for this,
 # and the frontend shows a generic "something went wrong" for unknown codes.
 _BODY_TOO_LARGE = JSONResponse(
@@ -325,6 +329,13 @@ class RequestSizeLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
+        limit = MAX_REQUEST_BODY_BYTES
+        if (
+            scope.get("method") == "POST"
+            and scope.get("path") == "/admin/broadcast-image"
+        ):
+            limit = MAX_IMAGE_UPLOAD_BODY_BYTES
+
         for name, value in scope.get("headers") or []:
             if name == b"content-length":
                 try:
@@ -334,7 +345,7 @@ class RequestSizeLimitMiddleware:
                     return
                 # A negative Content-Length is malformed, and a chunked body
                 # (no Content-Length) is bounded by the stream guard below.
-                if declared < 0 or declared > MAX_REQUEST_BODY_BYTES:
+                if declared < 0 or declared > limit:
                     await _BODY_TOO_LARGE(scope, receive, send)
                     return
                 break
@@ -347,7 +358,7 @@ class RequestSizeLimitMiddleware:
             message = await receive()
             if message["type"] == "http.request":
                 received += len(message.get("body", b""))
-                if received > MAX_REQUEST_BODY_BYTES:
+                if received > limit:
                     raise _BodyTooLarge
             return message
 

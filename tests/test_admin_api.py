@@ -565,8 +565,8 @@ def test_owner_can_broadcast_email_to_active_users(client, db_session, monkeypat
 
     captured = {}
 
-    def fake_broadcast(db, recipients, subject, body):
-        captured.update(recipients=list(recipients), subject=subject, body=body)
+    def fake_broadcast(db, recipients, subject, body, image=None):
+        captured.update(recipients=list(recipients), subject=subject, body=body, image=image)
         return (len(recipients), 0, 0)
 
     monkeypatch.setattr(admin_router, "send_broadcast", fake_broadcast)
@@ -580,6 +580,7 @@ def test_owner_can_broadcast_email_to_active_users(client, db_session, monkeypat
     # Only active students: not the suspended account, not the sender.
     assert captured["recipients"] == ["student-broadcast@gmail.com"]
     assert captured["subject"] == "Downloads are fixed"
+    assert captured["image"] is None
 
     db = db_session()
     row = db.query(AdminAuditLog).filter_by(action="email.broadcast").one()
@@ -610,3 +611,152 @@ def test_email_broadcast_is_owner_only_and_validated(client, db_session, monkeyp
     ):
         response = client.post("/admin/email-broadcast", json=payload, headers=headers)
         assert response.status_code == 422, payload
+
+
+_PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"0" * 64
+
+
+def _upload_image(client, headers, data=None, filename="cover.png", content_type="image/png"):
+    return client.post(
+        "/admin/broadcast-image",
+        files={"file": (filename, _PNG_BYTES if data is None else data, content_type)},
+        headers=headers,
+    )
+
+
+def test_owner_uploads_and_previews_broadcast_image(client, db_session):
+    owner_id, _ = _make_user(db_session, email="owner-image@gmail.com", role="owner", totp=True)
+    viewer_id, _ = _make_user(db_session, email="viewer-image@gmail.com", role="viewer")
+    headers = auth_headers(_token(owner_id, db_session, mfa=True))
+
+    denied = _upload_image(client, auth_headers(_token(viewer_id, db_session)))
+    assert denied.status_code == 403
+    assert denied.headers["x-error-code"] == "admin_forbidden"
+
+    uploaded = _upload_image(client, headers)
+    assert uploaded.status_code == 200, uploaded.text
+    assert uploaded.json()["content_type"] == "image/png"
+    assert uploaded.json()["size_bytes"] == len(_PNG_BYTES)
+    image_id = uploaded.json()["id"]
+
+    preview = client.get(f"/admin/broadcast-image/{image_id}", headers=headers)
+    assert preview.status_code == 200
+    assert preview.content == _PNG_BYTES
+    assert preview.headers["content-type"].startswith("image/png")
+
+    missing = client.get("/admin/broadcast-image/999999", headers=headers)
+    assert missing.status_code == 404
+    assert missing.headers["x-error-code"] == "broadcast_image_missing"
+
+
+def test_broadcast_image_upload_rejects_bad_or_oversized_files(client, db_session):
+    owner_id, _ = _make_user(db_session, email="owner-image2@gmail.com", role="owner", totp=True)
+    headers = auth_headers(_token(owner_id, db_session, mfa=True))
+
+    wrong_type = _upload_image(
+        client, headers, data=b"hello", filename="notes.txt", content_type="text/plain"
+    )
+    assert wrong_type.status_code == 422
+    assert wrong_type.headers["x-error-code"] == "invalid_image"
+
+    spoofed = _upload_image(
+        client, headers, data=b"not a png at all", filename="fake.png", content_type="image/png"
+    )
+    assert spoofed.status_code == 422
+    assert spoofed.headers["x-error-code"] == "invalid_image"
+
+    oversized = _upload_image(
+        client,
+        headers,
+        data=_PNG_BYTES + b"x" * 1_000_001,
+        filename="big.png",
+        content_type="image/png",
+    )
+    assert oversized.status_code == 413
+    assert oversized.headers["x-error-code"] == "image_too_large"
+
+
+def test_broadcast_embeds_uploaded_image(client, db_session, monkeypatch):
+    import routers.admin as admin_router
+
+    owner_id, _ = _make_user(db_session, email="owner-image3@gmail.com", role="owner", totp=True)
+    _make_user(db_session, email="student-image@gmail.com")
+    headers = auth_headers(_token(owner_id, db_session, mfa=True))
+    image_id = _upload_image(client, headers).json()["id"]
+
+    captured = {}
+
+    def fake_broadcast(db, recipients, subject, body, image=None):
+        captured.update(body=body, image=image)
+        return (len(recipients), 0, 0)
+
+    monkeypatch.setattr(admin_router, "send_broadcast", fake_broadcast)
+    response = client.post(
+        "/admin/email-broadcast",
+        json={"subject": "New book", "body": "We added a book.", "image_id": image_id},
+        headers=headers,
+    )
+    assert response.status_code == 200, response.text
+    data, filename, content_type = captured["image"]
+    assert data == _PNG_BYTES
+    assert filename == "cover.png"
+    assert content_type == "image/png"
+
+    missing = client.post(
+        "/admin/email-broadcast",
+        json={"subject": "X", "body": "Y", "image_id": 999999},
+        headers=headers,
+    )
+    assert missing.status_code == 404
+    assert missing.headers["x-error-code"] == "broadcast_image_missing"
+
+
+def test_broadcast_announces_library_file_with_thumbnail(client, db_session, monkeypatch):
+    import routers.admin as admin_router
+
+    owner_id, _ = _make_user(db_session, email="owner-fileannounce@gmail.com", role="owner", totp=True)
+    _make_user(db_session, email="student-fileannounce@gmail.com")
+    headers = auth_headers(_token(owner_id, db_session, mfa=True))
+
+    monkeypatch.setattr(
+        admin_router,
+        "_resolve_thumbnail_file",
+        lambda file_id, section: (
+            {"name": "Biology 2023.pdf", "mimeType": "application/pdf"},
+            "papers",
+        ),
+    )
+    monkeypatch.setattr(
+        admin_router, "get_thumbnail", lambda file_id, meta: (b"JPEGDATA", "etag-1")
+    )
+
+    captured = {}
+
+    def fake_broadcast(db, recipients, subject, body, image=None):
+        captured.update(body=body, image=image)
+        return (len(recipients), 0, 0)
+
+    monkeypatch.setattr(admin_router, "send_broadcast", fake_broadcast)
+    response = client.post(
+        "/admin/email-broadcast",
+        json={
+            "subject": "New arrival",
+            "body": "Fresh off the shelf.",
+            "file_id": "file-123",
+        },
+        headers=headers,
+    )
+    assert response.status_code == 200, response.text
+    assert "New in the library: Biology 2023.pdf (Papers)" in captured["body"]
+    assert captured["image"] == (b"JPEGDATA", "cover.jpg", "image/jpeg")
+
+    monkeypatch.setattr(
+        admin_router, "_resolve_thumbnail_file", lambda file_id, section: (None, None)
+    )
+    missing = client.post(
+        "/admin/email-broadcast",
+        json={"subject": "X", "body": "Y", "file_id": "nope"},
+        headers=headers,
+    )
+    assert missing.status_code == 404
+    assert missing.headers["x-error-code"] == "broadcast_file_missing"

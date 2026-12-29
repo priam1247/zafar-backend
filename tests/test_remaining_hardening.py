@@ -756,3 +756,44 @@ def test_broadcast_reuses_one_smtp_session_and_stops_at_daily_ceiling(db_session
     db.close()
     assert (sent, failed, deferred) == (0, 0, 1)
     assert len(instances) == 1
+
+
+def test_broadcast_with_image_sends_html_and_inline_image(db_session, monkeypatch):
+    import email_utils
+
+    sent_msgs = []
+
+    class FakeSMTP:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def starttls(self, context=None):
+            pass
+
+        def login(self, user, password):
+            pass
+
+        def send_message(self, msg):
+            sent_msgs.append(msg)
+
+        def quit(self):
+            pass
+
+    monkeypatch.setattr(email_utils.smtplib, "SMTP", FakeSMTP)
+    db = db_session()
+    sent, failed, deferred = email_utils.send_broadcast(
+        db,
+        ["a@example.com"],
+        "New book",
+        "We added a book.\n\nHappy reading!",
+        image=(b"\x89PNG\r\n\x1a\nxyz", "cover.png", "image/png"),
+    )
+    db.close()
+    assert (sent, failed, deferred) == (1, 0, 0)
+    parts = list(sent_msgs[0].walk())
+    types = [part.get_content_type() for part in parts]
+    assert "image/png" in types
+    assert "text/html" in types
+    assert "text/plain" in types
+    html_part = next(part for part in parts if part.get_content_type() == "text/html")
+    assert "cid:announcement-image" in html_part.get_content()

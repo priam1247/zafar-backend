@@ -244,6 +244,7 @@ def test_migration_copies_sqlite_data_into_d1(tmp_path, fake):
         "admin_site_settings": 0,
         "search_log": 0,
         "api_error_events": 0,
+        "broadcast_images": 0,
     }
 
     with target.connect() as conn:

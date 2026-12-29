@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Index, Integer, String
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import relationship
 
 from database import Base
@@ -169,3 +169,23 @@ class ApiErrorEvent(Base):
     at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False, index=True)
     route = Column(String, nullable=False, index=True)
     status = Column(Integer, nullable=False)
+
+
+class BroadcastImage(Base):
+    """Owner-uploaded announcement image.
+
+    Bytes are stored base64-encoded so SQLite and Cloudflare D1 handle the
+    column identically. Served only to owners (preview in the owner page);
+    broadcast mail embeds the decoded bytes directly, so no public URL is
+    ever needed.
+    """
+
+    __tablename__ = "broadcast_images"
+
+    id = Column(Integer, primary_key=True, index=True)
+    filename = Column(String, nullable=False)
+    content_type = Column(String, nullable=False)
+    size_bytes = Column(Integer, nullable=False)
+    data_b64 = Column(Text, nullable=False)
+    uploaded_by = Column(Integer, nullable=True, index=True)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
