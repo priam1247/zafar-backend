@@ -29,6 +29,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 # when neither works says exactly what to look for.
 try:
     from panel_downloader.service import (  # noqa: E402
+        PANEL_CODE_VERSION,
         _cache_stats,
         config_from,
         cors_headers,
@@ -36,7 +37,13 @@ try:
     )
 except ModuleNotFoundError:
     sys.path.insert(0, _HERE)
-    from service import _cache_stats, config_from, cors_headers, handle_download  # noqa: E402
+    from service import (  # noqa: E402
+        PANEL_CODE_VERSION,
+        _cache_stats,
+        config_from,
+        cors_headers,
+        handle_download,
+    )
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("panel_downloader")
@@ -61,6 +68,7 @@ def application(environ, start_response):
             cache_files, cache_bytes = _cache_stats(config)
             body = (
                 '{"status":"ok","source":"drime"'
+                f',"panel_version":{PANEL_CODE_VERSION}'
                 f',"cache_files":{cache_files},"cache_bytes":{cache_bytes}}}'
             )
         else:

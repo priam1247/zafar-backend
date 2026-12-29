@@ -1022,3 +1022,92 @@ def test_cache_disabled_when_max_bytes_is_zero(tmp_path, monkeypatch):
     assert body_of(handle_download(query_for("f1"), {}, None, "drime", "f1", cfg)) == b"DATA"
     assert calls == [1]
     assert list(tmp_path.iterdir()) == []
+
+
+# --- claim retries: a sleeping backend must not fail the download -----------
+
+
+class _ClaimReply:
+    """urlopen context-manager stand-in for the claim call."""
+
+    def __init__(self, status=200, retry_after=""):
+        self.status = status
+        self.headers = {"Retry-After": retry_after} if retry_after else {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _stub_claim_urlopen(monkeypatch, outcomes, delays=(0.0, 0.0)):
+    """Route service.claim's urlopen through `outcomes`; return the call log.
+
+    Outcomes are consumed in order: an exception instance is raised, anything
+    else is returned as the response. Delays default to zero so retries do
+    not slow the suite; pass more delays to assert the attempt count.
+    """
+    import panel_downloader.service as svc
+
+    monkeypatch.setattr(svc, "CLAIM_RETRY_DELAYS", delays)
+    remaining = list(outcomes)
+    calls = []
+
+    def fake_urlopen(request, timeout=None):
+        calls.append(request)
+        outcome = remaining.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    return svc, calls
+
+
+def _http_error(status):
+    return urllib.error.HTTPError(
+        "https://api.example.test/drive/claim/ticket-1", status, "err", {}, None
+    )
+
+
+def test_claim_retries_after_a_network_error_then_succeeds(monkeypatch):
+    svc, calls = _stub_claim_urlopen(
+        monkeypatch, [urllib.error.URLError("connection refused"), _ClaimReply(200)]
+    )
+    assert svc.claim("https://api.example.test", "ticket-1") == (200, "")
+    assert len(calls) == 2
+
+
+def test_claim_retries_after_a_backend_503_then_succeeds(monkeypatch):
+    svc, calls = _stub_claim_urlopen(monkeypatch, [_http_error(503), _ClaimReply(200)])
+    assert svc.claim("https://api.example.test", "ticket-1") == (200, "")
+    assert len(calls) == 2
+
+
+def test_claim_retries_after_a_504_response_then_succeeds(monkeypatch):
+    svc, calls = _stub_claim_urlopen(monkeypatch, [_ClaimReply(504), _ClaimReply(200)])
+    assert svc.claim("https://api.example.test", "ticket-1") == (200, "")
+    assert len(calls) == 2
+
+
+def test_claim_never_retries_a_definitive_403(monkeypatch):
+    svc, calls = _stub_claim_urlopen(monkeypatch, [_http_error(403)])
+    assert svc.claim("https://api.example.test", "ticket-1") == (403, "")
+    assert len(calls) == 1
+
+
+def test_claim_passes_a_429_and_its_retry_after_through_without_retrying(monkeypatch):
+    svc, calls = _stub_claim_urlopen(monkeypatch, [_ClaimReply(429, "7200")])
+    assert svc.claim("https://api.example.test", "ticket-1") == (429, "7200")
+    assert len(calls) == 1
+
+
+def test_claim_gives_up_after_the_configured_attempts(monkeypatch):
+    svc, calls = _stub_claim_urlopen(
+        monkeypatch,
+        [urllib.error.URLError("down"), urllib.error.URLError("down"),
+         urllib.error.URLError("down")],
+    )
+    assert svc.claim("https://api.example.test", "ticket-1") == (502, "")
+    assert len(calls) == 3  # first attempt + the two patched-in retries

@@ -46,6 +46,15 @@ logger = logging.getLogger("panel_downloader")
 DEFAULT_DRIME_API = "https://app.drime.cloud/api/v1"
 CHUNK = 64 * 1024
 CLAIM_TIMEOUT = 10.0
+# Bump on every panel code change: /healthz reports it, which is the only way
+# to confirm from a browser that a manual upload actually landed.
+PANEL_CODE_VERSION = 2
+# Pauses before claim retries (total attempts = 1 + len(...)). The backend
+# sleeps on its free tier, so the first claim after a wake-up often fails
+# while it boots; the claim is idempotent, so repeating it is safe.
+# Definitive answers (403, 429) are never retried -- see claim().
+CLAIM_RETRY_DELAYS = (2.0, 4.0, 8.0, 16.0)
+_CLAIM_RETRYABLE_STATUSES = (502, 503, 504)
 UPSTREAM_TIMEOUT = 60.0
 MAX_FILE_ID = 256
 DEFAULT_CACHE_MAX_BYTES = 2_000_000_000  # ~2 GB of the panel's 20 GB disk
@@ -318,34 +327,59 @@ def claim(claim_url: str, ticket: str, timeout: float = CLAIM_TIMEOUT) -> tuple[
 
     200 proceed · 429 allowance gone (pass Retry-After through) · 403 rejected ·
     503 no CLAIM_URL configured · 502 could not reach the API.
+
+    Transient failures -- a network error, or the backend platform answering
+    502/503/504 while the API wakes from sleep -- are retried with backoff
+    (CLAIM_RETRY_DELAYS). The claim is idempotent, so repeating it cannot
+    double-charge; definitive answers (403, 429) are never retried.
     """
     if not claim_url:
         logger.error("CLAIM_URL is not set; refusing to serve uncharged bytes")
         return 503, ""
-    request = urllib.request.Request(
-        f"{claim_url.rstrip('/')}/drive/claim/{urllib.parse.quote(ticket, safe='')}",
-        data=b"",
-        method="POST",
-        headers={"Accept": "application/json"},
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            status = response.status
-            retry_after = response.headers.get("Retry-After", "")
-    except urllib.error.HTTPError as exc:
-        status = exc.code
-        retry_after = (exc.headers or {}).get("Retry-After", "")
-    except (urllib.error.URLError, OSError, ValueError):
-        logger.exception("claim request failed")
-        return 502, ""
+    url = f"{claim_url.rstrip('/')}/drive/claim/{urllib.parse.quote(ticket, safe='')}"
+    attempts = 1 + len(CLAIM_RETRY_DELAYS)
+    for attempt in range(attempts):
+        request = urllib.request.Request(
+            url, data=b"", method="POST", headers={"Accept": "application/json"}
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                status = response.status
+                retry_after = response.headers.get("Retry-After", "")
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            retry_after = (exc.headers or {}).get("Retry-After", "")
+        except (urllib.error.URLError, OSError):
+            if attempt + 1 < attempts:
+                logger.warning(
+                    "claim request failed (attempt %s of %s); retrying",
+                    attempt + 1, attempts,
+                )
+                time.sleep(CLAIM_RETRY_DELAYS[attempt])
+                continue
+            logger.exception("claim request failed")
+            return 502, ""
+        except ValueError:
+            # A malformed CLAIM_URL (no scheme, say) fails identically on
+            # every retry; report it now instead of stalling the download.
+            logger.exception("claim request failed")
+            return 502, ""
 
-    if status in (200, 204):
-        return 200, ""
-    if status == 429:
-        return 429, retry_after or "3600"
-    if status == 403:
-        return 403, ""
-    logger.error("claim returned %s", status)
+        if status in (200, 204):
+            return 200, ""
+        if status == 429:
+            return 429, retry_after or "3600"
+        if status == 403:
+            return 403, ""
+        if status in _CLAIM_RETRYABLE_STATUSES and attempt + 1 < attempts:
+            logger.warning(
+                "claim returned %s (attempt %s of %s); retrying",
+                status, attempt + 1, attempts,
+            )
+            time.sleep(CLAIM_RETRY_DELAYS[attempt])
+            continue
+        logger.error("claim returned %s", status)
+        return 502, ""
     return 502, ""
 
 
