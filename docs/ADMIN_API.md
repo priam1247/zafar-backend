@@ -83,7 +83,12 @@ daily buckets, top downloaded files, and logged zero-result searches.
   (500/day): at the ceiling the batch stops and the response reports
   `sent`/`failed`/`deferred` counts instead of failing silently. There is no
   per-user send tracking, so re-sending after a partial run re-mails users
-  who already received it.
+  who already received it. Optional `image_id` (from
+  `POST /admin/broadcast-image`, an owner-uploaded PNG/JPEG/GIF/WebP of at
+  most 1 MB, previewed at `GET /admin/broadcast-image/{id}`) embeds that
+  image inline in the mail. Optional `file_id` appends a
+  "New in the library: <name> (<section>)" line and embeds the file's
+  first-page thumbnail when it is a PDF and no uploaded image was given.
 - **Maintenance flag closes the API, not just the site.** `PATCH
   /admin/settings {"maintenance": true}` makes every student request answer
   `503` with `{"detail": "...maintenance...", "maintenance": true}`,

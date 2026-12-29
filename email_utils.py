@@ -3,6 +3,8 @@ import smtplib
 import ssl
 from datetime import datetime, timezone
 from email.mime.text import MIMEText
+from email.message import EmailMessage
+from html import escape as html_escape
 from email.utils import formataddr
 
 from sqlalchemy import text
@@ -86,8 +88,52 @@ def _send(email: str, subject: str, body: str) -> None:
         raise EmailDeliveryError("SMTP delivery failed") from exc
 
 
+
+def _broadcast_message(email: str, subject: str, body: str, image) -> EmailMessage:
+    """One recipient's announcement mail.
+
+    Without an image this is the plain-text message existing sends use. With
+    one, the text version stays as the fallback part and an HTML version
+    (escaped body paragraphs) shows the image inline at the top.
+    """
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = formataddr((FROM_DISPLAY_NAME, settings.smtp_user))
+    msg["To"] = email
+    if image is None:
+        msg.set_content(body)
+        return msg
+    data, filename, content_type = image
+    maintype, _, subtype = content_type.partition("/")
+    msg.set_content(body)
+    paragraphs = "".join(
+        f"<p>{html_escape(part).replace(chr(10), '<br>')}</p>"
+        for part in body.split("\n\n")
+        if part.strip()
+    )
+    html_body = (
+        '<html><body><p><img src="cid:announcement-image" '
+        'alt="Announcement image" '
+        'style="max-width:600px;width:100%;height:auto;"></p>'
+        f"{paragraphs}</body></html>"
+    )
+    msg.add_related(
+        data,
+        maintype=maintype or "image",
+        subtype=subtype or "png",
+        filename=filename,
+        cid="announcement-image",
+    )
+    msg.add_alternative(html_body, subtype="html")
+    return msg
+
+
 def send_broadcast(
-    db: Session, recipients: list[str], subject: str, body: str
+    db: Session,
+    recipients: list[str],
+    subject: str,
+    body: str,
+    image: tuple[bytes, str, str] | None = None,
 ) -> tuple[int, int, int]:
     """Send one announcement to many recipients over a single SMTP session.
 
@@ -113,10 +159,7 @@ def send_broadcast(
             if reserve_daily_email_send(db) < 0:
                 deferred = len(recipients) - index
                 break
-            msg = MIMEText(body)
-            msg["Subject"] = subject
-            msg["From"] = formataddr((FROM_DISPLAY_NAME, settings.smtp_user))
-            msg["To"] = email
+            msg = _broadcast_message(email, subject, body, image)
             try:
                 if server is None:
                     server = _smtp_connection()

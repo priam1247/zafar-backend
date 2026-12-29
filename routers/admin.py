@@ -1,6 +1,7 @@
 """Admin API: database-backed views and audited mutations only."""
 from __future__ import annotations
 
+import base64
 import csv
 import hashlib
 import hmac
@@ -12,7 +13,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Query, Request, Response, status
+from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile, status
 from pydantic import BaseModel, Field, StrictInt, field_validator
 from sqlalchemy import func, or_, text
 from sqlalchemy.orm import Session
@@ -28,13 +29,15 @@ from models import (
     AdminRequest,
     AdminSiteSettings,
     ApiErrorEvent,
+    BroadcastImage,
     DownloadLog,
     SearchLog,
     User,
 )
 from routers.auth import _hash_code, _new_code
-from routers.drive import SECTION_FOLDERS, _list_section_files, library_index
+from routers.drive import SECTION_FOLDERS, _list_section_files, _resolve_thumbnail_file, library_index
 from site_settings import LIMIT_KEYS, effective_limits, get_admin_settings
+from thumbnails import ThumbnailError, get_thumbnail
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 logger = logging.getLogger(__name__)
@@ -193,6 +196,8 @@ class SettingsBody(BaseModel):
 class BroadcastBody(BaseModel):
     subject: str = Field(min_length=1, max_length=150)
     body: str = Field(min_length=1, max_length=10000)
+    image_id: int | None = Field(default=None, ge=1)
+    file_id: str | None = Field(default=None, max_length=256)
 
     @field_validator("subject")
     @classmethod
@@ -209,6 +214,14 @@ class BroadcastBody(BaseModel):
         if not cleaned:
             raise ValueError("body must not be empty")
         return cleaned
+
+    @field_validator("file_id")
+    @classmethod
+    def clean_file_id(cls, value):
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
 
 
 @router.get("/whoami")
@@ -685,6 +698,95 @@ def update_settings(
     return read_settings(actor, db)
 
 
+
+_BROADCAST_IMAGE_MAX_BYTES = 1_000_000
+_BROADCAST_IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
+
+
+def _image_signature_ok(content_type: str, data: bytes) -> bool:
+    if content_type == "image/png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+    if content_type == "image/jpeg":
+        return data.startswith(b"\xff\xd8\xff")
+    if content_type == "image/gif":
+        return data.startswith((b"GIF87a", b"GIF89a"))
+    if content_type == "image/webp":
+        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    return False
+
+
+@router.post("/broadcast-image")
+async def upload_broadcast_image(
+    file: UploadFile = File(...),
+    actor: User = Depends(admin_access("owner")),
+    db: Session = Depends(database.get_db),
+):
+    """Store an owner-uploaded announcement image (PNG/JPEG/GIF/WebP, <= 1 MB)."""
+    data = await file.read(_BROADCAST_IMAGE_MAX_BYTES + 1)
+    if len(data) > _BROADCAST_IMAGE_MAX_BYTES:
+        raise APIError(413, "Image must be at most 1 MB", "image_too_large")
+    content_type = (file.content_type or "").lower()
+    if (
+        not data
+        or content_type not in _BROADCAST_IMAGE_TYPES
+        or not _image_signature_ok(content_type, data)
+    ):
+        raise APIError(
+            422,
+            "Upload a PNG, JPEG, GIF or WebP image",
+            "invalid_image",
+        )
+    filename = (
+        (file.filename or "image").replace("\\", "/").rstrip("/").split("/")[-1]
+        or "image"
+    )[:255]
+    row = BroadcastImage(
+        filename=filename,
+        content_type=content_type,
+        size_bytes=len(data),
+        data_b64=base64.b64encode(data).decode("ascii"),
+        uploaded_by=actor.id,
+    )
+    db.add(row)
+    db.flush()
+    _audit(
+        db,
+        actor,
+        "broadcast_image.upload",
+        str(row.id),
+        {"filename": filename, "size_bytes": len(data), "content_type": content_type},
+    )
+    db.commit()
+    db.refresh(row)
+    return {
+        "id": row.id,
+        "filename": row.filename,
+        "content_type": row.content_type,
+        "size_bytes": row.size_bytes,
+    }
+
+
+@router.get("/broadcast-image/{image_id}")
+def get_broadcast_image(
+    image_id: int,
+    actor: User = Depends(admin_access("owner")),
+    db: Session = Depends(database.get_db),
+):
+    """Preview an uploaded announcement image in the owner page."""
+    del actor
+    row = db.query(BroadcastImage).filter_by(id=image_id).first()
+    if row is None:
+        raise APIError(404, "Image not found", "broadcast_image_missing")
+    return Response(
+        content=base64.b64decode(row.data_b64),
+        media_type=row.content_type,
+        headers={
+            "Content-Disposition": f'inline; filename="{row.filename}"',
+            "Cache-Control": "private, max-age=3600",
+        },
+    )
+
+
 @router.post("/email-broadcast")
 def broadcast_email(
     payload: BroadcastBody,
@@ -709,8 +811,31 @@ def broadcast_email(
         .order_by(User.id)
         .all()
     ]
+    image = None
+    if payload.image_id is not None:
+        row = db.query(BroadcastImage).filter_by(id=payload.image_id).first()
+        if row is None:
+            raise APIError(404, "Uploaded image not found", "broadcast_image_missing")
+        image = (base64.b64decode(row.data_b64), row.filename, row.content_type)
+    body = payload.body
+    if payload.file_id:
+        meta, section = _resolve_thumbnail_file(payload.file_id, None)
+        if meta is None:
+            raise APIError(404, "File not found in the library", "broadcast_file_missing")
+        label = (section or "library").replace("-", " ").title()
+        body = f"{body}\n\nNew in the library: {meta.get('name') or 'New file'} ({label})"
+        if image is None and meta.get("mimeType") == "application/pdf":
+            try:
+                jpeg, _etag = get_thumbnail(payload.file_id, meta)
+                image = (jpeg, "cover.jpg", "image/jpeg")
+            except ThumbnailError:
+                logger.warning(
+                    "Announcement thumbnail unavailable for file %s",
+                    payload.file_id,
+                    exc_info=True,
+                )
     sent, failed, deferred = send_broadcast(
-        db, recipients, payload.subject, payload.body
+        db, recipients, payload.subject, body, image
     )
     _audit(
         db,
@@ -719,6 +844,8 @@ def broadcast_email(
         "broadcast",
         {
             "subject": payload.subject,
+            "image_id": payload.image_id,
+            "file_id": payload.file_id,
             "recipients": len(recipients),
             "sent": sent,
             "failed": failed,
