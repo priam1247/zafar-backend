@@ -195,11 +195,18 @@ async function claimTicket(env, ticket) {
   } catch (error) {
     // Browsers open several speculative connections and abandon most of them, so
     // an aborted claim is routine, not an outage. Only real failures are logged.
+    // A distinct code (claim_unreachable) separates "the Worker could not reach
+    // CLAIM_URL at all" (wrong value, bad scheme, backend asleep) from "the
+    // backend answered with an error" (download_failed below) -- identical to
+    // students, so the code carries the difference.
     const name = error instanceof Error ? error.name : "";
     if (name !== "AbortError") {
-      console.error("claim request failed", name || "unknown error");
+      const message = error instanceof Error
+        ? error.message.split(ticket).join("[ticket]").slice(0, 200)
+        : name;
+      console.error("claim request failed", name || "unknown error", message);
     }
-    return errorResponse("The download could not be started. Please try again.", 502, "download_failed");
+    return errorResponse("The download could not be started. Please try again.", 502, "claim_unreachable");
   }
 
   if (response.status === 429) {
