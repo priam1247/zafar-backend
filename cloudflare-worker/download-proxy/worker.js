@@ -189,10 +189,18 @@ async function claimTicket(env, ticket) {
 
   // One claim per ticket per isolate lifetime. After this, only the backend
   // decides -- and it is idempotent, so even a lost cache entry is harmless.
-  const cacheKey = `claim:${ticket}`;
+  // The Cache API key must be an absolute URL string in Workers (a bare
+  // "claim:..." key throws), and any cache failure must degrade to asking
+  // the backend -- never break the download.
+  const cacheKey = `https://claim-cache.internal/claim/${encodeURIComponent(ticket)}`;
   const cache = globalThis.caches?.default;
   if (cache) {
-    const seen = await cache.match(cacheKey);
+    let seen = null;
+    try {
+      seen = await cache.match(cacheKey);
+    } catch {
+      seen = null;
+    }
     if (seen) return null;
   }
 
@@ -239,7 +247,11 @@ async function claimTicket(env, ticket) {
   }
 
   if (cache) {
-    await cache.put(cacheKey, new Response("1", { headers: { "Cache-Control": "max-age=2592000" } }));
+    try {
+      await cache.put(cacheKey, new Response("1", { headers: { "Cache-Control": "max-age=2592000" } }));
+    } catch {
+      // Optimisation only; the backend claim already succeeded.
+    }
   }
   return null;
 }
