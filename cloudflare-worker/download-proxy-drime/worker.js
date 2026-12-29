@@ -186,23 +186,39 @@ async function claimTicket(env, ticket) {
     if (seen) return null;
   }
 
-  let response;
-  try {
-    response = await fetch(`${env.CLAIM_URL.replace(/\/$/, "")}/drive/claim/${encodeURIComponent(ticket)}`, {
-      method: "POST",
-      headers: { Accept: "application/json" },
-    });
-  } catch (error) {
+  // One retry on network errors and 502/503/504: the backend may be waking
+  // from sleep (Koyeb free tier) and the first claim fetch pays for that.
+  // The claim is idempotent, so a retry can never double-charge.
+  const claimUrl = `${env.CLAIM_URL.replace(/\/$/, "")}/drive/claim/${encodeURIComponent(ticket)}`;
+  let response = null;
+  let lastError = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      response = await fetch(claimUrl, {
+        method: "POST",
+        headers: { Accept: "application/json" },
+      });
+      lastError = null;
+    } catch (error) {
+      response = null;
+      lastError = error;
+    }
+    const retryable = lastError !== null
+      || response.status === 502 || response.status === 503 || response.status === 504;
+    if (!retryable || attempt === 1) break;
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+  }
+  if (lastError) {
     // Browsers open several speculative connections and abandon most of them, so
     // an aborted claim is routine, not an outage. Only real failures are logged.
     // A distinct code (claim_unreachable) separates "the Worker could not reach
     // CLAIM_URL at all" (wrong value, bad scheme, backend asleep) from "the
     // backend answered with an error" (download_failed below) -- identical to
     // students, so the code carries the difference.
-    const name = error instanceof Error ? error.name : "";
+    const name = lastError instanceof Error ? lastError.name : "";
     if (name !== "AbortError") {
-      const message = error instanceof Error
-        ? error.message.split(ticket).join("[ticket]").slice(0, 200)
+      const message = lastError instanceof Error
+        ? lastError.message.split(ticket).join("[ticket]").slice(0, 200)
         : name;
       console.error("claim request failed", name || "unknown error", message);
     }
@@ -232,6 +248,12 @@ async function claimTicket(env, ticket) {
       return errorResponse("This download link is no longer valid", 403, "link_invalid");
     }
     console.error(`claim returned ${response.status}`);
+    if (response.status === 404) {
+      // The claim route itself was not found: CLAIM_URL almost certainly
+      // points at the wrong host (or carries a path suffix). Name it so the
+      // owner fixes the variable instead of debugging the backend.
+      return errorResponse("The download could not be started. Please try again.", 502, "claim_not_found");
+    }
     return errorResponse("The download could not be started. Please try again.", 502, "download_failed");
   }
 
