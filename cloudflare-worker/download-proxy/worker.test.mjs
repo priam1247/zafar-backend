@@ -14,6 +14,7 @@ const env = {
   DL_SECRET: "unit-test-signing-secret",
   CLAIM_URL: "https://api.example.test",
   CLAIM_RETRY_DELAYS: "0,0,0,0",
+  PANEL_BASE_URL: "https://panel.example.test",
 };
 
 /** Stub fetch: the claim always succeeds, everything else is `upstream`. */
@@ -82,20 +83,81 @@ test("HTML Drive interstitial returns an uncached 502", async () => {
   }
 });
 
-test("Drime paths are not served here - Drime belongs to the panel downloader", async () => {
+test("Drime paths proxy to the panel with path, signed query and Range intact", async () => {
   const originalFetch = globalThis.fetch;
-  let upstreamCalled = false;
-  globalThis.fetch = stubFetch(async () => {
-    upstreamCalled = true;
-    return new Response("should not happen", { status: 200 });
-  });
+  const seen = [];
+  globalThis.fetch = async (url, options) => {
+    seen.push({ url: String(url), options });
+    return new Response("%PDF-panel-bytes", {
+      status: 206,
+      headers: {
+        "Content-Range": "bytes 0-15/100",
+        "Content-Type": "application/pdf",
+        "Access-Control-Allow-Origin": testOrigin,
+      },
+    });
+  };
   try {
     const response = await worker.fetch(
-      await signedRequest("drime"),
-      { ...env, DRIME_API_KEY: "private-test-api-key" }
+      new Request(
+        "https://worker.example.test/dl/drime/abc123XYZ?exp=9999999999&sig=deadbeef&name=paper.pdf&ticket=tok123",
+        { headers: { Range: "bytes=0-15", Origin: testOrigin } }
+      ),
+      env
     );
-    assert.equal(response.status, 404);
-    assert.equal(upstreamCalled, false);
+    assert.equal(response.status, 206);
+    assert.equal(response.headers.get("Content-Range"), "bytes 0-15/100");
+    assert.equal(await response.text(), "%PDF-panel-bytes");
+    assert.equal(seen.length, 1);
+    assert.equal(
+      seen[0].url,
+      "https://panel.example.test/dl/drime/abc123XYZ?exp=9999999999&sig=deadbeef&name=paper.pdf&ticket=tok123"
+    );
+    assert.equal(seen[0].options.headers.get("Range"), "bytes=0-15");
+    assert.equal(seen[0].options.headers.get("Origin"), testOrigin);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("the Drime proxy never claims at the backend - the panel claims", async () => {
+  const originalFetch = globalThis.fetch;
+  let claimCalls = 0;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("/drive/claim/")) claimCalls += 1;
+    return new Response("%PDF-panel-bytes", { status: 200 });
+  };
+  try {
+    const response = await worker.fetch(
+      new Request("https://worker.example.test/dl/drime/abc123XYZ?exp=9999999999&sig=deadbeef&ticket=tok123"),
+      env
+    );
+    assert.equal(response.status, 200);
+    assert.equal(claimCalls, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Drime proxy without PANEL_BASE_URL is a coded 503, not a crash", async () => {
+  const response = await worker.fetch(
+    new Request("https://worker.example.test/dl/drime/abc123XYZ?exp=1&sig=x&ticket=y"),
+    { ...env, PANEL_BASE_URL: "" }
+  );
+  assert.equal(response.status, 503);
+  assert.match(await response.text(), /panel_unconfigured/);
+});
+
+test("an unreachable panel is a coded 502 panel_unreachable", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => { throw new TypeError("fetch failed"); };
+  try {
+    const response = await worker.fetch(
+      new Request("https://worker.example.test/dl/drime/abc123XYZ?exp=1&sig=x&ticket=y"),
+      env
+    );
+    assert.equal(response.status, 502);
+    assert.match(await response.text(), /panel_unreachable/);
   } finally {
     globalThis.fetch = originalFetch;
   }

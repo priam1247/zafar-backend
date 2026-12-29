@@ -107,19 +107,20 @@ The Koyeb service `zafar-backend` runs on the Free plan in Frankfurt at
 The frontend calls this Koyeb origin directly (`NEXT_PUBLIC_API_URL` in the
 Next.js build), so there is no API proxy to redeploy: the `api-proxy` Worker was
 deleted because production never routed through it and it hard-coded an origin
-that would silently go stale. The only Worker in this repo is
+that would silently go stale. The active download Worker is
 `cloudflare-worker/download-proxy/`, which serves file bytes and is configured
-with `DOWNLOAD_PROXY_BASE_URL` / `DOWNLOAD_SIGNING_SECRET`.
-The split is strict: the Google Worker serves `/dl/google/...` only, and
-Drime files only ever go to a Drime host. Two hosts implement the same
-signed contract: the Drime Worker
-(`cloudflare-worker/download-proxy-drime/`, recommended -- no panel CPU
-cost) or the panel downloader. Point `DRIME_PROXY_BASE_URL` at either
-host's base URL (e.g. `https://study.xsystemsdomains.xyz` for the panel)
-and Drime links go there while Google links keep using the Worker via
-`DOWNLOAD_PROXY_BASE_URL`. Without `DRIME_PROXY_BASE_URL`, minting a
-Drime link fails loudly (503 `drime_proxy_unconfigured`) instead of
-silently pointing at the wrong host. The signing secret must match
+with `DOWNLOAD_PROXY_BASE_URL` / `DOWNLOAD_SIGNING_SECRET` (plus
+`PANEL_BASE_URL`, the panel origin, below).
+The Worker serves `/dl/google/...` itself and proxies `/dl/drime/...`
+unchanged to the panel downloader (`https://study.xsystemsdomains.xyz`),
+which fetches Drime via its own API client, verifies the signature, spends
+the allowance (with claim backoff) and caches to disk. Point both
+`DRIME_PROXY_BASE_URL` and `DOWNLOAD_PROXY_BASE_URL` at the SAME Worker
+base URL, so there is exactly one download host to deploy. (The standalone
+Drime Worker in `cloudflare-worker/download-proxy-drime/` is retired --
+nothing needs to point at it any more.) Without `DRIME_PROXY_BASE_URL`,
+minting a Drime link fails loudly (503 `drime_proxy_unconfigured`) instead
+of silently pointing at the wrong host. The signing secret must match
 everywhere:
 `DOWNLOAD_SIGNING_SECRET` here, `DL_SECRET` on the Worker, and
 `STREAM_DL_SECRET` in the panel `.env`.
