@@ -1,0 +1,328 @@
+/**
+ * Study Malawi signed download proxy for Drime Cloud files ONLY.
+ *
+ * This is the Drime twin of ../download-proxy (Google Drive). The split is
+ * strict: Google bytes come from that Worker, Drime bytes come from here,
+ * and the panel downloader is an alternative Drime host implementing the
+ * same signed-URL contract. /dl/google/... deliberately 404s here.
+ *
+ * Required Worker variables:
+ *   DL_SECRET       Same secret used by the backend to sign download URLs.
+ *   DRIME_API_KEY   Drime API key for fetching file bytes.
+ *   CLAIM_URL       Backend base URL; allowances are spent via
+ *                   POST {CLAIM_URL}/drive/claim/{ticket} after Drime has
+ *                   answered with real bytes and before any byte is sent.
+ *   ALLOWED_ORIGINS Exact HTTPS origins; production uses only
+ *                   https://studymw.netlibrary.dpdns.org.
+ *
+ * Never configure cacheEverything/cacheTtl for these signed downloads:
+ * links are individually signed and short-lived.
+ */
+const FILE_ID_PATTERN = /^[A-Za-z0-9_-]{1,256}$/;
+const BASE64URL_PATTERN = /^[A-Za-z0-9_-]+$/;
+const ALLOWED_METHODS = "GET, OPTIONS";
+const ALLOWED_HEADERS = "Range";
+const EXPOSED_HEADERS = "Accept-Ranges, Content-Range, Content-Length";
+
+function noStoreHeaders(extra = {}) {
+  const headers = new Headers(extra);
+  headers.set("Cache-Control", "no-store, private");
+  headers.set("CDN-Cache-Control", "no-store");
+  headers.set("Cloudflare-CDN-Cache-Control", "no-store");
+  headers.set("X-Content-Type-Options", "nosniff");
+  headers.set("X-Frame-Options", "DENY");
+  headers.set("Referrer-Policy", "no-referrer");
+  return headers;
+}
+
+function errorResponse(message, status, code) {
+  // Structured body so the SPA's extractErrorMessage (which reads `detail`)
+  // can surface the real reason instead of a generic fallback, and an
+  // X-Error-Code header so the client can branch on a stable machine code.
+  const safeCode = code || "error";
+  const body = JSON.stringify({ detail: message, code: safeCode });
+  const headers = noStoreHeaders();
+  headers.set("Content-Type", "application/json");
+  if (code) headers.set("X-Error-Code", code);
+  return new Response(body, { status, headers });
+}
+
+function allowedOrigins(env) {
+  return (env.ALLOWED_ORIGINS || "")
+    .split(",")
+    .map((value) => value.trim())
+    .filter((value) => {
+      if (!value) return false;
+      try {
+        const parsed = new URL(value);
+        return parsed.protocol === "https:" && parsed.origin === value;
+      } catch {
+        return false;
+      }
+    });
+}
+
+function addVaryOrigin(headers) {
+  const values = (headers.get("Vary") || "")
+    .split(",")
+    .map((value) => value.trim())
+    .filter(Boolean);
+  if (!values.some((value) => value.toLowerCase() === "origin")) values.push("Origin");
+  headers.set("Vary", values.join(", "));
+}
+
+function withCors(response, request, env) {
+  const headers = noStoreHeaders(response.headers);
+  addVaryOrigin(headers);
+
+  const origin = request.headers.get("Origin");
+  if (origin && allowedOrigins(env).includes(origin)) {
+    headers.set("Access-Control-Allow-Origin", origin);
+    headers.set("Access-Control-Allow-Methods", ALLOWED_METHODS);
+    headers.set("Access-Control-Allow-Headers", ALLOWED_HEADERS);
+    headers.set("Access-Control-Expose-Headers", EXPOSED_HEADERS);
+    headers.set("Access-Control-Max-Age", "86400");
+  }
+
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+function decodeBase64Url(value) {
+  if (!BASE64URL_PATTERN.test(value)) return null;
+  try {
+    let base64 = value.replace(/-/g, "+").replace(/_/g, "/");
+    while (base64.length % 4) base64 += "=";
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index++) {
+      bytes[index] = binary.charCodeAt(index);
+    }
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+async function verifySignature(secret, source, fileId, expiry, signature, ticket) {
+  const signatureBytes = decodeBase64Url(signature);
+  if (!secret || !signatureBytes || signatureBytes.byteLength !== 32) return false;
+
+  try {
+    const key = await crypto.subtle.importKey(
+      "raw",
+      new TextEncoder().encode(secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["verify"]
+    );
+    return await crypto.subtle.verify(
+      "HMAC",
+      key,
+      signatureBytes,
+      // The ticket is part of the signed message. It is what authorises the
+      // allowance claim, so leaving it out let anyone strip `&ticket=` from the
+      // URL and download without ever touching the quota.
+      new TextEncoder().encode(`${source}.${fileId}.${expiry}.${ticket}`)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function contentDispositionName(name, fileId) {
+  const source = (name || `${fileId}.pdf`).slice(0, 255);
+  const fallback = source
+    .replace(/[\r\n\0]/g, "")
+    .replace(/[^\w.\-()[\] ]/g, "_")
+    .slice(0, 180) || `${fileId}.pdf`;
+  const encoded = encodeURIComponent(source).replace(/[!'()*]/g, (character) =>
+    `%${character.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+  return `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`;
+}
+
+function isHtmlResponse(response) {
+  const contentType = response.headers.get("Content-Type") || "";
+  return contentType.split(";", 1)[0].trim().toLowerCase() === "text/html";
+}
+
+/**
+ * Spend the allowance for this ticket, exactly once.
+ *
+ * The proxy is the only party that knows a transfer actually started, so the
+ * claim lives here rather than in the browser: browsers open speculative
+ * connections and abandon most of them, so charging at ticket time billed
+ * students for downloads that never happened. It runs after the upstream
+ * fetch has produced real bytes and before any byte is sent to the client,
+ * so an upstream failure charges nothing. A repeated claim (resumed range,
+ * retry, second connection) is free -- the backend answers `charged: false`.
+ *
+ * Returns null when the claim is allowed, or an error Response to send instead.
+ */
+async function claimTicket(env, ticket) {
+  if (!env.CLAIM_URL) {
+    console.error("CLAIM_URL is not configured; cannot spend a download allowance");
+    return errorResponse("Download service unavailable", 503, "service_unavailable");
+  }
+
+  // One claim per ticket per isolate lifetime. After this, only the backend
+  // decides -- and it is idempotent, so even a lost cache entry is harmless.
+  const cacheKey = `claim:${ticket}`;
+  const cache = globalThis.caches?.default;
+  if (cache) {
+    const seen = await cache.match(cacheKey);
+    if (seen) return null;
+  }
+
+  let response;
+  try {
+    response = await fetch(`${env.CLAIM_URL.replace(/\/$/, "")}/drive/claim/${encodeURIComponent(ticket)}`, {
+      method: "POST",
+      headers: { Accept: "application/json" },
+    });
+  } catch (error) {
+    // Browsers open several speculative connections and abandon most of them, so
+    // an aborted claim is routine, not an outage. Only real failures are logged.
+    const name = error instanceof Error ? error.name : "";
+    if (name !== "AbortError") {
+      console.error("claim request failed", name || "unknown error");
+    }
+    return errorResponse("The download could not be started. Please try again.", 502, "download_failed");
+  }
+
+  if (response.status === 429) {
+    // Forward the backend's machine code (limit_reached) and Retry-After so the
+    // SPA can show "daily allowance reached" with a real wait, instead of a
+    // generic "too many requests". The backend sets X-Error-Code on its 429.
+    const headers = {
+      "Content-Type": "application/json",
+      "Retry-After": response.headers.get("Retry-After") || "3600",
+    };
+    const errorCode = response.headers.get("X-Error-Code");
+    if (errorCode) headers["X-Error-Code"] = errorCode;
+    return new Response(
+      JSON.stringify({ detail: "Daily download limit reached" }),
+      { status: 429, headers },
+    );
+  }
+  if (!response.ok) {
+    // 403 means the token was rejected: the ticket was tampered with or expired.
+    // That is a client problem, so answer 403 rather than pretending the service
+    // is broken with a 502.
+    if (response.status === 403) {
+      return errorResponse("This download link is no longer valid", 403, "link_invalid");
+    }
+    console.error(`claim returned ${response.status}`);
+    return errorResponse("The download could not be started. Please try again.", 502, "download_failed");
+  }
+
+  if (cache) {
+    await cache.put(cacheKey, new Response("1", { headers: { "Cache-Control": "max-age=2592000" } }));
+  }
+  return null;
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const match = url.pathname.match(/^\/dl\/(drime)\/([A-Za-z0-9_-]{1,256})$/);
+    if (!match) return withCors(errorResponse("Not found", 404, "not_found"), request, env);
+
+    if (request.method === "OPTIONS") {
+      return withCors(new Response(null, { status: 204 }), request, env);
+    }
+    if (request.method !== "GET") {
+      return withCors(errorResponse("Method not allowed", 405, "method_not_allowed"), request, env);
+    }
+
+    const source = match[1];
+    const fileId = match[2];
+    if (!FILE_ID_PATTERN.test(fileId)) {
+      return withCors(errorResponse("Invalid file id", 400, "invalid_file_id"), request, env);
+    }
+
+    const expiry = url.searchParams.get("exp") || "";
+    const signature = url.searchParams.get("sig") || "";
+    if (!/^\d{1,12}$/.test(expiry) || !signature) {
+      return withCors(errorResponse("Missing or invalid signature", 403, "invalid_signature"), request, env);
+    }
+    const expirySeconds = Number(expiry);
+    if (!Number.isSafeInteger(expirySeconds) || Date.now() / 1000 > expirySeconds) {
+      return withCors(errorResponse("Link expired — request a fresh one", 403, "link_expired"), request, env);
+    }
+    if (!env.DL_SECRET) {
+      console.error("Download proxy signing secret is not configured");
+      return withCors(errorResponse("Download service unavailable", 503, "service_unavailable"), request, env);
+    }
+    if (!env.DRIME_API_KEY) {
+      console.error("Drime download API key is not configured");
+      return withCors(errorResponse("Download service unavailable", 503, "service_unavailable"), request, env);
+    }
+    const ticket = url.searchParams.get("ticket") || "";
+    if (!ticket) {
+      return withCors(errorResponse("Missing download ticket", 403, "missing_ticket"), request, env);
+    }
+    if (!(await verifySignature(env.DL_SECRET, source, fileId, expiry, signature, ticket))) {
+      return withCors(errorResponse("Invalid signature", 403, "invalid_signature"), request, env);
+    }
+
+    // The claim runs only after the upstream has answered with real bytes
+    // (below). Claiming before the fetch charged the allowance even when the
+    // fetch then failed — upstream outage, HTML scan page, bad status — so a
+    // student paid for a download that never existed. Fetching first costs
+    // nothing: no body is sent to the client until the claim has passed.
+    const upstreamHeaders = new Headers();
+    upstreamHeaders.set("Authorization", `Bearer ${env.DRIME_API_KEY}`);
+    upstreamHeaders.set("Accept", "application/octet-stream, application/pdf, */*");
+    const range = request.headers.get("Range");
+    if (range) upstreamHeaders.set("Range", range);
+
+    const upstreamUrl = `https://app.drime.cloud/api/v1/file-entries/download/${fileId}`;
+    let upstreamResponse;
+    try {
+      upstreamResponse = await fetch(upstreamUrl, {
+        method: "GET",
+        headers: upstreamHeaders,
+        redirect: "follow",
+      });
+    } catch (error) {
+      // Do not include the upstream exception, API key, or identifiers in the response.
+      console.error(`${source} download fetch failed`, error instanceof Error ? error.name : "unknown error");
+      return withCors(errorResponse("The file could not be fetched. Please try again.", 502, "upstream_error"), request, env);
+    }
+
+    if (isHtmlResponse(upstreamResponse)) {
+      // An HTML body here is an error page, not a PDF. Passing it through is
+      // how a student ends up with a file that will not open.
+      return withCors(
+        errorResponse("The file could not be fetched. Please try again.", 502, "upstream_error"),
+        request,
+        env,
+      );
+    }
+    if (upstreamResponse.status !== 200 && upstreamResponse.status !== 206) {
+      return withCors(errorResponse("Upstream error fetching file", 502, "upstream_error"), request, env);
+    }
+
+    // Upstream has real bytes: now spend the allowance. A refused claim
+    // discards this response unread — no bytes reach the client uncharged.
+    const claimFailure = await claimTicket(env, ticket);
+    if (claimFailure) return withCors(claimFailure, request, env);
+
+    const headers = noStoreHeaders(upstreamResponse.headers);
+    headers.set("Content-Disposition", contentDispositionName(url.searchParams.get("name"), fileId));
+    headers.delete("Set-Cookie");
+
+    // Preserve 206 and the upstream Content-Range/Accept-Ranges headers so
+    // clients can resume interrupted downloads.
+    return withCors(new Response(upstreamResponse.body, {
+      status: upstreamResponse.status,
+      statusText: upstreamResponse.statusText,
+      headers,
+    }), request, env);
+  },
+};
