@@ -219,3 +219,34 @@ test("a throwing Cache API degrades to asking the backend, never a 500", async (
     else globalThis.caches = originalCaches;
   }
 });
+
+
+test("an unreachable claim endpoint is coded claim_unreachable, distinct from a backend error", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = stubFetch(
+    async () => new Response("%PDF-bytes", { status: 200 }),
+    () => { throw new TypeError("fetch failed"); }
+  );
+  try {
+    const response = await worker.fetch(await signedRequest(), env);
+    assert.equal(response.status, 502);
+    assert.match(await response.text(), /claim_unreachable/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("a backend 500 on claim stays download_failed", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = stubFetch(
+    async () => new Response("%PDF-bytes", { status: 200 }),
+    () => new Response("{}", { status: 500 })
+  );
+  try {
+    const response = await worker.fetch(await signedRequest(), env);
+    assert.equal(response.status, 502);
+    assert.match(await response.text(), /download_failed/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

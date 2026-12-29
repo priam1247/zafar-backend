@@ -353,3 +353,34 @@ test("a missing env binding degrades to a coded 503, never a thrown exception", 
   assert.equal(response.status, 503);
   assert.match(await response.text(), /service_unavailable/);
 });
+
+
+test("an unreachable claim endpoint is coded claim_unreachable, distinct from a backend error", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    if (String(url).includes("/drive/claim/")) throw new TypeError("fetch failed");
+    return new Response("%PDF-bytes", { status: 200 });
+  };
+  try {
+    const response = await worker.fetch(await signedRequest(), env);
+    assert.equal(response.status, 502);
+    assert.match(await response.text(), /claim_unreachable/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("a backend 500 on claim stays download_failed", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    if (String(url).includes("/drive/claim/")) return new Response("{}", { status: 500 });
+    return new Response("%PDF-bytes", { status: 200 });
+  };
+  try {
+    const response = await worker.fetch(await signedRequest(), env);
+    assert.equal(response.status, 502);
+    assert.match(await response.text(), /download_failed/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
