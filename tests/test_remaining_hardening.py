@@ -248,14 +248,19 @@ def test_user_out_does_not_expose_internal_username(client, verified_user_token)
     assert "username" not in response.json()
 
 
-def test_worker_rejects_html_without_caching_and_forwards_range():
+def test_worker_uses_authenticated_media_download_and_forwards_range():
     from pathlib import Path
 
     worker = Path("cloudflare-worker/download-proxy/worker.js").read_text()
-    assert 'function isHtmlResponse(response)' in worker
-    # L-20: a Google scan interstitial is a permanent per-file limit, and the
-    # message must say so instead of looking like a transient upstream outage.
-    assert 'too large for the public download path' in worker
+    # The library folder is restricted to the service account, so downloads go
+    # through the authenticated Drive media endpoint. The anonymous uc path
+    # only ever returned HTML pages there -- and was misreported as a size cap.
+    assert "googleapis.com/drive/v3/files/" in worker
+    assert "alt=media" in worker
+    assert "oauth2.googleapis.com/token" in worker
+    assert "GOOGLE_SERVICE_ACCOUNT_JSON" in worker
+    assert "drive.google.com/uc?export=download" not in worker
+    assert "file_too_large" not in worker
     assert 'request.headers.get("Range")' in worker
     assert 'upstreamHeaders.set("Range", range)' in worker
     assert "cacheEverything: true" not in worker

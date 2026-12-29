@@ -123,7 +123,7 @@ minting a Drime link fails loudly (503 `drime_proxy_unconfigured`) instead
 of silently pointing at the wrong host. The signing secret must match
 everywhere:
 `DOWNLOAD_SIGNING_SECRET` here, `DL_SECRET` on the Worker, and
-`STREAM_DL_SECRET` in the panel `.env`.
+`STREAM_DL_SECRET` in the panel `.env`. The Worker also needs `GOOGLE_SERVICE_ACCOUNT_JSON` (the same service-account JSON as Koyeb) because the library folder is restricted to the service account -- anonymous downloads only get HTML pages there.
 
 Koyeb's Free plan may sleep an idle service, so the first request after a quiet
 period can be slow. D1 itself adds no wake-up delay.

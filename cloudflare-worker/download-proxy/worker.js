@@ -9,7 +9,7 @@
  *                   https://studymw.netlibrary.dpdns.org.
  *
  * Never configure cacheEverything/cacheTtl for these signed downloads. Drive
- * can return an HTML virus-scan page instead of file bytes, and links are
+ * requires service-account auth (GOOGLE_SERVICE_ACCOUNT_JSON), and links are
  * individually signed and short-lived.
  */
 const FILE_ID_PATTERN = /^[A-Za-z0-9_-]{1,256}$/;
@@ -139,33 +139,65 @@ function contentDispositionName(name, fileId) {
   return `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`;
 }
 
-function isHtmlResponse(response) {
-  const contentType = response.headers.get("Content-Type") || "";
-  return contentType.split(";", 1)[0].trim().toLowerCase() === "text/html";
+function base64UrlEncode(bytes) {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-function extractDriveInterstitial(html) {
-  // Drive's large-file page embeds a hidden form whose action is the real
-  // download endpoint and whose fields carry a one-time `confirm` token. Mirror
-  // the browser: submit that form (GET) to start the bytes flowing instead of
-  // reporting the scan page as a failure.
-  const formMatch = html.match(/<form[^>]*action="([^"]*)"[^>]*>([\s\S]*?)<\/form>/i);
-  if (!formMatch) return null;
-  const inner = formMatch[2];
-  const params = {};
-  const inputRe = /<input[^>]*type=["']?hidden["']?[^>]*>/gi;
-  let input;
-  while ((input = inputRe.exec(inner))) {
-    const tag = input[0];
-    const nameMatch = tag.match(/name=["']?([^"'\s>]+)/i);
-    const valueMatch = tag.match(/value=["']?([^"'>]*)/i);
-    if (nameMatch && valueMatch) params[nameMatch[1]] = valueMatch[1];
+function pemToDer(pem) {
+  const base64 = pem.replace(/-----(BEGIN|END)[^-]+-----/g, "").replace(/\s+/g, "");
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+// The library folder is restricted to the service account, so downloads use
+// the Drive API media endpoint with a service-account access token (RS256
+// JWT exchanged at the token endpoint, cached until shortly before expiry).
+// The anonymous uc? endpoint only returns HTML pages for restricted files.
+let cachedServiceAccountToken = null;
+
+async function serviceAccountToken(env) {
+  if (cachedServiceAccountToken && cachedServiceAccountToken.expiresAtMs > Date.now() + 60000) {
+    return cachedServiceAccountToken.value;
   }
-  let action = formMatch[1] || "https://drive.usercontent.google.com/download";
-  if (!/^https?:\/\//i.test(action)) {
-    action = "https://drive.usercontent.google.com" + (action.startsWith("/") ? "" : "/") + action;
-  }
-  return { action, params };
+  const info = JSON.parse(env.GOOGLE_SERVICE_ACCOUNT_JSON);
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const unsigned = [
+    base64UrlEncode(new TextEncoder().encode(JSON.stringify({ alg: "RS256", typ: "JWT" }))),
+    base64UrlEncode(new TextEncoder().encode(JSON.stringify({
+      iss: info.client_email,
+      scope: "https://www.googleapis.com/auth/drive.readonly",
+      aud: "https://oauth2.googleapis.com/token",
+      exp: nowSeconds + 3600,
+      iat: nowSeconds,
+    }))),
+  ].join(".");
+  const key = await crypto.subtle.importKey(
+    "pkcs8", pemToDer(info.private_key),
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["sign"],
+  );
+  const signature = await crypto.subtle.sign(
+    "RSASSA-PKCS1-v1_5", key, new TextEncoder().encode(unsigned),
+  );
+  const assertion = `${unsigned}.${base64UrlEncode(new Uint8Array(signature))}`;
+  const tokenResponse = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+      assertion,
+    }).toString(),
+  });
+  if (!tokenResponse.ok) throw new Error(`token endpoint answered ${tokenResponse.status}`);
+  const body = await tokenResponse.json();
+  cachedServiceAccountToken = {
+    value: body.access_token,
+    expiresAtMs: Date.now() + (body.expires_in || 3600) * 1000,
+  };
+  return cachedServiceAccountToken.value;
 }
 
 /**
@@ -347,6 +379,10 @@ async function handleRequest(request, env) {
       console.error("Download proxy signing secret is not configured");
       return withCors(errorResponse("Download service unavailable", 503, "service_unavailable"), request, env);
     }
+    if (!env.GOOGLE_SERVICE_ACCOUNT_JSON) {
+      console.error("Google service account is not configured");
+      return withCors(errorResponse("Download service unavailable", 503, "service_unavailable"), request, env);
+    }
     const ticket = url.searchParams.get("ticket") || "";
     if (!ticket) {
       return withCors(errorResponse("Missing download ticket", 403, "missing_ticket"), request, env);
@@ -364,77 +400,19 @@ async function handleRequest(request, env) {
     const range = request.headers.get("Range");
     if (range) upstreamHeaders.set("Range", range);
 
-    const upstreamUrl = `https://drive.google.com/uc?export=download&id=${fileId}`;
     let upstreamResponse;
     try {
-      upstreamResponse = await fetch(upstreamUrl, {
-        method: "GET",
-        headers: upstreamHeaders,
-        redirect: "follow",
-      });
+      const accessToken = await serviceAccountToken(env);
+      upstreamHeaders.set("Authorization", `Bearer ${accessToken}`);
+      upstreamResponse = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`,
+        { method: "GET", headers: upstreamHeaders, redirect: "follow" },
+      );
     } catch (error) {
-      // Do not include the upstream exception, API key, or identifiers in the response.
       console.error(`${source} download fetch failed`, error instanceof Error ? error.name : "unknown error");
       return withCors(errorResponse("The file could not be fetched. Please try again.", 502, "upstream_error"), request, env);
     }
 
-    // Google Drive serves files via an anonymous endpoint. For files it cannot
-    // virus-scan in one pass (large books, unusual types) that endpoint returns
-    // an HTML "can't scan for viruses" page instead of bytes. Drive's own web UI
-    // follows a hidden form on that page (a one-time `confirm` token) to actually
-    // start the transfer; we do the same so large files download rather than
-    // 502ing permanently. This is the single biggest remaining cause of failed
-    // downloads, so handling it is what makes the daily quota a fairness signal
-    // instead of a coin-flip on file size.
-    if (source === "google" && isHtmlResponse(upstreamResponse)) {
-      const html = await upstreamResponse.text();
-      const follow = extractDriveInterstitial(html);
-      let followUrl;
-      let followParams;
-      if (follow) {
-        followUrl = follow.action;
-        followParams = follow.params;
-      } else {
-        // Older Drive layouts bypass the scan page with confirm=t on the same
-        // endpoint. Used only when no follow-able form is present.
-        followUrl = `https://drive.google.com/uc?export=download&id=${fileId}`;
-        followParams = { confirm: "t" };
-      }
-      const sep = followUrl.includes("?") ? "&" : "?";
-      try {
-        const confirmResponse = await fetch(
-          `${followUrl}${sep}${new URLSearchParams(followParams).toString()}`,
-          {
-            method: "GET",
-            headers: upstreamHeaders,
-            redirect: "follow",
-          },
-        );
-        if (!isHtmlResponse(confirmResponse)) {
-          upstreamResponse = confirmResponse;
-        }
-      } catch (error) {
-        console.error("Drive interstitial follow failed", error instanceof Error ? error.name : "unknown error");
-        // Keep the HTML response so the 502 below reports the real cause.
-      }
-    }
-
-    if (isHtmlResponse(upstreamResponse)) {
-      // Google serves its virus-scan interstitial as HTML for files it cannot
-      // scan in one pass (large books, unusual types). Reporting that as a
-      // generic 502 made a permanent, per-file limitation look like a transient
-      // outage. Say what it is, so a student gets "use another file" instead of
-      // retrying forever.
-      return withCors(
-        errorResponse(
-          "This file is too large for the public download path. Please report it so it can be served directly.",
-          502,
-          "file_too_large",
-        ),
-        request,
-        env,
-      );
-    }
     if (upstreamResponse.status !== 200 && upstreamResponse.status !== 206) {
       return withCors(errorResponse("Upstream error fetching file", 502, "upstream_error"), request, env);
     }
