@@ -13,6 +13,7 @@ const env = {
   ALLOWED_ORIGINS: testOrigin,
   DL_SECRET: "unit-test-signing-secret",
   CLAIM_URL: "https://api.example.test",
+  CLAIM_RETRY_DELAYS: "0,0,0,0",
 };
 
 /** Stub fetch: the claim always succeeds, everything else is `upstream`. */
@@ -357,14 +358,20 @@ test("a missing env binding degrades to a coded 503, never a thrown exception", 
 
 test("an unreachable claim endpoint is coded claim_unreachable, distinct from a backend error", async () => {
   const originalFetch = globalThis.fetch;
+  let claimAttempts = 0;
   globalThis.fetch = async (url, options) => {
-    if (String(url).includes("/drive/claim/")) throw new TypeError("fetch failed");
+    if (String(url).includes("/drive/claim/")) {
+      claimAttempts += 1;
+      throw new TypeError("fetch failed");
+    }
     return new Response("%PDF-bytes", { status: 200 });
   };
   try {
     const response = await worker.fetch(await signedRequest(), env);
     assert.equal(response.status, 502);
     assert.match(await response.text(), /claim_unreachable/);
+    // First attempt + the four configured backoff retries (delays zeroed in env).
+    assert.equal(claimAttempts, 5);
   } finally {
     globalThis.fetch = originalFetch;
   }
