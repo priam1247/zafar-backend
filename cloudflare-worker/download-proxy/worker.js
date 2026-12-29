@@ -1,11 +1,12 @@
 /**
- * Study Malawi signed download proxy for Google Drive and Drime Cloud.
+ * Study Malawi signed download proxy for Google Drive files ONLY.
+ * Drime-sourced bytes are served by the panel downloader; this Worker
+ * deliberately 404s /dl/drime/... so the two sources can never blur.
  *
  * Required Worker variables:
  *   DL_SECRET       Same secret used by the backend to sign download URLs.
  *   ALLOWED_ORIGINS Exact HTTPS origins; production uses only
  *                   https://studymw.netlibrary.dpdns.org.
- *   DRIME_API_KEY   Drime API key (only needed for Drime-sourced files).
  *
  * Never configure cacheEverything/cacheTtl for these signed downloads. Drive
  * can return an HTML virus-scan page instead of file bytes, and links are
@@ -246,7 +247,7 @@ async function claimTicket(env, ticket) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    const match = url.pathname.match(/^\/dl\/(google|drime)\/([A-Za-z0-9_-]{1,256})$/);
+    const match = url.pathname.match(/^\/dl\/(google)\/([A-Za-z0-9_-]{1,256})$/);
     if (!match) return withCors(errorResponse("Not found", 404, "not_found"), request, env);
 
     if (request.method === "OPTIONS") {
@@ -275,10 +276,6 @@ export default {
       console.error("Download proxy signing secret is not configured");
       return withCors(errorResponse("Download service unavailable", 503, "service_unavailable"), request, env);
     }
-    if (source === "drime" && !env.DRIME_API_KEY) {
-      console.error("Drime download API key is not configured");
-      return withCors(errorResponse("Download service unavailable", 503, "service_unavailable"), request, env);
-    }
     const ticket = url.searchParams.get("ticket") || "";
     if (!ticket) {
       return withCors(errorResponse("Missing download ticket", 403, "missing_ticket"), request, env);
@@ -293,16 +290,10 @@ export default {
     // student paid for a download that never existed. Fetching first costs
     // nothing: no body is sent to the client until the claim has passed.
     const upstreamHeaders = new Headers();
-    if (source === "drime") {
-      upstreamHeaders.set("Authorization", `Bearer ${env.DRIME_API_KEY}`);
-      upstreamHeaders.set("Accept", "application/octet-stream, application/pdf, */*");
-    }
     const range = request.headers.get("Range");
     if (range) upstreamHeaders.set("Range", range);
 
-    const upstreamUrl = source === "drime"
-      ? `https://app.drime.cloud/api/v1/file-entries/download/${fileId}`
-      : `https://drive.google.com/uc?export=download&id=${fileId}`;
+    const upstreamUrl = `https://drive.google.com/uc?export=download&id=${fileId}`;
     let upstreamResponse;
     try {
       upstreamResponse = await fetch(upstreamUrl, {

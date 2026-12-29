@@ -286,37 +286,94 @@ def _list_section_files(section: str, force_refresh: bool = False) -> list[dict]
 @router.get("/health")
 def drive_health(current_user: User = Depends(get_current_user)):
     """
-    Confirms the service account can actually reach the destination folder.
-    Requires login (like everything else) so this can't be used to probe
-    the Drive structure by an outsider.
+    Per-source library diagnosability: is Google Drive reachable, is Drime
+    reachable, and how much does each hold? Requires login (like everything
+    else) so this can't be used to probe the structure by an outsider.
+
+    The top-level fields keep describing Google Drive (existing consumers);
+    the "sources" breakdown is the part to read when a download fails --
+    one source being down no longer hides behind the other source's files
+    in the merged listing, and neither outage turns this endpoint into a
+    bare 502.
     """
     _require_root()
+    google = {
+        "connected": False,
+        "top_level_items_count": 0,
+        "folders_count": 0,
+        "sections_found": 0,
+        "sections_expected": len(SECTION_FOLDERS),
+        "missing_sections": list(SECTION_FOLDERS.values()),
+    }
     try:
         children = list_children(settings.drive_root_folder_id)
     except Exception:
         logger.exception("Drive listing failed")
-        raise APIError(status_code=502, detail="The library could not be reached.", code="drive_unreachable")
-    folders = sum(1 for child in children if child.get("mimeType") == "application/vnd.google-apps.folder")
-    # Name *which* expected sections are missing, not just how many folders exist.
-    # Changing DRIVE_ROOT_FOLDER_ID used to fail silently: a wrong or unshared root
-    # lists fine and then every section resolves to nothing, which looks like an
-    # empty library rather than a misconfiguration. Names only, never IDs.
-    present_names = {
-        str(child.get("name") or "").strip().casefold()
-        for child in children
-        if child.get("mimeType") == "application/vnd.google-apps.folder"
-    }
-    missing = [
-        folder_name for folder_name in SECTION_FOLDERS.values()
-        if folder_name.strip().casefold() not in present_names
-    ]
+    else:
+        folders = sum(1 for child in children if child.get("mimeType") == "application/vnd.google-apps.folder")
+        # Name *which* expected sections are missing, not just how many folders exist.
+        # Changing DRIVE_ROOT_FOLDER_ID used to fail silently: a wrong or unshared root
+        # lists fine and then every section resolves to nothing, which looks like an
+        # empty library rather than a misconfiguration. Names only, never IDs.
+        present_names = {
+            str(child.get("name") or "").strip().casefold()
+            for child in children
+            if child.get("mimeType") == "application/vnd.google-apps.folder"
+        }
+        missing = [
+            folder_name for folder_name in SECTION_FOLDERS.values()
+            if folder_name.strip().casefold() not in present_names
+        ]
+        google.update(
+            connected=True,
+            top_level_items_count=len(children),
+            folders_count=folders,
+            sections_found=len(SECTION_FOLDERS) - len(missing),
+            missing_sections=missing,
+        )
     return {
+        "connected": google["connected"],
+        "top_level_items_count": google["top_level_items_count"],
+        "folders_count": google["folders_count"],
+        "sections_found": google["sections_found"],
+        "sections_expected": google["sections_expected"],
+        "missing_sections": google["missing_sections"],
+        "sources": {"google": google, "drime": _drime_health()},
+    }
+
+
+def _drime_health() -> dict:
+    """Drime half of /drive/health: configured, reachable, files per section.
+
+    Root folder names are included on purpose: Drime sections are mapped by
+    folder name, so seeing the actual root names is how a mis-mapped or
+    messy Drime layout gets diagnosed. File ids/hashes are never included.
+    """
+    if not settings.drime_api_key:
+        return {"configured": False, "connected": None}
+    try:
+        root_entries = drime_service._list_children(str(settings.drime_root_folder_id))
+    except Exception as exc:  # noqa: BLE001 -- health must report, not raise
+        logger.warning("Drime health probe failed: %s", type(exc).__name__)
+        return {"configured": True, "connected": False, "error": type(exc).__name__}
+    folders = sorted(
+        {
+            str(entry.get("name") or "").strip()
+            for entry in root_entries
+            if drime_service._is_folder(entry) and str(entry.get("name") or "").strip()
+        }
+    )
+    counts: dict[str, int | None] = {}
+    for section in SECTION_FOLDERS:
+        try:
+            counts[section] = len(drime_service.list_section_files(section))
+        except Exception:  # noqa: BLE001 -- one bad section must not sink the probe
+            counts[section] = None
+    return {
+        "configured": True,
         "connected": True,
-        "top_level_items_count": len(children),
-        "folders_count": folders,
-        "sections_found": len(SECTION_FOLDERS) - len(missing),
-        "sections_expected": len(SECTION_FOLDERS),
-        "missing_sections": missing,
+        "root_folders": folders,
+        "counts_by_section": counts,
     }
 
 
@@ -379,6 +436,7 @@ def list_papers(
     response: Response,
     section: str = "papers",
     category: str | None = None,
+    source: str | None = Query(None, pattern="^(google|drime)$"),
     q: str | None = None,
     sort: str = Query("name-asc", pattern="^(name-asc|name-desc|size-desc|size-asc)$"),
     limit: int = Query(50, ge=1, le=200),
@@ -399,6 +457,7 @@ def list_papers(
     section. `limit`/`offset` support incremental pages; the default is 50.
     `X-Total-Count` reports the combined-source result count after filters and
     before pagination, for showing an accurate total while pages load lazily.
+    `?source=google|drime` restricts the listing to one library source.
     """
     # Account-keyed only: the deployment has no trustworthy client IP (uvicorn
     # does not trust X-Forwarded-For from Koyeb's mesh), so an "IP" bucket is one
@@ -420,6 +479,11 @@ def list_papers(
     if q:
         ql = q.strip().lower()
         files = [f for f in files if ql in f["name"].lower()]
+    if source:
+        # Split view by library source: google = Worker/Drive files,
+        # drime = panel/Drime files. Absent files carry no source tag and
+        # are Google by definition (drive_service never tags its entries).
+        files = [f for f in files if (f.get("source") or "google") == source]
 
     pdf_files = [f for f in files if f.get("mimeType") == "application/pdf"]
     # Sort *before* slicing: offset/limit is meaningless on an unordered list,

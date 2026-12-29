@@ -110,11 +110,14 @@ deleted because production never routed through it and it hard-coded an origin
 that would silently go stale. The only Worker in this repo is
 `cloudflare-worker/download-proxy/`, which serves file bytes and is configured
 with `DOWNLOAD_PROXY_BASE_URL` / `DOWNLOAD_SIGNING_SECRET`.
-Drime-sourced files can be split onto the panel downloader instead: set
-`DRIME_PROXY_BASE_URL=https://study.xsystemsdomains.xyz` (the panel host)
-and signed Drime links go to the panel's `/dl/drime/...` while Google links
-keep using the Worker via `DOWNLOAD_PROXY_BASE_URL`. Blank (the default)
-keeps Drime on the Worker. The signing secret must match everywhere:
+The split is strict: the Worker serves Google Drive files only
+(`/dl/google/...`), and Drime files only ever go to the panel downloader.
+Set `DRIME_PROXY_BASE_URL=https://study.xsystemsdomains.xyz` (the panel
+host) and signed Drime links go to the panel's `/dl/drime/...` while
+Google links keep using the Worker via `DOWNLOAD_PROXY_BASE_URL`. Without
+`DRIME_PROXY_BASE_URL`, minting a Drime link fails loudly (503
+`drime_proxy_unconfigured`) instead of silently pointing at the Worker.
+The signing secret must match everywhere:
 `DOWNLOAD_SIGNING_SECRET` here, `DL_SECRET` on the Worker, and
 `STREAM_DL_SECRET` in the panel `.env`.
 
