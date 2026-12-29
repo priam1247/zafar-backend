@@ -484,6 +484,43 @@ def test_failed_send_refunds_the_daily_email_slot(db_session, monkeypatch):
     assert (count or 0) == 0, f"three failed sends left {count} slots spent"
 
 
+def test_outgoing_email_from_uses_brand_display_name(monkeypatch):
+    """Recipients must see the Study Malawi brand, not a bare personal Gmail.
+
+    The address stays the authenticated SMTP account (Gmail rejects forged
+    From addresses), but the display name is the brand students recognize.
+    """
+    import email_utils
+    from config import settings
+
+    captured = {}
+
+    class FakeSMTP:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def starttls(self, context=None):
+            pass
+
+        def login(self, user, password):
+            pass
+
+        def send_message(self, msg):
+            captured["msg"] = msg
+
+    monkeypatch.setattr(email_utils.smtplib, "SMTP", FakeSMTP)
+    email_utils._send(
+        "student@example.com", "Your Study Malawi verification code", "body"
+    )
+    assert captured["msg"]["From"] == f"Study Malawi <{settings.smtp_user}>"
+
+
 def test_username_generation_treats_like_wildcards_as_literals(client, db_session):
     """L-17: `%`/`_` are legal in an email local part and are LIKE wildcards."""
     from models import User
