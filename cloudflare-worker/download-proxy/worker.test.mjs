@@ -81,36 +81,20 @@ test("HTML Drive interstitial returns an uncached 502", async () => {
   }
 });
 
-test("Drime downloads use the Drime API key and preserve Range responses", async () => {
+test("Drime paths are not served here - Drime belongs to the panel downloader", async () => {
   const originalFetch = globalThis.fetch;
-  let upstreamUrl;
-  let authorization;
-  let upstreamRange;
-  globalThis.fetch = stubFetch(async (url, options) => {
-    upstreamUrl = String(url);
-    authorization = options.headers.get("Authorization");
-    upstreamRange = options.headers.get("Range");
-    return new Response("drime partial bytes", {
-      status: 206,
-      headers: {
-        "Content-Type": "application/pdf",
-        "Content-Range": "bytes 0-18/100",
-        "Accept-Ranges": "bytes",
-      },
-    });
+  let upstreamCalled = false;
+  globalThis.fetch = stubFetch(async () => {
+    upstreamCalled = true;
+    return new Response("should not happen", { status: 200 });
   });
   try {
-    const drimeEnv = { ...env, DRIME_API_KEY: "private-test-api-key" };
     const response = await worker.fetch(
-      await signedRequest("drime", { Range: "bytes=0-18" }),
-      drimeEnv
+      await signedRequest("drime"),
+      { ...env, DRIME_API_KEY: "private-test-api-key" }
     );
-    assert.equal(upstreamUrl, "https://app.drime.cloud/api/v1/file-entries/download/drive-file-123");
-    assert.equal(authorization, "Bearer private-test-api-key");
-    assert.equal(upstreamRange, "bytes=0-18");
-    assert.equal(response.status, 206);
-    assert.equal(response.headers.get("Content-Range"), "bytes 0-18/100");
-    assert.equal(await response.text(), "drime partial bytes");
+    assert.equal(response.status, 404);
+    assert.equal(upstreamCalled, false);
   } finally {
     globalThis.fetch = originalFetch;
   }

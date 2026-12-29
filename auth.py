@@ -217,11 +217,19 @@ def make_signed_download_url(
     msg = f"{source}.{file_id}.{expiry}.{ticket}".encode()
     sig = hmac.new(settings.download_signing_secret.encode(), msg, hashlib.sha256).digest()
     sig_b64 = base64.urlsafe_b64encode(sig).decode().rstrip("=")
-    base = settings.download_proxy_base_url
-    if source == "drime" and settings.drime_proxy_base_url:
-        # Drime bytes come from the panel downloader (a drime-only host);
-        # Google bytes keep using the Worker via the main proxy base.
+    if source == "drime":
+        # Drime bytes are panel-only by design; the Worker serves Google
+        # Drive files and nothing else. Fail loudly here rather than
+        # minting a link that 404s at the wrong host.
         base = settings.drime_proxy_base_url
+        if not base:
+            raise APIError(
+                status_code=503,
+                detail="Drime downloads are not configured on this server",
+                code="drime_proxy_unconfigured",
+            )
+    else:
+        base = settings.download_proxy_base_url
     base = base.rstrip("/")
     return (
         f"{base}/dl/{source}/{quote(file_id, safe='')}"

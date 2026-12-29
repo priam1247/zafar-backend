@@ -104,6 +104,7 @@ def test_primary_drime_listing_shares_papers_quota_and_signed_flow(
     from models import DownloadLog
 
     monkeypatch.setattr(settings, "drime_api_key", "test-drime-key")
+    monkeypatch.setattr(settings, "drime_proxy_base_url", "https://panel.example.test")
     monkeypatch.setattr(settings, "drive_root_folder_id", "")
     primary_file = {
         "id": "drime~primary-paper-hash",

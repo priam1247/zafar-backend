@@ -797,3 +797,61 @@ def test_broadcast_with_image_sends_html_and_inline_image(db_session, monkeypatc
     assert "text/plain" in types
     html_part = next(part for part in parts if part.get_content_type() == "text/html")
     assert "cid:announcement-image" in html_part.get_content()
+
+
+def test_drive_health_reports_each_source_separately(client, verified_user_token, monkeypatch):
+    import config
+    import drime_service
+    import routers.drive as drive_router
+
+    monkeypatch.setattr(drive_router, "list_children", lambda _root: [])
+    monkeypatch.setattr(config.settings, "drime_api_key", "test-drime-key")
+    monkeypatch.setattr(
+        drime_service,
+        "_list_children",
+        lambda root: [
+            {"id": 1, "name": "Books", "is_folder": True},
+            {"id": 2, "name": "Random Dump", "is_folder": True},
+            {"id": 3, "name": "some file.pdf", "is_folder": False},
+        ],
+    )
+    monkeypatch.setattr(
+        drime_service,
+        "list_section_files",
+        lambda section, force_refresh=False: [{"id": "x"}] if section == "books" else [],
+    )
+
+    body = client.get("/drive/health", headers=auth_headers(verified_user_token)).json()
+    assert body["sources"]["google"]["connected"] is True
+    assert body["sources"]["google"]["missing_sections"] == body["missing_sections"]
+    drime = body["sources"]["drime"]
+    assert drime["configured"] is True
+    assert drime["connected"] is True
+    assert drime["root_folders"] == ["Books", "Random Dump"]
+    assert drime["counts_by_section"] == {
+        "papers": 0, "primary": 0, "books": 1, "notes": 0, "marking-keys": 0,
+    }
+
+
+def test_drive_health_google_outage_no_longer_hides_drime(client, verified_user_token, monkeypatch):
+    """A dead Google Drive must report google-down + drime-up, not a bare 502."""
+    import config
+    import drime_service
+    import routers.drive as drive_router
+
+    def boom(_root):
+        raise RuntimeError("drive down")
+
+    monkeypatch.setattr(drive_router, "list_children", boom)
+    monkeypatch.setattr(config.settings, "drime_api_key", "test-drime-key")
+    monkeypatch.setattr(drime_service, "_list_children", lambda root: [])
+    monkeypatch.setattr(
+        drime_service, "list_section_files", lambda section, force_refresh=False: []
+    )
+
+    response = client.get("/drive/health", headers=auth_headers(verified_user_token))
+    assert response.status_code == 200
+    body = response.json()
+    assert body["connected"] is False
+    assert body["sources"]["google"]["connected"] is False
+    assert body["sources"]["drime"]["connected"] is True
