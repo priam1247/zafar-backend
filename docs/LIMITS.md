@@ -1,8 +1,11 @@
 # Limits
 
-The complete list. There are **five** caps in this service: four daily download
-allowances and one login limiter. Nothing else is capped — no per-minute request
-budgets, no browse limits, no support-form limits.
+The allowance caps are the four daily download allowances in §1, plus the
+login limiter in §2. Beyond those, §6 lists every other hard limit in the
+code (auth-code budgets and expiry, request-body sizes, the listing page
+ceiling, token/link lifetimes, file-id length). There are no per-minute
+request budgets on browsing, searching or downloading beyond §1–§2, and no
+support-form limits.
 
 If you are looking for a cap that is not on this page, it does not exist. Do not
 add one without changing this file and the policy guard in
@@ -21,8 +24,9 @@ add one without changing this file and the policy guard in
 - Editable at runtime: `PATCH /admin/settings` with `{"limits": {...}}`, keys
   `papers`, `books`, `notes`, `marking_keys`, each `0`–`1000`. A value of `0`
   disables that shelf entirely.
-- Enforcement: a single conditional `INSERT` in `POST /drive/download/{file_id}`.
-  No row inserted = limit already reached = `429 limit_reached`.
+- Enforcement: a single conditional `UPDATE ... WHERE confirmed = FALSE AND
+  today's confirmed count < limit RETURNING id` in `POST /drive/claim/{token}`.
+  No row returned = limit already reached = `429 limit_reached`.
 - Reset: midnight UTC, surfaced to users as 02:00 Malawi time.
 
 ### A unit is spent when bytes start moving, never on a ticket
@@ -94,7 +98,7 @@ cleartext.
 | --- | --- | --- |
 | `email_daily_limit` | 500/day, then **429 until midnight** — locked every student out of signup and password reset | Still counted and logged, but exhaustion no longer fails the request. Gmail's own throttling produces a real delivery error instead. |
 | `MAX_VERIFY_ATTEMPTS` / `MAX_RESET_ATTEMPTS` | 5 per code | Removed; see §3 |
-| `drive_max_depth` | 6 — silently omitted anything nested deeper | No depth bound (verified to 12+ levels) |
+| `drive_max_depth` | 6 — silently omitted anything nested deeper | No depth bound (verified to 12+ levels); the config field still exists but the walker ignores it (dead config) |
 | `limit_concurrency` | 50 — answered 503 as soon as the count was reached | None |
 | `timeout_keep_alive` | 15 s | 75 s |
 | Drime `_MAX_PAGES` | 1000 pages | Unbounded, terminating on `last_page`/a short page |
@@ -112,6 +116,35 @@ There is no longer a client-side file timeout. The old 90-second
 `fetch().blob()` ceiling capped successful files at roughly 3 MB on a weak
 connection; the browser's own downloader now streams to disk, has no JS timer and
 resumes after an interruption.
+
+## 6. Other hard limits (not download allowances)
+
+| Limit | Value | Where | Effect |
+| --- | --- | --- | --- |
+| Login limiter | 10 per 60 s per email (`ip_limit=0`) | `routers/auth.py` -> `rate_limit.limit_request` | 429 on the 11th attempt in the window (§2) |
+| Reset-code lockout | 25 wrong codes per rolling 6 h per account | `routers/auth.py` (`RESET_LOCKOUT_ATTEMPTS`) | Further verify/reset attempts and new codes refused until the window passes (§3) |
+| Auth code TTL | 10 minutes | `routers/auth.py` (`CODE_TTL_MINUTES`) | Code expires; request a fresh one |
+| Request body (global) | 64 KiB | `main.py` (`MAX_REQUEST_BODY_BYTES`) | 413 on larger JSON bodies |
+| Broadcast-image route body | 1.1 MB | `main.py` (`MAX_IMAGE_UPLOAD_BODY_BYTES`) | 413 on larger uploads (owner-only route) |
+| Broadcast image file | 1,000,000 bytes | `routers/admin.py` (`_BROADCAST_IMAGE_MAX_BYTES`) | 413 `image_too_large` (owner-only) |
+| Listing page size | max 200 (`le=200`) | `routers/drive.py` papers endpoint | Larger `limit` values rejected by validation |
+| JWT access-token lifetime | 720 minutes (12 h) | `config.py` (`jwt_expire_minutes`) | Session expires; log in again |
+| Download link TTL | 86 400 s (24 h) | `config.py` (§5) | Signed URL stops verifying |
+| Export link TTL | 300 s | `config.py` (§5) | Signed CSV URL stops verifying |
+| File-id length | max 256 chars | Panel `MAX_FILE_ID`; Worker `FILE_ID_PATTERN` | Longer ids rejected (404/400); real library ids are far shorter |
+
+Soft limits that never deny a download: the Gmail mirror counter
+(`email_daily_limit`, 500/day — counted and warned at 400, but sending is
+still attempted past it), the panel disk-cache size (2 GB cap with
+oldest-first eviction; oversized files are served uncached), and listing
+cache staleness (6 h TTL with a 30-minute stale-serve window while the
+library rebuilds in the background).
+
+Removed 2026-12-29: the Worker `file_too_large` branch. It was not a size
+cap — it fired when Google returned an HTML page instead of bytes (the
+anonymous download path against a restricted folder) and mislabeled the
+failure as a per-file size limit. Drive downloads now use the
+authenticated media endpoint; there is no file-size cap on downloads.
 
 ## History
 
