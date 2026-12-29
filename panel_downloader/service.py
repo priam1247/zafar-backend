@@ -48,7 +48,7 @@ CHUNK = 64 * 1024
 CLAIM_TIMEOUT = 10.0
 # Bump on every panel code change: /healthz reports it, which is the only way
 # to confirm from a browser that a manual upload actually landed.
-PANEL_CODE_VERSION = 2
+PANEL_CODE_VERSION = 3
 # Pauses before claim retries (total attempts = 1 + len(...)). The backend
 # sleeps on its free tier, so the first claim after a wake-up often fails
 # while it boots; the claim is idempotent, so repeating it is safe.
@@ -86,6 +86,8 @@ class Config:
     drime_workspace_id: str = "0"
     cache_dir: str = ""
     cache_max_bytes: int = DEFAULT_CACHE_MAX_BYTES
+    google_service_account_json: str = ""
+    drive_root_folder_id: str = ""
 
     @property
     def ready(self) -> bool:
@@ -159,6 +161,8 @@ def config_from(env: dict[str, str] | None = None, env_file: str | None = None) 
         cache_max_bytes=max(
             0, _env_int(get, "PANEL_CACHE_MAX_BYTES", DEFAULT_CACHE_MAX_BYTES)
         ),
+        google_service_account_json=get("GOOGLE_SERVICE_ACCOUNT_JSON"),
+        drive_root_folder_id=get("DRIVE_ROOT_FOLDER_ID"),
     )
 
 
