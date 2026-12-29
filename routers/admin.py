@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 import database
 from auth import get_current_user
 from config import settings
-from email_utils import deliver_reset_code
+from email_utils import deliver_reset_code, send_broadcast
 from errors import APIError
 from models import (
     AdminAuditLog,
@@ -188,6 +188,27 @@ class SettingsBody(BaseModel):
             if unknown or any(isinstance(v, bool) or v < 0 or v > 1000 for v in value.values()):
                 raise ValueError("limits must contain supported keys and values from 0 to 1000")
         return value
+
+
+class BroadcastBody(BaseModel):
+    subject: str = Field(min_length=1, max_length=150)
+    body: str = Field(min_length=1, max_length=10000)
+
+    @field_validator("subject")
+    @classmethod
+    def clean_subject(cls, value):
+        cleaned = value.strip()
+        if not cleaned or any(ord(ch) < 32 for ch in cleaned):
+            raise ValueError("subject must be one non-empty line")
+        return cleaned
+
+    @field_validator("body")
+    @classmethod
+    def clean_body(cls, value):
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("body must not be empty")
+        return cleaned
 
 
 @router.get("/whoami")
@@ -662,6 +683,55 @@ def update_settings(
     db.commit()
     # Return the state the running quota code now reads from persistent DB.
     return read_settings(actor, db)
+
+
+@router.post("/email-broadcast")
+def broadcast_email(
+    payload: BroadcastBody,
+    actor: User = Depends(admin_access("owner")),
+    db: Session = Depends(database.get_db),
+):
+    """Owner announcement mail to every reachable user account.
+
+    Recipients are all non-suspended accounts with an email address, except
+    the sender. Sending stops at the shared daily Gmail ceiling; the counts
+    in the response (and the audit log) make partial delivery visible
+    instead of silent.
+    """
+    recipients = [
+        row[0]
+        for row in db.query(User.email)
+        .filter(
+            User.email.isnot(None),
+            User.suspended.is_(False),
+            User.id != actor.id,
+        )
+        .order_by(User.id)
+        .all()
+    ]
+    sent, failed, deferred = send_broadcast(
+        db, recipients, payload.subject, payload.body
+    )
+    _audit(
+        db,
+        actor,
+        "email.broadcast",
+        "broadcast",
+        {
+            "subject": payload.subject,
+            "recipients": len(recipients),
+            "sent": sent,
+            "failed": failed,
+            "deferred": deferred,
+        },
+    )
+    db.commit()
+    return {
+        "recipients": len(recipients),
+        "sent": sent,
+        "failed": failed,
+        "deferred": deferred,
+    }
 
 
 @router.get("/audit")

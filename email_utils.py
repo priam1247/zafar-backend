@@ -63,21 +63,73 @@ def reserve_daily_email_send(db: Session) -> int:
     return int(count)
 
 
+def _smtp_connection() -> smtplib.SMTP:
+    """One authenticated SMTP session (STARTTLS, verified certificates)."""
+    server = smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=15)
+    # Explicit context: starttls() with no argument falls back to an internal
+    # stdlib context. Verified certificates and a hostname check should be
+    # deliberate here, not incidental.
+    server.starttls(context=ssl.create_default_context())
+    server.login(settings.smtp_user, settings.smtp_pass)
+    return server
+
+
 def _send(email: str, subject: str, body: str) -> None:
     msg = MIMEText(body)
     msg["Subject"] = subject
     msg["From"] = formataddr((FROM_DISPLAY_NAME, settings.smtp_user))
     msg["To"] = email
     try:
-        with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=15) as server:
-            # Explicit context: starttls() with no argument falls back to an
-            # internal stdlib context. Verified certificates and a hostname check
-            # should be deliberate here, not incidental.
-            server.starttls(context=ssl.create_default_context())
-            server.login(settings.smtp_user, settings.smtp_pass)
+        with _smtp_connection() as server:
             server.send_message(msg)
     except (smtplib.SMTPException, OSError) as exc:
         raise EmailDeliveryError("SMTP delivery failed") from exc
+
+
+def send_broadcast(
+    db: Session, recipients: list[str], subject: str, body: str
+) -> tuple[int, int, int]:
+    """Send one announcement to many recipients over a single SMTP session.
+
+    Every recipient spends one slot of the shared daily Gmail counter. When
+    the counter is exhausted the batch stops and the unmailed remainder is
+    returned as deferred, instead of hammering Gmail past its ceiling.
+    Returns (sent, failed, deferred).
+    """
+    sent = failed = deferred = 0
+    server = None
+
+    def _close() -> None:
+        nonlocal server
+        if server is not None:
+            try:
+                server.quit()
+            except Exception:  # noqa: BLE001 -- session may already be dead
+                pass
+            server = None
+
+    try:
+        for index, email in enumerate(recipients):
+            if reserve_daily_email_send(db) < 0:
+                deferred = len(recipients) - index
+                break
+            msg = MIMEText(body)
+            msg["Subject"] = subject
+            msg["From"] = formataddr((FROM_DISPLAY_NAME, settings.smtp_user))
+            msg["To"] = email
+            try:
+                if server is None:
+                    server = _smtp_connection()
+                server.send_message(msg)
+                sent += 1
+            except (smtplib.SMTPException, OSError):
+                failed += 1
+                release_daily_email_send(db)
+                logger.warning("Broadcast email to one recipient failed", exc_info=True)
+                _close()
+    finally:
+        _close()
+    return sent, failed, deferred
 
 
 def send_code(email: str, code: str) -> None:

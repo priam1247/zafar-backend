@@ -552,3 +552,61 @@ def test_activity_sampling_does_not_write_on_every_request(client, db_session, f
     user = db.query(User).filter_by(email="student@gmail.com").one()
     assert (datetime.now(timezone.utc).replace(tzinfo=None) - user.last_active_at.replace(tzinfo=None)).total_seconds() < 120
     db.close()
+
+
+def test_owner_can_broadcast_email_to_active_users(client, db_session, monkeypatch):
+    import routers.admin as admin_router
+    from models import AdminAuditLog
+
+    owner_id, _ = _make_user(db_session, email="owner-broadcast@gmail.com", role="owner", totp=True)
+    _make_user(db_session, email="student-broadcast@gmail.com")
+    _make_user(db_session, email="suspended-broadcast@gmail.com", suspended=True)
+    headers = auth_headers(_token(owner_id, db_session, mfa=True))
+
+    captured = {}
+
+    def fake_broadcast(db, recipients, subject, body):
+        captured.update(recipients=list(recipients), subject=subject, body=body)
+        return (len(recipients), 0, 0)
+
+    monkeypatch.setattr(admin_router, "send_broadcast", fake_broadcast)
+    response = client.post(
+        "/admin/email-broadcast",
+        json={"subject": "Downloads are fixed", "body": "Good news, everyone."},
+        headers=headers,
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == {"recipients": 1, "sent": 1, "failed": 0, "deferred": 0}
+    # Only active students: not the suspended account, not the sender.
+    assert captured["recipients"] == ["student-broadcast@gmail.com"]
+    assert captured["subject"] == "Downloads are fixed"
+
+    db = db_session()
+    row = db.query(AdminAuditLog).filter_by(action="email.broadcast").one()
+    assert row.actor_user_id == owner_id
+    db.close()
+
+
+def test_email_broadcast_is_owner_only_and_validated(client, db_session, monkeypatch):
+    import routers.admin as admin_router
+
+    owner_id, _ = _make_user(db_session, email="owner-broadcast2@gmail.com", role="owner", totp=True)
+    viewer_id, _ = _make_user(db_session, email="viewer-broadcast@gmail.com", role="viewer")
+    monkeypatch.setattr(admin_router, "send_broadcast", lambda *args: (0, 0, 0))
+
+    denied = client.post(
+        "/admin/email-broadcast",
+        json={"subject": "Hi", "body": "Body"},
+        headers=auth_headers(_token(viewer_id, db_session)),
+    )
+    assert denied.status_code == 403
+    assert denied.headers["x-error-code"] == "admin_forbidden"
+
+    headers = auth_headers(_token(owner_id, db_session, mfa=True))
+    for payload in (
+        {"subject": "   ", "body": "Body"},
+        {"subject": "Hello\nBcc: victim@example.com", "body": "Body"},
+        {"subject": "Hi", "body": "   "},
+    ):
+        response = client.post("/admin/email-broadcast", json=payload, headers=headers)
+        assert response.status_code == 422, payload

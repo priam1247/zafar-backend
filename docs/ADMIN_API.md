@@ -76,6 +76,14 @@ daily buckets, top downloaded files, and logged zero-result searches.
   responses and download enforcement. `GET /site-config` exposes only the
   public display fields; the current student site consumes them for the
   announcement strip, maintenance screen, and featured badge.
+- `POST /admin/email-broadcast` (owner-only, audited as `email.broadcast`):
+  sends one plain-text announcement (`{"subject": "...", "body": "..."}`) from
+  the branded Study Malawi sender to every non-suspended account with an
+  email address, excluding the sender. Sends share the daily Gmail counter
+  (500/day): at the ceiling the batch stops and the response reports
+  `sent`/`failed`/`deferred` counts instead of failing silently. There is no
+  per-user send tracking, so re-sending after a partial run re-mails users
+  who already received it.
 - **Maintenance flag closes the API, not just the site.** `PATCH
   /admin/settings {"maintenance": true}` makes every student request answer
   `503` with `{"detail": "...maintenance...", "maintenance": true}`,
