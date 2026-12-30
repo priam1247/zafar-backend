@@ -1,9 +1,7 @@
 import asyncio
 import logging
-import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 
 from conftest import auth_headers
 from fastapi import HTTPException
