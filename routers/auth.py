@@ -395,20 +395,33 @@ def login(
     accounts created before the email migration can still log in with
     their old username in this same field.
     """
-    identifier = email.strip().lower()
+    raw_identifier = email.strip().lower()
+    # Accounts are keyed on the *canonical* Gmail identity (dots and +tags
+    # stripped, googlemail.com folded to gmail.com — see email_identity.py), so
+    # the typed address must be canonicalized before the lookup. Without this,
+    # a student whose Gmail contains a dot, a +tag, or who signs in with
+    # @googlemail.com could register but never sign in: the row is stored as
+    # "gracebanda@gmail.com" while they type "grace.banda@gmail.com". The raw
+    # spelling is still matched against the legacy `username` column below, for
+    # accounts created before the email migration.
+    identifier = canonical_email(raw_identifier)
     # Account-keyed only, deliberately. Every auth flow disables the shared-IP
     # bucket (see tests/test_shared_ip_auth_limits.py): Malawian schools put many
     # students behind one NAT, so an IP ceiling would lock out a whole classroom
     # to slow down one attacker. The trade-off is that a single connection can
     # walk an email list at 10 attempts/minute per address — accepted knowingly,
     # because adding one here would re-break the shared-NAT case.
+    #
+    # Keyed on the canonical form so Gmail aliases share one bucket: without
+    # this, `victim@gmail.com`, `v.ictim@gmail.com` and `victim+1@gmail.com`
+    # each got a fresh 10-per-minute budget for the same inbox.
     limit_request(request, "auth-login", identifier, limit=10, window=60, ip_limit=0)
-    # Emails are always stored lowercased (register/verify/resend all
-    # .lower()), so a direct equality compare keeps the unique index
-    # usable — func.lower(User.email) would force a full table scan.
+    # Emails are always stored lowercased and canonicalized (register/verify/
+    # resend all canonicalize), so a direct equality compare keeps the unique
+    # index usable — func.lower(User.email) would force a full table scan.
     user = (
         db.query(User)
-        .filter((User.email == identifier) | (User.username == identifier))
+        .filter((User.email == identifier) | (User.username == raw_identifier))
         .first()
     )
     # Never branch on "no such user" before bcrypt runs: that made an unknown
@@ -534,6 +547,23 @@ def login_with_google(
             detail="This account is suspended",
             code="user_suspended",
         )
+    if user.signup_method != "google":
+        # Google has just proved control of this mailbox. If the account was
+        # created by email registration, its password was set by whoever
+        # completed that registration — which, in the pre-hijack case, is an
+        # attacker who registered the victim's address before the victim did.
+        # Replacing it with an unknown random value (exactly what a Google-
+        # created account gets) stops that password from working, and
+        # `password_changed_at` invalidates any JWT already issued. Pending
+        # reset codes are dropped for the same reason: the owner has just
+        # proven ownership, so an in-flight reset request is superseded.
+        user.hashed_password = hash_password(secrets.token_urlsafe(48))
+        user.password_changed_at = datetime.now(timezone.utc)
+        user.reset_code = None
+        user.reset_code_expires_at = None
+        user.reset_attempts = 0
+        user.reset_attempts_at = None
+        db.commit()
     if not user.is_verified:
         # A verified Google email proves control of this address, including
         # an account originally created through email-code registration.
@@ -665,7 +695,19 @@ def forgot_password(
         code = _new_code()
         user.reset_code = _hash_code(code)
         user.reset_code_expires_at = datetime.now(timezone.utc) + timedelta(minutes=CODE_TTL_MINUTES)
-        user.reset_attempts = 0
+        # Deliberately NOT resetting `reset_attempts`: the rolling wrong-code
+        # budget in `docs/LIMITS.md` §3 is per account, not per code. Minting a
+        # fresh code here used to zero it, so the documented invariant ("asking
+        # for a new code does not reset the budget") was false — an attacker
+        # could spend up to 24 guesses per code, request a fresh code, and get
+        # a fresh budget every cycle. That would not have made guessing
+        # *infeasible* — each new code invalidates old guesses, but random
+        # guesses against successive codes still accumulate probability
+        # (~24 guesses per 6-digit code means roughly 28,000 reset requests
+        # for even odds). Slow and noisy, thanks to a real email per cycle —
+        # but the rolling budget, preserved across mints, is the actual bound.
+        # (`_reset_locked` above has already refilled the budget if its window
+        # elapsed, so a legitimately expired budget is not carried over.)
         db.commit()
         try:
             deliver_reset_code(db, email, code)
@@ -693,9 +735,13 @@ def reset_password(request: Request, payload: ResetPassword, db: Session = Depen
 
     if not user or not user.reset_code:
         raise generic_error
-    # No attempt ceiling, for the same reason as /verify: a mistyped code must
-    # not lock a student out of their own account, and the 10-minute TTL plus the
-    # 5-per-hour forgot-password request path are the real bounds.
+    # A wrong code is a plain 400 (no per-code attempt ceiling, for the same
+    # reason as /verify: a mistyped code must not lock a student out of their
+    # own account), but it spends one unit of the rolling per-account budget
+    # checked above, and that budget is not reset by minting a fresh code.
+    # The 10-minute TTL bounds each individual code; the budget bounds
+    # guessing across codes. (A fresh code replacing the old one would not
+    # bound it on its own — guesses against successive codes accumulate.)
     if not _code_matches(user.reset_code, payload.code):
         user.reset_attempts += 1
         user.reset_attempts_at = datetime.now(timezone.utc)

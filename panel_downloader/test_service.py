@@ -979,6 +979,29 @@ def test_aborted_stream_is_not_cached(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == []
 
 
+def test_truncated_stream_is_not_cached_as_complete(tmp_path, monkeypatch):
+    """W-1: a clean EOF short of the declared size is still a truncated file.
+
+    The upstream promises 40 bytes (Content-Length) but closes cleanly
+    after 10. `iter_bytes` ending is indistinguishable from a real EOF at
+    this layer, so promotion to the cache must compare bytes written
+    against the declared size — otherwise the stub is stored under the real
+    file id and served, complete-looking, to every later student.
+    """
+    patch_claim(monkeypatch, (200, ""))
+    patch_drime(
+        monkeypatch,
+        FakeResponse(b"0123456789", 200, {"Content-Length": "40"}),
+    )
+    cfg = config(cache_dir=str(tmp_path), cache_max_bytes=10_000)
+    reply = handle_download(query_for("f1"), {}, None, "drime", "f1", cfg)
+    assert reply.status == 200
+    # The bytes that did arrive are still streamed to this student...
+    assert body_of(reply) == b"0123456789"
+    # ...but nothing is promoted to the cache.
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_range_response_is_not_cached(tmp_path, monkeypatch):
     patch_claim(monkeypatch, (200, ""))
     patch_drime(

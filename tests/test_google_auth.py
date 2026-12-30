@@ -157,3 +157,44 @@ def test_google_login_verifies_existing_unverified_account(client, db_session, m
     assert user.is_verified is True
     assert user.verification_code is None
     db.close()
+
+
+def test_google_sign_in_invalidates_pre_existing_password(client, db_session, monkeypatch):
+    """An attacker who pre-registers the victim's address must lose the password.
+
+    The attacker creates the account first with a password only they know.
+    It stays unverified (the confirmation code went to the victim's inbox),
+    so password login is blocked — until the real owner signs in with
+    Google, which proves mailbox control and promotes the account to
+    verified. Without replacing the password at that moment, the attacker's
+    password starts working on the now-verified account: a pre-hijack.
+    Google sign-in must replace it with an unknown value, exactly as a
+    Google-created account starts, and drop any pending reset code.
+    """
+    _enable_google(monkeypatch)
+    import routers.auth as auth_router
+
+    client.post("/auth/register", json={
+        "name": "Victim", "email": "victim@gmail.com", "password": "attacker-pass",
+    })
+    monkeypatch.setattr(
+        auth_router.google_id_token,
+        "verify_oauth2_token",
+        lambda *args, **kwargs: {
+            "sub": "subject", "email": "victim@gmail.com", "email_verified": True,
+        },
+    )
+    response = client.post("/auth/google", json={"credential": "verified-token"})
+    assert response.status_code == 200
+
+    # The real owner's Google session works...
+    profile = client.get(
+        "/auth/me", headers={"Authorization": f"Bearer {response.json()['access_token']}"}
+    )
+    assert profile.status_code == 200
+
+    # ...but the attacker's pre-registered password no longer does.
+    login = client.post(
+        "/auth/login", data={"email": "victim@gmail.com", "password": "attacker-pass"}
+    )
+    assert login.status_code == 401

@@ -124,6 +124,44 @@ def test_role_management_matches_frontend_conflict_codes_and_audits_success(clie
     assert client.get("/admin/whoami", headers=auth_headers(_token(other_owner_id, db_session, mfa=True))).status_code == 200
 
 
+def test_sqlite_role_change_guard_survives_a_concurrent_owner_demotion(client, db_session, monkeypatch):
+    """AD-1: the last-owner check and the role write must be one atomic step.
+
+    `_keep_last_owner` is only a fast-path check (see its docstring: SQLite
+    ignores row locks), so the SQLite branch needs the same guarded UPDATE
+    the D1 branch already had. Simulate the race deterministically: the
+    pre-check passes while two owners exist, a concurrent request demotes
+    the *actor* owner in between, and the guarded UPDATE must then refuse —
+    otherwise both requests demote an owner and the site ends with none.
+    """
+    import routers.admin as admin_router
+    from sqlalchemy import text
+
+    from models import AdminAuditLog, User
+
+    owner_id, _ = _make_user(db_session, email="race-actor-owner@gmail.com", role="owner", totp=True)
+    target_id, _ = _make_user(db_session, email="race-target-owner@gmail.com", role="owner", totp=True)
+    headers = auth_headers(_token(owner_id, db_session, mfa=True))
+
+    def _concurrent_demotion(db, target, *, deleting=False):
+        # The other owner's request lands after our check, before our write.
+        db.execute(text("UPDATE users SET role = 'editor' WHERE id = :id"), {"id": owner_id})
+        db.commit()
+        db.expire_all()
+
+    monkeypatch.setattr(admin_router, "_keep_last_owner", _concurrent_demotion)
+
+    resp = client.patch(f"/admin/users/{target_id}", json={"role": "editor"}, headers=headers)
+    assert resp.status_code == 409
+    assert resp.headers["x-error-code"] == "last_owner"
+
+    db = db_session()
+    assert db.query(User).filter_by(id=target_id).one().role == "owner"
+    assert db.query(User).filter_by(id=owner_id).one().role == "editor"
+    assert db.query(AdminAuditLog).filter_by(action="user.role", target=str(target_id)).count() == 0
+    db.close()
+
+
 def test_suspend_mutation_is_immediate_and_audited(client, db_session):
     owner_id, _ = _make_user(db_session, email="owner-suspend@gmail.com", role="owner", totp=True)
     target_id, _ = _make_user(db_session, email="target-suspend@gmail.com")

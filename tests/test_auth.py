@@ -116,6 +116,61 @@ def test_verify_then_login_succeeds(client, db_session):
     assert "access_token" in resp.json()
 
 
+def test_login_accepts_every_gmail_alias_spelling(client, db_session):
+    """A registered Gmail identity must be reachable by every spelling that
+    delivers to the same inbox: Gmail ignores dots and +tags, and
+    googlemail.com is the same domain. register() canonicalizes the stored
+    address, so login has to canonicalize the typed one too — otherwise a
+    dotted Gmail user can register and then never sign in (A-21).
+    """
+    client.post("/auth/register", json={
+        "name": "Grace Banda", "email": "grace.banda@gmail.com", "password": "hunter22",
+    })
+    from models import User
+
+    db = db_session()
+    user = db.query(User).filter(User.email == "gracebanda@gmail.com").first()
+    assert user is not None
+    user.is_verified = True
+    db.commit()
+    db.close()
+
+    for spelling in (
+        "grace.banda@gmail.com",
+        "gracebanda@gmail.com",
+        "grace.banda+notes@gmail.com",
+        "gracebanda+notes@gmail.com",
+        "grace.banda@googlemail.com",
+        "Grace.Banda@Gmail.com",
+    ):
+        resp = client.post("/auth/login", data={"email": spelling, "password": "hunter22"})
+        assert resp.status_code == 200, spelling
+
+
+def test_login_rate_limiter_keys_on_the_canonical_identity(client, db_session):
+    """Every alias of one inbox shares a single guess budget (A-22).
+
+    The limiter must be keyed on the canonical form, not the typed spelling:
+    otherwise `victim@gmail.com`, `v.ictim@gmail.com` and `victim+1@gmail.com`
+    each get a fresh 10-per-minute bucket for the same mailbox.
+    """
+    client.post("/auth/register", json={
+        "name": "Grace Banda", "email": "grace.banda@gmail.com", "password": "hunter22",
+    })
+
+    for _ in range(10):
+        client.post("/auth/login", data={
+            "email": "grace.banda@gmail.com", "password": "wrong-password",
+        })
+
+    # A different spelling of the same inbox must hit the same exhausted bucket.
+    resp = client.post("/auth/login", data={
+        "email": "gracebanda+1@gmail.com", "password": "hunter22",
+    })
+    assert resp.status_code == 429
+    assert resp.headers["x-error-code"] == "rate_limited"
+
+
 def test_login_blocked_before_verification(client):
     client.post("/auth/register", json={"name": "Test Student", "email": "unverified@gmail.com", "password": "hunter22"})
     resp = client.post("/auth/login", data={"email": "unverified@gmail.com", "password": "hunter22"})
@@ -454,3 +509,54 @@ def test_password_reset_is_not_brute_forceable_after_removing_the_attempt_ceilin
     assert client.post("/auth/reset-password", json={
         "email": "brute@gmail.com", "code": real_code, "new_password": "correct-horse",
     }).status_code == 200
+
+
+def test_requesting_a_new_reset_code_does_not_refill_the_wrong_code_budget(client, db_session):
+    """A-5: the rolling budget is per account, not per code.
+
+    `docs/LIMITS.md` §3 promises that requesting a fresh code does not reset
+    the budget, but `forgot_password` used to zero `reset_attempts` on every
+    mint. A fresh code does make earlier guesses worthless — yet random
+    guesses against successive codes still accumulate, so minting must not
+    hand back a fresh budget either: spend 24 guesses, mint, and the next
+    wrong guess must lock the account (the genuine new code refused too).
+    """
+    import routers.auth as auth_router
+    from conftest import delivered_code
+    from models import User
+
+    client.post("/auth/register", json={"name": "Reset", "email": "budgetrefill@gmail.com", "password": "pass1234"})
+    db = db_session()
+    user = db.query(User).filter_by(email="budgetrefill@gmail.com").one()
+    user.is_verified = True
+    db.commit()
+    db.close()
+
+    client.post("/auth/forgot-password", json={"email": "budgetrefill@gmail.com"})
+    first_code = delivered_code("budgetrefill@gmail.com")
+    first_wrong = "000000" if first_code != "000000" else "111111"
+    for _ in range(auth_router.RESET_LOCKOUT_ATTEMPTS - 1):
+        attempt = client.post("/auth/reset-password", json={
+            "email": "budgetrefill@gmail.com", "code": first_wrong, "new_password": "another-pass",
+        })
+        assert attempt.status_code == 400, attempt.text
+
+    # Minting a fresh code must leave the spent budget spent.
+    client.post("/auth/forgot-password", json={"email": "budgetrefill@gmail.com"})
+    db = db_session()
+    user = db.query(User).filter_by(email="budgetrefill@gmail.com").one()
+    assert user.reset_attempts == auth_router.RESET_LOCKOUT_ATTEMPTS - 1
+    db.close()
+
+    second_code = delivered_code("budgetrefill@gmail.com")
+    second_wrong = "000000" if second_code != "000000" else "111111"
+    assert client.post("/auth/reset-password", json={
+        "email": "budgetrefill@gmail.com", "code": second_wrong, "new_password": "another-pass",
+    }).status_code == 400
+
+    # Budget exhausted across the mint: even the genuine new code is refused.
+    locked = client.post("/auth/reset-password", json={
+        "email": "budgetrefill@gmail.com", "code": second_code, "new_password": "correct-horse",
+    })
+    assert locked.status_code == 429
+    assert locked.headers["x-error-code"] == "too_many_attempts"

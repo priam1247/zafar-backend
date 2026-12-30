@@ -427,6 +427,115 @@ def test_d1_admin_mutation_and_audit_share_one_atomic_batch(d1_engine, d1_sessio
         assert audit.target == str(target_id)
 
 
+def _d1_owner(client_session_factory, *, suffix):
+    """An MFA-enrolled owner on the fake D1, for admin-endpoint tests below."""
+    from auth import hash_password
+
+    with client_session_factory() as db:
+        user = User(
+            username=f"d1-owner-{suffix}", email=f"d1-owner-{suffix}@gmail.com",
+            name="D1 Owner", hashed_password=hash_password("strong-password"),
+            is_verified=True, role="owner", admin_totp_enabled=True,
+            verification_attempts=0, reset_attempts=0,
+        )
+        db.add(user)
+        db.commit()
+        return user.id
+
+
+def test_d1_refused_last_owner_delete_preserves_download_history(
+    d1_client, d1_engine, d1_session, monkeypatch
+):
+    """AD-2: a refused guarded delete must not wipe the user's history first.
+
+    The batch used to delete `download_logs` *before* the guarded user
+    delete. A guarded DELETE matching zero rows is still a successful
+    statement in an atomic batch, so when the guard refused (last owner),
+    the logs were already gone — the user survived with their quota silently
+    reset. Simulate the race behind the guard: `_keep_last_owner` passes
+    with two owners, a concurrent demotion of the actor lands, and the
+    guarded DELETE then matches nothing. The history removal must be
+    conditional on the user row actually being gone.
+    """
+    import database
+    import routers.admin as admin_router
+    from sqlalchemy import text
+
+    from auth import create_access_token
+    from models import AdminAuditLog
+
+    monkeypatch.setattr(database, "engine", d1_engine)
+    monkeypatch.setattr(database, "IS_D1", True)
+
+    actor_id = _d1_owner(d1_session, suffix="actor")
+    target_id = _d1_owner(d1_session, suffix="target")
+    with d1_session() as db:
+        for i in range(2):
+            db.add(DownloadLog(
+                user_id=target_id, file_id=f"f{i}", file_name=f"Paper {i}.pdf",
+                category="paper", confirmed=True,
+            ))
+        actor = db.query(User).filter_by(id=actor_id).one()
+        headers = {"Authorization": f"Bearer {create_access_token(actor, mfa_verified=True)}"}
+        db.commit()
+
+    def _concurrent_demotion(db, target, *, deleting=False):
+        db.execute(text("UPDATE users SET role = 'editor' WHERE id = :id"), {"id": actor_id})
+        db.commit()
+        db.expire_all()
+
+    monkeypatch.setattr(admin_router, "_keep_last_owner", _concurrent_demotion)
+
+    resp = d1_client.delete(f"/admin/users/{target_id}", headers=headers)
+    assert resp.status_code == 409
+    assert resp.headers["x-error-code"] == "last_owner"
+
+    with d1_session() as db:
+        assert db.query(User).filter_by(id=target_id).one().role == "owner"
+        assert db.query(DownloadLog).filter_by(user_id=target_id).count() == 2
+        assert db.query(AdminAuditLog).filter_by(
+            action="user.delete", target=str(target_id)
+        ).count() == 0
+
+
+def test_d1_delete_removes_user_history_and_audits(d1_client, d1_engine, d1_session, monkeypatch):
+    """The successful D1 delete still removes the user, their logs, and audits."""
+    import database
+
+    from auth import create_access_token, hash_password
+    from models import AdminAuditLog
+
+    monkeypatch.setattr(database, "engine", d1_engine)
+    monkeypatch.setattr(database, "IS_D1", True)
+
+    actor_id = _d1_owner(d1_session, suffix="deleter")
+    with d1_session() as db:
+        target = User(
+            username="d1-student", email="d1-student@gmail.com", name="D1 Student",
+            hashed_password=hash_password("strong-password"), is_verified=True,
+            verification_attempts=0, reset_attempts=0,
+        )
+        db.add(target)
+        db.commit()
+        target_id = target.id
+        db.add(DownloadLog(
+            user_id=target_id, file_id="f1", file_name="Paper.pdf",
+            category="paper", confirmed=True,
+        ))
+        actor = db.query(User).filter_by(id=actor_id).one()
+        headers = {"Authorization": f"Bearer {create_access_token(actor, mfa_verified=True)}"}
+        db.commit()
+
+    resp = d1_client.delete(f"/admin/users/{target_id}", headers=headers)
+    assert resp.status_code == 204
+
+    with d1_session() as db:
+        assert db.query(User).filter_by(id=target_id).first() is None
+        assert db.query(DownloadLog).filter_by(user_id=target_id).count() == 0
+        audit = db.query(AdminAuditLog).filter_by(action="user.delete", target=str(target_id)).one()
+        assert audit.actor_user_id == actor_id
+
+
 def _scripted_transport(monkeypatch, responses):
     """D1HTTPTransport over a fake HTTPConnection that records keep-alive use."""
     import http.client as http_client

@@ -89,6 +89,15 @@ The reset bound is deliberately **independent of code length**, so it stays
 correct whatever the code format becomes, and it never touches the happy path —
 25 mistypes in six hours is not a student, it is a script.
 
+Why the budget must survive requesting a fresh code: a new code invalidating
+the old guesses does **not** by itself make guessing infeasible. Random guesses
+against successive 6-digit codes accumulate probability — were each mint to
+refill the budget, an attacker landing ~24 guesses per code would reach even
+odds after about 28,000 reset requests. That is slow and noisy (one real email
+to the victim per cycle), but it is not impossible, so the budget is tracked
+per account, is not reset when a new code is minted, and minting is refused
+while the account is inside it.
+
 Codes are 6 digits with a 10-minute life and are stored as HMAC digests, never in
 cleartext.
 
