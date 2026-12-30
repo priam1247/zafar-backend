@@ -96,6 +96,39 @@ def test_admin_endpoints_are_reachable_so_the_flag_can_be_cleared(client, closed
     assert response.status_code != 503
 
 
+def test_maintenance_503_carries_cors_headers_so_the_browser_can_read_it(client, closed):
+    """The refusal must be readable by browser JS, or it looks like a dead server.
+
+    Regression (live, 2026-12-30): production had maintenance on, Koyeb was
+    healthy, yet the login screen said "Could not reach the server." The
+    middleware short-circuits its 503 *outside* CORSMiddleware, so the
+    response carried no Access-Control-Allow-Origin. Browsers discard such a
+    response entirely and `fetch()` rejects with a network TypeError — the
+    frontend never sees the 503, its X-Error-Code, or the maintenance
+    explanation. A preflight passing (next test) is not enough: the actual
+    refusal has to carry the headers too.
+    """
+    origin = "https://studymw.netlibrary.dpdns.org"
+    response = client.post(
+        "/auth/login",
+        headers={"Origin": origin},
+        data={"email": "troy@gmail.com", "password": "whatever1"},
+    )
+    assert response.status_code == 503
+    assert response.headers["access-control-allow-origin"] == origin
+    exposed = {h.strip().lower() for h in response.headers["access-control-expose-headers"].split(",")}
+    assert "x-error-code" in exposed
+
+    # CORS wrapping must not become a blanket reflect-any-origin.
+    foreign = client.post(
+        "/auth/login",
+        headers={"Origin": "https://evil.example"},
+        data={"email": "troy@gmail.com", "password": "whatever1"},
+    )
+    assert foreign.status_code == 503
+    assert foreign.headers.get("access-control-allow-origin") != "https://evil.example"
+
+
 def test_a_preflight_is_never_blocked(client, closed):
     """Blocking OPTIONS makes browsers report a CORS failure instead of maintenance."""
     response = client.options(

@@ -383,16 +383,15 @@ class _BodyTooLarge(Exception):
 
 app.add_middleware(RequestSizeLimitMiddleware)
 
-# Browser origins are deployment configuration; the canonical production
-# origin is https://studymw.netlibrary.dpdns.org. Bearer tokens do not use cookies.
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.allowed_origins,
-    allow_credentials=False,
-    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type"],
-    expose_headers=["X-Error-Code", "X-Attempts-Remaining", "Retry-After", "X-Total-Count"],
-)
+# CORSMiddleware is registered much further down, AFTER maintenance_mode.
+# Starlette executes the last-registered middleware outermost, and CORS must
+# be outermost: maintenance_mode short-circuits its 503 without calling the
+# next handler, so if CORS sat inside it the refusal would carry no
+# Access-Control-Allow-Origin. Browsers then discard the response entirely
+# and fetch() rejects with a network error — a site closed for maintenance
+# presents as "could not reach the server" even though the server answered.
+# (Live incident 2026-12-30: Koyeb healthy, /site-config maintenance=true,
+# login showing a connection error.)
 
 
 _API_PREFIXES = (
@@ -514,7 +513,9 @@ async def maintenance_mode(request: Request, call_next):
     ):
         # 503 with Retry-After: the honest answer for "temporarily closed", and
         # the one that keeps search engines and uptime pingers from deciding the
-        # site is gone for good.
+        # site is gone for good. The security headers are repeated here because
+        # short-circuiting skips security_headers (this middleware wraps it);
+        # CORS headers are added by CORSMiddleware outside this one.
         return JSONResponse(
             status_code=503,
             content={
@@ -525,9 +526,32 @@ async def maintenance_mode(request: Request, call_next):
                 "Retry-After": "300",
                 "X-Error-Code": "maintenance",
                 "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "X-Frame-Options": "DENY",
+                "Referrer-Policy": "no-referrer",
+                "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
             },
         )
     return await call_next(request)
+
+
+# Outermost on purpose — see the note where RequestSizeLimitMiddleware is
+# registered. Registered last, so Starlette wraps every middleware above
+# (maintenance, security headers, size limit) in CORS: their responses,
+# including short-circuited ones like the maintenance 503, still leave with
+# Access-Control-Allow-Origin and the exposed X-Error-Code/Retry-After
+# headers a browser needs to let JS read them.
+#
+# Browser origins are deployment configuration; the canonical production
+# origin is https://studymw.netlibrary.dpdns.org. Bearer tokens do not use cookies.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.allowed_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
+    expose_headers=["X-Error-Code", "X-Attempts-Remaining", "Retry-After", "X-Total-Count"],
+)
 
 
 @app.exception_handler(HTTPException)
