@@ -137,16 +137,16 @@ def d1_headers(d1_client):
 
 
 def _stub_library(monkeypatch):
-    """Serve a fixed catalogue so the tests never touch Drive or Drime."""
+    """Serve a fixed catalogue so the tests never touch Drime."""
     import routers.drive as drive_router
 
     files = [
-        {"id": "file-1", "name": "Paper One.pdf", "mimeType": "application/pdf",
+        {"id": "file-1", "drime_hash": "hash-1", "source": "drime",
+         "name": "Paper One.pdf", "mimeType": "application/pdf",
          "size": "1000", "category": "MSCE Maneb"},
     ]
     monkeypatch.setattr(drive_router, "_list_section_files", lambda section, force_refresh=False: files)
-    monkeypatch.setattr(drive_router, "_require_root", lambda: None)
-    monkeypatch.setattr(drive_router, "_section_folder_id", lambda section: "folder")
+    monkeypatch.setattr(drive_router, "_require_library", lambda: None)
 
 
 def test_d1_download_returns_a_real_id_and_confirm_marks_it(d1_client, d1_headers, monkeypatch):

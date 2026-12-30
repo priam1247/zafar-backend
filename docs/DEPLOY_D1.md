@@ -109,21 +109,20 @@ Next.js build), so there is no API proxy to redeploy: the `api-proxy` Worker was
 deleted because production never routed through it and it hard-coded an origin
 that would silently go stale. The active download Worker is
 `cloudflare-worker/download-proxy/`, which serves file bytes and is configured
-with `DOWNLOAD_PROXY_BASE_URL` / `DOWNLOAD_SIGNING_SECRET` (plus
-`PANEL_BASE_URL`, the panel origin, below).
-The Worker serves `/dl/google/...` itself and proxies `/dl/drime/...`
-unchanged to the panel downloader (`https://study.xsystemsdomains.xyz`),
+with `DRIME_PROXY_BASE_URL` / `DOWNLOAD_SIGNING_SECRET` (plus
+`PANEL_BASE_URL`, the panel origin, for the Worker).
+The library is now Drime-only: the Worker proxies signed `/dl/drime/...`
+URLs unchanged to the panel downloader (`https://study.xsystemsdomains.xyz`),
 which fetches Drime via its own API client, verifies the signature, spends
-the allowance (with claim backoff) and caches to disk. Point both
-`DRIME_PROXY_BASE_URL` and `DOWNLOAD_PROXY_BASE_URL` at the SAME Worker
-base URL, so there is exactly one download host to deploy. (The standalone
-Drime Worker in `cloudflare-worker/download-proxy-drime/` is retired --
-nothing needs to point at it any more.) Without `DRIME_PROXY_BASE_URL`,
-minting a Drime link fails loudly (503 `drime_proxy_unconfigured`) instead
-of silently pointing at the wrong host. The signing secret must match
-everywhere:
+the allowance (with claim backoff) and caches to disk. Point
+`DRIME_PROXY_BASE_URL` at the Worker base URL, so there is exactly one
+download host to deploy. (The standalone Drime Worker in
+`cloudflare-worker/download-proxy-drime/` is retired -- nothing needs to
+point at it any more.) Without `DRIME_PROXY_BASE_URL`, minting a download
+link fails loudly (503 `drime_proxy_unconfigured`) instead of silently
+pointing at the wrong host. The signing secret must match everywhere:
 `DOWNLOAD_SIGNING_SECRET` here, `DL_SECRET` on the Worker, and
-`STREAM_DL_SECRET` in the panel `.env`. The Worker also needs `GOOGLE_SERVICE_ACCOUNT_JSON` (the same service-account JSON as Koyeb) because the library folder is restricted to the service account -- anonymous downloads only get HTML pages there.
+`STREAM_DL_SECRET` in the panel `.env`.
 
 Koyeb's Free plan may sleep an idle service, so the first request after a quiet
 period can be slow. D1 itself adds no wake-up delay.

@@ -131,62 +131,46 @@ def test_make_signed_download_url_is_verifiable(monkeypatch):
     import hmac
 
     import config
-    monkeypatch.setattr(config.settings, "download_proxy_base_url", "https://zafar-dl.example.workers.dev")
+    monkeypatch.setattr(config.settings, "drime_proxy_base_url", "https://zafar-dl.example.workers.dev")
     monkeypatch.setattr(config.settings, "download_signing_secret", "test-signing-secret")
     monkeypatch.setattr(config.settings, "download_link_ttl_seconds", 300)
 
     from urllib.parse import unquote
 
     from auth import make_signed_download_url
-    url = make_signed_download_url("file-123", "Some Paper.pdf", ticket="tok-abc")
+    url = make_signed_download_url("DrimeHash_123", "Drime Paper.pdf", ticket="tok-drime")
 
-    assert url.startswith("https://zafar-dl.example.workers.dev/dl/google/file-123?")
+    assert url.startswith("https://zafar-dl.example.workers.dev/dl/drime/DrimeHash_123?")
     params = dict(p.split("=", 1) for p in url.split("?", 1)[1].split("&"))
     assert {"exp", "sig", "ticket"} <= set(params)
 
     # The ticket is part of the signed message, so it cannot be stripped from the
     # URL to skip the allowance claim.
-    msg = f"google.file-123.{params['exp']}.{unquote(params['ticket'])}".encode()
+    msg = f"drime.DrimeHash_123.{params['exp']}.{unquote(params['ticket'])}".encode()
     expected_sig = hmac.new(b"test-signing-secret", msg, hashlib.sha256).digest()
     expected_b64 = base64.urlsafe_b64encode(expected_sig).decode().rstrip("=")
     assert params["sig"] == expected_b64
 
     # A signature computed without the ticket must NOT match.
-    ticketless = f"google.file-123.{params['exp']}".encode()
+    ticketless = f"drime.DrimeHash_123.{params['exp']}".encode()
     ticketless_sig = hmac.new(b"test-signing-secret", ticketless, hashlib.sha256).digest()
     assert params["sig"] != base64.urlsafe_b64encode(ticketless_sig).decode().rstrip("=")
-
-    monkeypatch.setattr(config.settings, "drime_proxy_base_url", "https://zafar-dl.example.workers.dev")
-    drime_url = make_signed_download_url(
-        "DrimeHash_123", "Drime Paper.pdf", source="drime", ticket="tok-drime"
-    )
-    assert drime_url.startswith("https://zafar-dl.example.workers.dev/dl/drime/DrimeHash_123?")
-    drime_params = dict(p.split("=", 1) for p in drime_url.split("?", 1)[1].split("&"))
-    drime_msg = f"drime.DrimeHash_123.{drime_params['exp']}.{unquote(drime_params['ticket'])}".encode()
-    drime_sig = hmac.new(b"test-signing-secret", drime_msg, hashlib.sha256).digest()
-    assert drime_params["sig"] == base64.urlsafe_b64encode(drime_sig).decode().rstrip("=")
 
 
 def test_drime_signed_url_uses_panel_base_when_configured(monkeypatch):
     import config
-    monkeypatch.setattr(config.settings, "download_proxy_base_url", "https://zafar-dl.example.workers.dev")
     monkeypatch.setattr(config.settings, "drime_proxy_base_url", "https://study.example.test")
     monkeypatch.setattr(config.settings, "download_signing_secret", "test-signing-secret")
 
     from auth import make_signed_download_url
 
-    google_url = make_signed_download_url("file-1", "Paper.pdf", ticket="tok-g")
-    assert google_url.startswith("https://zafar-dl.example.workers.dev/dl/google/file-1?")
-
-    drime_url = make_signed_download_url(
-        "hash-1", "Paper.pdf", source="drime", ticket="tok-d"
-    )
+    drime_url = make_signed_download_url("hash-1", "Paper.pdf", ticket="tok-d")
     assert drime_url.startswith("https://study.example.test/dl/drime/hash-1?")
 
 
 def test_a_download_url_cannot_be_minted_without_a_ticket(monkeypatch):
     import config
-    monkeypatch.setattr(config.settings, "download_proxy_base_url", "https://zafar-dl.example.workers.dev")
+    monkeypatch.setattr(config.settings, "drime_proxy_base_url", "https://zafar-dl.example.workers.dev")
     monkeypatch.setattr(config.settings, "download_signing_secret", "test-signing-secret")
 
     import pytest
@@ -198,7 +182,7 @@ def test_a_download_url_cannot_be_minted_without_a_ticket(monkeypatch):
 
 def test_make_signed_download_url_fails_without_signing_config(monkeypatch):
     import config
-    monkeypatch.setattr(config.settings, "download_proxy_base_url", "")
+    monkeypatch.setattr(config.settings, "drime_proxy_base_url", "")
     monkeypatch.setattr(config.settings, "download_signing_secret", "")
 
     import pytest
@@ -219,14 +203,14 @@ def test_download_force_refreshes_stale_tree_before_404(client, monkeypatch, ver
     import routers.drive as drive_router
 
     calls = []
-    fresh_file = {"id": "fresh-file", "name": "Fresh.pdf", "mimeType": "application/pdf", "size": "42", "category": "New"}
+    fresh_file = {"id": "fresh-file", "drime_hash": "fresh-hash", "source": "drime",
+                  "name": "Fresh.pdf", "mimeType": "application/pdf", "size": "42", "category": "New"}
 
-    def list_files(_folder_id, max_depth=6, force_refresh=False):
+    def list_files(section, force_refresh=False):
         calls.append(force_refresh)
         return [fresh_file] if force_refresh else []
 
-    monkeypatch.setattr(drive_router, "list_files_recursive", list_files)
-    monkeypatch.setattr(drive_router, "_section_folder_id", lambda section: "resolved-folder-id")
+    monkeypatch.setattr(drive_router, "_list_section_files", list_files)
     response = client.post(
         "/drive/download/fresh-file?section=papers",
         headers=auth_headers(verified_user_token),
@@ -309,25 +293,24 @@ def test_a_note_cannot_be_downloaded_as_a_paper(client, monkeypatch, verified_us
     import routers.drive as drive_router
 
     papers = [{
-        "id": "file-1",
+        "id": "file-1", "drime_hash": "hash-1", "source": "drime",
         "name": "Paper One.pdf",
         "mimeType": "application/pdf",
         "size": "1000",
         "category": "MSCE Maneb",
     }]
     notes = [{
-        "id": "note-1",
+        "id": "note-1", "drime_hash": "hash-note", "source": "drime",
         "name": "Note One.pdf",
         "mimeType": "application/pdf",
         "size": "1000",
         "category": "Form 1",
     }]
 
-    monkeypatch.setattr(drive_router, "_section_folder_id", lambda section: section)
     monkeypatch.setattr(
         drive_router,
-        "list_files_recursive",
-        lambda folder_id, max_depth=6, force_refresh=False: notes if folder_id == "notes" else papers,
+        "_list_section_files",
+        lambda section, force_refresh=False: notes if section == "notes" else papers,
     )
 
     headers = auth_headers(verified_user_token)
@@ -420,9 +403,8 @@ def test_a_claim_token_cannot_be_forged_or_moved_between_tickets(
 
 
 def test_drime_url_without_panel_base_fails_loudly(monkeypatch):
-    """Drime is panel-only: no panel base means a clear 503, never a Worker link."""
+    """Drime is panel-only: no panel base means a clear 503, never a dead link."""
     import config
-    monkeypatch.setattr(config.settings, "download_proxy_base_url", "https://zafar-dl.example.workers.dev")
     monkeypatch.setattr(config.settings, "drime_proxy_base_url", "")
     monkeypatch.setattr(config.settings, "download_signing_secret", "test-signing-secret")
 
@@ -431,36 +413,6 @@ def test_drime_url_without_panel_base_fails_loudly(monkeypatch):
     from auth import make_signed_download_url
 
     with pytest.raises(HTTPException) as excinfo:
-        make_signed_download_url("hash-1", "Paper.pdf", source="drime", ticket="tok")
+        make_signed_download_url("hash-1", "Paper.pdf", ticket="tok")
     assert excinfo.value.status_code == 503
     assert excinfo.value.headers.get("X-Error-Code") == "drime_proxy_unconfigured"
-
-    # Google links are unaffected and still mint against the Worker base.
-    google_url = make_signed_download_url("file-1", "Paper.pdf", ticket="tok-g")
-    assert google_url.startswith("https://zafar-dl.example.workers.dev/dl/google/file-1?")
-
-
-def test_papers_listing_can_filter_by_source(client, verified_user_token, monkeypatch):
-    import routers.drive as drive_router
-
-    mixed = [
-        {"id": "g1", "name": "Google Paper.pdf", "mimeType": "application/pdf", "size": "10"},
-        {"id": "drime~h1", "name": "Drime Paper.pdf", "mimeType": "application/pdf", "size": "10", "source": "drime"},
-    ]
-    monkeypatch.setattr(
-        drive_router, "_list_section_files", lambda section, force_refresh=False: list(mixed)
-    )
-    headers = auth_headers(verified_user_token)
-
-    all_resp = client.get("/drive/papers?section=papers", headers=headers)
-    assert {p["id"] for p in all_resp.json()} == {"g1", "drime~h1"}
-
-    drime_resp = client.get("/drive/papers?section=papers&source=drime", headers=headers)
-    assert [p["id"] for p in drime_resp.json()] == ["drime~h1"]
-    assert drime_resp.headers["x-total-count"] == "1"
-
-    google_resp = client.get("/drive/papers?section=papers&source=google", headers=headers)
-    assert [p["id"] for p in google_resp.json()] == ["g1"]
-
-    bad = client.get("/drive/papers?section=papers&source=dropbox", headers=headers)
-    assert bad.status_code == 422

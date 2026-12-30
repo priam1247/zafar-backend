@@ -14,7 +14,7 @@ def test_drime_api_lists_mapped_sections_and_nested_marking_keys(monkeypatch):
     monkeypatch.setattr(settings, "drime_primary_folder_names", "Primary")
     monkeypatch.setattr(settings, "drime_root_folder_id", "1016158780")
     monkeypatch.setattr(settings, "drime_workspace_id", 0)
-    monkeypatch.setattr(settings, "drive_cache_ttl_seconds", 60)
+    monkeypatch.setattr(settings, "library_cache_ttl_seconds", 60)
     drime_service.clear_cache()
 
     root = [
@@ -105,7 +105,6 @@ def test_primary_drime_listing_shares_papers_quota_and_signed_flow(
 
     monkeypatch.setattr(settings, "drime_api_key", "test-drime-key")
     monkeypatch.setattr(settings, "drime_proxy_base_url", "https://panel.example.test")
-    monkeypatch.setattr(settings, "drive_root_folder_id", "")
     primary_file = {
         "id": "drime~primary-paper-hash",
         "drime_hash": "primary-paper-hash",
@@ -148,32 +147,6 @@ def test_primary_drime_listing_shares_papers_quota_and_signed_flow(
         assert row.confirmed is True
     finally:
         db.close()
-
-
-def test_google_and_drime_section_scans_run_in_parallel(monkeypatch):
-    import threading
-
-    import routers.drive as drive_router
-    from config import settings
-
-    monkeypatch.setattr(settings, "drive_root_folder_id", "google-root")
-    monkeypatch.setattr(settings, "drime_api_key", "test-drime-key")
-    monkeypatch.setattr(drive_router, "_section_folder_id", lambda _section: "google-section")
-    barrier = threading.Barrier(2)
-
-    def google_list(_folder_id, force_refresh=False):
-        barrier.wait(timeout=2)
-        return [{"id": "google-file"}]
-
-    def drime_list(_section, force_refresh=False):
-        barrier.wait(timeout=2)
-        return [{"id": "drime-file"}]
-
-    monkeypatch.setattr(drive_router, "list_files_recursive", google_list)
-    monkeypatch.setattr(drive_router.drime_service, "list_section_files", drime_list)
-
-    result = drive_router._list_section_files("papers")
-    assert {item["id"] for item in result} == {"google-file", "drime-file"}
 
 
 def test_drime_prefers_a_human_title_over_the_storage_slug(monkeypatch):

@@ -54,8 +54,7 @@ def test_required_secret_values_cannot_be_whitespace(caplog):
         with pytest.raises(ValueError, match="misconfigured") as raised:
             Settings(
                 jwt_secret_key="   ",
-                google_service_account_json="{}",
-                download_proxy_base_url="https://downloads.example.test",
+                drime_proxy_base_url="https://downloads.example.test",
                 download_signing_secret="test-download-signing-secret",
                 smtp_user="test@gmail.com",
                 smtp_pass="test-smtp-password",
@@ -71,8 +70,7 @@ def test_forwarded_proxy_wildcard_is_rejected():
     with pytest.raises(ValueError, match="FORWARDED_ALLOW_IPS"):
         Settings(
             jwt_secret_key="test-secret-do-not-use-in-prod",
-            google_service_account_json="{}",
-            download_proxy_base_url="https://downloads.example.test",
+            drime_proxy_base_url="https://downloads.example.test",
             download_signing_secret="test-download-signing-secret",
             smtp_user="test@gmail.com",
             smtp_pass="test-smtp-password",

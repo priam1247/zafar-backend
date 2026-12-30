@@ -90,9 +90,9 @@ def application(environ, start_response):
         )
 
     parts = path.split("/")
-    # /dl/{source}/{file_id}
-    if len(parts) == 4 and parts[1] == "dl":
-        source, file_id = parts[2], parts[3]
+    # /dl/drime/{file_id} -- the only download source left.
+    if len(parts) == 4 and parts[1] == "dl" and parts[2] == "drime":
+        file_id = parts[3]
         if request.method == "OPTIONS":
             return Response(status=204, headers=_cors_for(request, config))(environ, start_response)
         if request.method != "GET":
@@ -105,7 +105,6 @@ def application(environ, start_response):
             query=query,
             headers={key.lower(): value for key, value in request.headers.items()},
             range_header=request.headers.get("range"),
-            source=source,
             file_id=urllib.parse.unquote(file_id),
             config=config,
         )

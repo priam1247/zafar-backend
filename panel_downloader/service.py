@@ -165,20 +165,20 @@ def config_from(env: dict[str, str] | None = None, env_file: str | None = None) 
 # --- signature ------------------------------------------------------------------
 
 
-def expected_signature(secret: str, source: str, file_id: str, expiry: str, ticket: str) -> str:
-    message = f"{source}.{file_id}.{expiry}.{ticket}".encode()
+def expected_signature(secret: str, file_id: str, expiry: str, ticket: str) -> str:
+    message = f"drime.{file_id}.{expiry}.{ticket}".encode()
     return base64.urlsafe_b64encode(
         hmac.new(secret.encode(), message, hashlib.sha256).digest()
     ).decode().rstrip("=")
 
 
-def verify_signature(secret: str, source: str, file_id: str, expiry: str,
+def verify_signature(secret: str, file_id: str, expiry: str,
                      signature: str, ticket: str) -> bool:
     """Constant-time check. The ticket is part of the message on purpose."""
     if not secret or not signature:
         return False
     return hmac.compare_digest(
-        expected_signature(secret, source, file_id, expiry, ticket), signature
+        expected_signature(secret, file_id, expiry, ticket), signature
     )
 
 
@@ -756,7 +756,7 @@ def _error(status: int, message: str, config: Config, origin: str | None,
 
 
 def handle_download(query: dict[str, list[str]], headers: dict[str, str], range_header: str | None,
-                    source: str, file_id: str, config: Config) -> Reply:
+                    file_id: str, config: Config) -> Reply:
     """The whole contract for one download, with no web framework in the way."""
     origin = headers.get("origin")
 
@@ -766,14 +766,12 @@ def handle_download(query: dict[str, list[str]], headers: dict[str, str], range_
     expiry, signature, ticket = param("exp"), param("sig"), param("ticket")
     name = param("name") or f"{file_id}.pdf"
 
-    if source != "drime":
-        return _error(404, "Not found", config, origin)
     if len(file_id) > MAX_FILE_ID:
         return _error(404, "Not found", config, origin)
     if not ticket or not signature or not expiry:
         return _error(403, "Missing or invalid signature", config, origin)
     # Signature before anything else: a bad link costs nothing and reveals nothing.
-    if not verify_signature(config.secret, source, file_id, expiry, signature, ticket):
+    if not verify_signature(config.secret, file_id, expiry, signature, ticket):
         logger.warning("invalid signature for %s", file_id)
         return _error(403, "Invalid signature", config, origin)
     if is_expired(expiry):

@@ -12,6 +12,9 @@ mangled secret in .env, an HTML error page saved as a PDF, an unexpanded port.
 """
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -50,11 +53,11 @@ def config(**overrides) -> Config:
     return Config(**values)
 
 
-def query_for(file_id="f1", ticket="tok", expires=None, secret=SECRET, source="drime"):
+def query_for(file_id="f1", ticket="tok", expires=None, secret=SECRET):
     expiry = str(expires if expires is not None else int(time.time()) + 600)
     return {
         "exp": [expiry],
-        "sig": [expected_signature(secret, source, file_id, expiry, ticket)],
+        "sig": [expected_signature(secret, file_id, expiry, ticket)],
         "ticket": [ticket],
         "name": ["Book.pdf"],
     }
@@ -64,28 +67,32 @@ def query_for(file_id="f1", ticket="tok", expires=None, secret=SECRET, source="d
 
 
 def test_a_signature_made_with_the_api_secret_verifies():
-    sig = expected_signature(SECRET, "drime", "f1", "1800000000", "tok")
-    assert verify_signature(SECRET, "drime", "f1", "1800000000", sig, "tok")
+    sig = expected_signature(SECRET, "f1", "1800000000", "tok")
+    assert verify_signature(SECRET, "f1", "1800000000", sig, "tok")
 
 
 def test_a_different_secret_does_not_verify():
-    sig = expected_signature("other-secret", "drime", "f1", "1800000000", "tok")
-    assert not verify_signature(SECRET, "drime", "f1", "1800000000", sig, "tok")
+    sig = expected_signature("other-secret", "f1", "1800000000", "tok")
+    assert not verify_signature(SECRET, "f1", "1800000000", sig, "tok")
 
 
 def test_the_ticket_is_inside_the_signature():
     """If it were not, deleting the ticket would skip the allowance entirely."""
-    sig = expected_signature(SECRET, "drime", "f1", "1800000000", "tok")
-    assert not verify_signature(SECRET, "drime", "f1", "1800000000", sig, "different-ticket")
+    sig = expected_signature(SECRET, "f1", "1800000000", "tok")
+    assert not verify_signature(SECRET, "f1", "1800000000", sig, "different-ticket")
 
 
-def test_the_source_is_inside_the_signature():
-    sig = expected_signature(SECRET, "google", "f1", "1800000000", "tok")
-    assert not verify_signature(SECRET, "drime", "f1", "1800000000", sig, "tok")
+def test_the_signature_is_scoped_to_the_drime_message():
+    # A signature over any message other than "drime.{id}.{exp}.{ticket}"
+    # (e.g. a legacy "google...." one) must not verify.
+    legacy = base64.urlsafe_b64encode(
+        hmac.new(SECRET.encode(), b"google.f1.1800000000.tok", hashlib.sha256).digest()
+    ).decode().rstrip("=")
+    assert not verify_signature(SECRET, "f1", "1800000000", legacy, "tok")
 
 
 def test_an_empty_secret_never_verifies():
-    assert not verify_signature("", "drime", "f1", "1", "", "tok")
+    assert not verify_signature("", "f1", "1", "", "tok")
 
 
 @pytest.mark.parametrize("expiry", ["", "abc", None])
@@ -216,7 +223,7 @@ def body_of(reply) -> bytes:
 def test_a_valid_link_streams_the_file(monkeypatch):
     patch_claim(monkeypatch, (200, ""))
     patch_drime(monkeypatch, FakeResponse(b"%PDF-1.4 data", 200, {"Content-Length": "13"}))
-    reply = handle_download(query_for(), {}, None, "drime", "f1", config())
+    reply = handle_download(query_for(), {}, None, "f1", config())
     assert reply.status == 200
     assert body_of(reply) == b"%PDF-1.4 data"
 
@@ -226,7 +233,7 @@ def test_the_first_response_advertises_range_support(monkeypatch):
     instead of resuming after an interruption."""
     patch_claim(monkeypatch, (200, ""))
     patch_drime(monkeypatch, FakeResponse(b"x", 200, {"Content-Length": "1"}))
-    reply = handle_download(query_for(), {}, None, "drime", "f1", config())
+    reply = handle_download(query_for(), {}, None, "f1", config())
     assert reply.headers["Accept-Ranges"] == "bytes"
 
 
@@ -236,7 +243,7 @@ def test_a_206_passes_content_range_through(monkeypatch):
         monkeypatch,
         FakeResponse(b"partial", 206, {"Content-Range": "bytes 10-16/1000", "Content-Length": "7"}),
     )
-    reply = handle_download(query_for(), {}, "bytes=10-16", "drime", "f1", config())
+    reply = handle_download(query_for(), {}, "bytes=10-16", "f1", config())
     assert reply.status == 206
     assert reply.headers["Content-Range"] == "bytes 10-16/1000"
 
@@ -244,7 +251,7 @@ def test_a_206_passes_content_range_through(monkeypatch):
 def test_a_spent_allowance_passes_the_retry_after_through(monkeypatch):
     patch_claim(monkeypatch, (429, "4321"))
     patch_drime(monkeypatch, FakeResponse(b"x", 200))
-    reply = handle_download(query_for(), {}, None, "drime", "f1", config())
+    reply = handle_download(query_for(), {}, None, "f1", config())
     assert reply.status == 429
     assert reply.headers["Retry-After"] == "4321"
     assert json.loads(reply.body)["detail"] == "Daily download limit reached"
@@ -253,19 +260,19 @@ def test_a_spent_allowance_passes_the_retry_after_through(monkeypatch):
 def test_a_rejected_ticket_is_403(monkeypatch):
     patch_claim(monkeypatch, (403, ""))
     patch_drime(monkeypatch, FakeResponse(b"x", 200))
-    assert handle_download(query_for(), {}, None, "drime", "f1", config()).status == 403
+    assert handle_download(query_for(), {}, None, "f1", config()).status == 403
 
 
 def test_an_unreachable_api_is_502(monkeypatch):
     patch_claim(monkeypatch, (502, ""))
     patch_drime(monkeypatch, FakeResponse(b"x", 200))
-    assert handle_download(query_for(), {}, None, "drime", "f1", config()).status == 502
+    assert handle_download(query_for(), {}, None, "f1", config()).status == 502
 
 
 def test_missing_claim_url_refuses_to_serve_free_bytes(monkeypatch):
     patch_claim(monkeypatch, (503, ""))
     patch_drime(monkeypatch, FakeResponse(b"x", 200))
-    assert handle_download(query_for(), {}, None, "drime", "f1", config(claim_url="")).status == 503
+    assert handle_download(query_for(), {}, None, "f1", config(claim_url="")).status == 503
 
 
 def test_a_bad_signature_is_403_and_never_claims(monkeypatch):
@@ -274,7 +281,7 @@ def test_a_bad_signature_is_403_and_never_claims(monkeypatch):
     patch_drime(monkeypatch, FakeResponse(b"x", 200))
     bad = query_for()
     bad["sig"] = ["AAAA"]
-    reply = handle_download(bad, {}, None, "drime", "f1", config())
+    reply = handle_download(bad, {}, None, "f1", config())
     assert reply.status == 403
     assert called == [], "a bad link must not spend an allowance"
 
@@ -282,22 +289,12 @@ def test_a_bad_signature_is_403_and_never_claims(monkeypatch):
 def test_a_stripped_ticket_is_403(monkeypatch):
     q = query_for()
     q["ticket"] = [""]
-    assert handle_download(q, {}, None, "drime", "f1", config()).status == 403
+    assert handle_download(q, {}, None, "f1", config()).status == 403
 
 
 def test_an_expired_link_is_403(monkeypatch):
     q = query_for(expires=int(time.time()) - 10)
-    assert handle_download(q, {}, None, "drime", "f1", config()).status == 403
-
-
-def test_the_google_source_is_refused_on_this_host(monkeypatch):
-    """Only Drime is wired up. Answering 404 for google is honest; pretending to
-    serve it would produce an empty file named .pdf."""
-    patch_claim(monkeypatch, (200, ""))
-    q = query_for(source="drime")
-    sig = expected_signature(SECRET, "google", "f1", q["exp"][0], "tok")
-    q["sig"] = [sig]
-    assert handle_download(q, {}, None, "google", "f1", config()).status == 404
+    assert handle_download(q, {}, None, "f1", config()).status == 403
 
 
 def test_a_drime_outage_is_502_not_an_empty_file(monkeypatch):
@@ -309,7 +306,7 @@ def test_a_drime_outage_is_502_not_an_empty_file(monkeypatch):
         raise UpstreamError("Could not reach Drime", 502)
 
     monkeypatch.setattr("panel_downloader.service.open_drime", boom)
-    assert handle_download(query_for(), {}, None, "drime", "f1", config()).status == 502
+    assert handle_download(query_for(), {}, None, "f1", config()).status == 502
 
 
 # --- fetching from Drime ----------------------------------------------------
@@ -407,7 +404,7 @@ def test_the_api_key_is_never_shown_to_the_person_downloading(monkeypatch):
     try:
         reply = svc.handle_download(
             {"exp": [str(__import__("time").time() + 600)], "sig": ["x"], "ticket": ["t"]},
-            {}, None, "drime", "f1", settings,
+            {}, None, "f1", settings,
         )
     finally:
         svc.claim = original
@@ -848,7 +845,7 @@ def test_a_drime_outage_does_not_spend_the_allowance(monkeypatch):
         raise UpstreamError("Could not reach Drime", 502)
 
     monkeypatch.setattr("panel_downloader.service.open_drime", boom)
-    reply = handle_download(query_for(), {}, None, "drime", "f1", config())
+    reply = handle_download(query_for(), {}, None, "f1", config())
     assert reply.status == 502
     assert claimed == [], "a file Drime never served must not cost an allowance unit"
 
@@ -862,7 +859,7 @@ def test_a_refused_claim_closes_the_upstream_unread(monkeypatch):
 
     patch_claim(monkeypatch, (429, "4321"))
     patch_drime(monkeypatch, TrackingResponse(b"secret-bytes", 200))
-    reply = handle_download(query_for(), {}, None, "drime", "f1", config())
+    reply = handle_download(query_for(), {}, None, "f1", config())
     assert reply.status == 429
     assert closed == [True], "a refused claim must close the upstream, not stream it"
     assert b"secret-bytes" not in reply.body
@@ -877,7 +874,7 @@ def test_a_malformed_range_is_416_and_never_fetches_or_claims(monkeypatch, heade
     monkeypatch.setattr(
         "panel_downloader.service.open_drime", lambda *a, **k: called.append("fetch")
     )
-    reply = handle_download(query_for(), {}, header, "drime", "f1", config())
+    reply = handle_download(query_for(), {}, header, "f1", config())
     assert reply.status == 416
     assert called == [], "a malformed Range must be refused before fetching or claiming"
 
@@ -909,7 +906,7 @@ def test_full_download_is_cached_and_served_locally_afterwards(tmp_path, monkeyp
     _counting_drime(monkeypatch, b"%PDF-CACHED", calls)
     cfg = config(cache_dir=str(tmp_path), cache_max_bytes=10_000)
 
-    first = handle_download(query_for("f1"), {}, None, "drime", "f1", cfg)
+    first = handle_download(query_for("f1"), {}, None, "f1", cfg)
     assert first.status == 200
     assert body_of(first) == b"%PDF-CACHED"
     assert calls == [1]
@@ -919,7 +916,7 @@ def test_full_download_is_cached_and_served_locally_afterwards(tmp_path, monkeyp
         raise AssertionError("upstream must not be called for a cached file")
 
     monkeypatch.setattr("panel_downloader.service.open_drime", forbidden)
-    second = handle_download(query_for("f1", ticket="tok-2"), {}, None, "drime", "f1", cfg)
+    second = handle_download(query_for("f1", ticket="tok-2"), {}, None, "f1", cfg)
     assert second.status == 200
     assert body_of(second) == b"%PDF-CACHED"
 
@@ -932,7 +929,7 @@ def test_cached_download_honours_range_without_touching_upstream(tmp_path, monke
         lambda *a, **k: (_ for _ in ()).throw(AssertionError("no upstream on a cache hit")),
     )
     cfg = config(cache_dir=str(tmp_path), cache_max_bytes=10_000)
-    reply = handle_download(query_for("f1"), {}, "bytes=2-5", "drime", "f1", cfg)
+    reply = handle_download(query_for("f1"), {}, "bytes=2-5", "f1", cfg)
     assert reply.status == 206
     assert reply.headers["Content-Range"] == "bytes 2-5/10"
     assert body_of(reply) == b"2345"
@@ -944,11 +941,11 @@ def test_cached_download_still_claims_before_serving(tmp_path, monkeypatch):
     cfg = config(cache_dir=str(tmp_path), cache_max_bytes=10_000)
 
     patch_claim(monkeypatch, (403, ""))
-    refused = handle_download(query_for("f1"), {}, None, "drime", "f1", cfg)
+    refused = handle_download(query_for("f1"), {}, None, "f1", cfg)
     assert refused.status == 403
 
     patch_claim(monkeypatch, (429, "60"))
-    limited = handle_download(query_for("f1"), {}, None, "drime", "f1", cfg)
+    limited = handle_download(query_for("f1"), {}, None, "f1", cfg)
     assert limited.status == 429
     assert limited.headers["Retry-After"] == "60"
 
@@ -972,7 +969,7 @@ def test_aborted_stream_is_not_cached(tmp_path, monkeypatch):
         lambda *a, **k: Upstream(FlakyResponse(), 200, {"Content-Length": "40"}),
     )
     cfg = config(cache_dir=str(tmp_path), cache_max_bytes=10_000)
-    reply = handle_download(query_for("f1"), {}, None, "drime", "f1", cfg)
+    reply = handle_download(query_for("f1"), {}, None, "f1", cfg)
     assert reply.status == 200
     with pytest.raises(ConnectionResetError):
         body_of(reply)
@@ -994,7 +991,7 @@ def test_truncated_stream_is_not_cached_as_complete(tmp_path, monkeypatch):
         FakeResponse(b"0123456789", 200, {"Content-Length": "40"}),
     )
     cfg = config(cache_dir=str(tmp_path), cache_max_bytes=10_000)
-    reply = handle_download(query_for("f1"), {}, None, "drime", "f1", cfg)
+    reply = handle_download(query_for("f1"), {}, None, "f1", cfg)
     assert reply.status == 200
     # The bytes that did arrive are still streamed to this student...
     assert body_of(reply) == b"0123456789"
@@ -1009,7 +1006,7 @@ def test_range_response_is_not_cached(tmp_path, monkeypatch):
         FakeResponse(b"partial", 206, {"Content-Range": "bytes 2-8/20", "Content-Length": "7"}),
     )
     cfg = config(cache_dir=str(tmp_path), cache_max_bytes=10_000)
-    reply = handle_download(query_for("f1"), {}, "bytes=2-8", "drime", "f1", cfg)
+    reply = handle_download(query_for("f1"), {}, "bytes=2-8", "f1", cfg)
     assert reply.status == 206
     assert body_of(reply) == b"partial"
     assert list(tmp_path.iterdir()) == []
@@ -1030,9 +1027,9 @@ def test_cache_evicts_oldest_files_over_the_limit(tmp_path, monkeypatch):
     monkeypatch.setattr("panel_downloader.service.open_drime", fake)
     cfg = config(cache_dir=str(tmp_path), cache_max_bytes=10)
 
-    assert body_of(handle_download(query_for("fa"), {}, None, "drime", "fa", cfg)) == b"AAAAAA"
+    assert body_of(handle_download(query_for("fa"), {}, None, "fa", cfg)) == b"AAAAAA"
     os.utime(tmp_path / "fa", (1_000_000, 1_000_000))  # make fa unambiguously oldest
-    assert body_of(handle_download(query_for("fb"), {}, None, "drime", "fb", cfg)) == b"BBBBBB"
+    assert body_of(handle_download(query_for("fb"), {}, None, "fb", cfg)) == b"BBBBBB"
 
     assert not (tmp_path / "fa").exists()
     assert (tmp_path / "fb").read_bytes() == b"BBBBBB"
@@ -1043,7 +1040,7 @@ def test_cache_disabled_when_max_bytes_is_zero(tmp_path, monkeypatch):
     calls = []
     _counting_drime(monkeypatch, b"DATA", calls)
     cfg = config(cache_dir=str(tmp_path), cache_max_bytes=0)
-    assert body_of(handle_download(query_for("f1"), {}, None, "drime", "f1", cfg)) == b"DATA"
+    assert body_of(handle_download(query_for("f1"), {}, None, "f1", cfg)) == b"DATA"
     assert calls == [1]
     assert list(tmp_path.iterdir()) == []
 
@@ -1147,7 +1144,7 @@ def test_serving_from_drime_logs_an_activity_line(monkeypatch, caplog):
     patch_drime(monkeypatch, FakeResponse(b"%PDF-1.4 data", 200, {"Content-Length": "13"}))
     with caplog.at_level(logging.INFO, logger="panel_downloader"):
         reply = handle_download(
-            query_for(file_id="logtest1"), {}, None, "drime", "logtest1", config()
+            query_for(file_id="logtest1"), {}, None, "logtest1", config()
         )
     assert reply.status == 200
     assert "served Book.pdf from Drime status=200 bytes=13" in caplog.text
@@ -1159,6 +1156,6 @@ def test_an_invalid_signature_logs_a_warning(monkeypatch, caplog):
     bad = query_for()
     bad["sig"] = ["AAAA"]
     with caplog.at_level(logging.WARNING, logger="panel_downloader"):
-        reply = handle_download(bad, {}, None, "drime", "f1", config())
+        reply = handle_download(bad, {}, None, "f1", config())
     assert reply.status == 403
     assert "invalid signature for f1" in caplog.text

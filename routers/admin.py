@@ -35,7 +35,7 @@ from models import (
     User,
 )
 from routers.auth import _hash_code, _new_code
-from routers.drive import SECTION_FOLDERS, _list_section_files, _resolve_thumbnail_file, library_index
+from routers.drive import SECTIONS, _list_section_files, _resolve_thumbnail_file, library_index
 from site_settings import LIMIT_KEYS, effective_limits, get_admin_settings
 from thumbnails import ThumbnailError, get_thumbnail
 
@@ -1058,7 +1058,7 @@ def download_export(
     else:
         writer.writerow(["id", "name", "section", "category", "size_bytes"])
         files = {}
-        for section in SECTION_FOLDERS:
+        for section in SECTIONS:
             try:
                 for item in _list_section_files(section):
                     if item.get("mimeType") == "application/pdf":

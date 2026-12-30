@@ -107,7 +107,6 @@ cleartext.
 | --- | --- | --- |
 | `email_daily_limit` | 500/day, then **429 until midnight** — locked every student out of signup and password reset | Still counted and logged, but exhaustion no longer fails the request. Gmail's own throttling produces a real delivery error instead. |
 | `MAX_VERIFY_ATTEMPTS` / `MAX_RESET_ATTEMPTS` | 5 per code | Removed; see §3 |
-| `drive_max_depth` | 6 — silently omitted anything nested deeper | No depth bound (verified to 12+ levels); the config field still exists but the walker ignores it (dead config) |
 | `limit_concurrency` | 50 — answered 503 as soon as the count was reached | None |
 | `timeout_keep_alive` | 15 s | 75 s |
 | Drime `_MAX_PAGES` | 1000 pages | Unbounded, terminating on `last_page`/a short page |
