@@ -20,6 +20,17 @@ def get_admin_settings(db: Session) -> AdminSiteSettings | None:
     return db.query(AdminSiteSettings).filter(AdminSiteSettings.id == 1).first()
 
 
+def maintenance_closed(db: Session) -> bool:
+    """Direct (uncached) read of the maintenance flag on an open session.
+
+    The middleware in main.py caches this for 5s because it runs on every
+    request; the auth handlers call this on their own session after other
+    queries have already succeeded, so an exact read is right there.
+    """
+    row = get_admin_settings(db)
+    return bool(row.maintenance) if row is not None else False
+
+
 def effective_limits(db: Session) -> dict[str, int]:
     row = get_admin_settings(db)
     stored = {}

@@ -447,7 +447,13 @@ async def security_headers(request: Request, call_next):
 # Enforced here, in the app, so it covers every endpoint at once and cannot be
 # forgotten in a new router.
 _MAINTENANCE_EXEMPT_PREFIXES = ("/admin",)
-_MAINTENANCE_EXEMPT_PATHS = {"/health", "/health/db", "/site-config"}
+# /auth/login and /auth/google are exempt only so an owner with an expired
+# session can still authenticate (with TOTP) and reopen the site from the
+# admin panel. Their handlers enforce the closure for everyone else,
+# after credential verification — see _refuse_while_maintenance_closed in
+# routers/auth.py. Every other auth flow (register, verify, refresh,
+# forgot/reset) stays closed here.
+_MAINTENANCE_EXEMPT_PATHS = {"/health", "/health/db", "/site-config", "/auth/login", "/auth/google"}
 
 # One short cache: this runs on every request, and the flag changes rarely.
 # Toggling it in the admin panel takes effect within this many seconds, and a
@@ -562,7 +568,13 @@ async def http_error_handler(request: Request, exc: HTTPException):
         headers.setdefault("X-Error-Code", code)
     if exc.status_code == 429:
         headers.setdefault("Retry-After", "60")
-    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail}, headers=headers)
+    content: dict = {"detail": exc.detail}
+    if code == "maintenance":
+        # Same body shape the maintenance middleware sends, so clients see
+        # one closure contract whether the refusal came from the middleware
+        # or from a handler (login/Google sign-in, which exempt owners).
+        content["maintenance"] = True
+    return JSONResponse(status_code=exc.status_code, content=content, headers=headers)
 
 app.include_router(auth_router.router)
 app.include_router(drive_router.router)
