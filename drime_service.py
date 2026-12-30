@@ -177,8 +177,8 @@ def _normalise_file(entry: dict[str, Any], category: str | None) -> dict[str, An
         size = None
 
     return {
-        # `~` cannot occur in a Google Drive file id, so this distinguishes
-        # provider ids without changing the existing PaperOut response shape.
+        # The `drime~` prefix distinguishes Drime ids without changing the
+        # existing PaperOut response shape.
         "id": f"drime~{file_hash}",
         "drime_hash": file_hash,
         "source": "drime",
@@ -206,8 +206,7 @@ def _walk(folder_id: str, folder_name: str, path: tuple[str, ...], depth: int, o
         else:
             # `path` is the chain of folders from the section root down to this
             # file's parent. Length 1 means the file sits directly in the section
-            # root ("Books", "MANEB"), so it has no *sub*folder to name -- the
-            # same thing drive_service._walk(root_id, None, 0) does for Google.
+            # root ("Books", "MANEB"), so it has no *sub*folder to name.
             # Previously this used `path[-1] or folder_name`, which labelled
             # root-level files with the section name itself; the frontend then
             # suppressed it as redundant and badged them "General".
@@ -276,7 +275,7 @@ def list_section_files(section: str, force_refresh: bool = False) -> list[dict[s
 
     root_id = str(settings.drime_root_folder_id)
     cache_key = (root_id, section)
-    ttl = settings.drive_cache_ttl_seconds
+    ttl = settings.library_cache_ttl_seconds
     now = time.monotonic()
     hit = _cache.get(cache_key)
     if not force_refresh and ttl > 0 and hit and now - hit[0] < ttl:

@@ -1,9 +1,7 @@
 import asyncio
 import logging
-import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 
 from conftest import auth_headers
 from fastapi import HTTPException
@@ -101,13 +99,13 @@ def test_six_simultaneous_downloads_cannot_exceed_quota(
     engine.dispose()
 
 
-def test_drive_failures_do_not_echo_folder_or_project_ids(client, fake_drive_tree, verified_user_token, monkeypatch):
+def test_library_failures_do_not_echo_folder_or_project_ids(client, fake_drive_tree, verified_user_token, monkeypatch):
     import routers.drive as drive_router
 
     def failed_walk(*args, **kwargs):
-        raise RuntimeError("Drive project secret-project-123 folder secret-folder-456")
+        raise RuntimeError("Drime workspace secret-project-123 folder secret-folder-456")
 
-    monkeypatch.setattr(drive_router, "list_files_recursive", failed_walk)
+    monkeypatch.setattr(drive_router, "_list_section_files", failed_walk)
     response = client.get("/drive/papers", headers=auth_headers(verified_user_token))
     assert response.status_code == 502
     assert response.json()["detail"] == "The library could not be reached."
@@ -194,53 +192,54 @@ def test_private_docs_are_disabled_by_default(client):
     assert client.get("/openapi.json").status_code == 404
 
 
-def test_drive_health_returns_counts_not_names_or_ids(client, verified_user_token, monkeypatch):
-    import routers.drive as drive_router
+def test_drive_health_reports_drime_counts_not_file_ids(client, verified_user_token, monkeypatch):
+    import config
+    import drime_service
 
-    monkeypatch.setattr(drive_router, "list_children", lambda _root: [
-        {"id": "hidden-folder-id", "name": "Sensitive Name", "mimeType": "application/vnd.google-apps.folder"},
-        {"id": "hidden-file-id", "name": "Private File", "mimeType": "application/pdf"},
+    monkeypatch.setattr(config.settings, "drime_api_key", "test-drime-key")
+    monkeypatch.setattr(drime_service, "_list_children", lambda _root: [
+        {"id": "hidden-folder-id", "name": "Mock", "is_folder": True},
+        {"id": "hidden-folder-2", "name": "Books", "is_folder": True},
+        {"id": "hidden-file-id", "name": "Private File.pdf", "is_folder": False},
     ])
+    counts = {"papers": 3, "primary": 0, "books": 1, "notes": 0, "marking-keys": 0}
+    monkeypatch.setattr(
+        drime_service, "list_section_files",
+        lambda section, force_refresh=False: [{}] * counts[section],
+    )
     response = client.get("/drive/health", headers=auth_headers(verified_user_token))
     assert response.status_code == 200
     body = response.json()
     assert body["connected"] is True
-    assert body["top_level_items_count"] == 2
-    assert body["folders_count"] == 1
-    # No Drive-sourced name or ID is ever echoed -- only the five section names
-    # this code defines itself ("Sensitive Name" is a folder in the Drive tree).
-    assert "hidden-folder-id" not in response.text
-    assert "Sensitive Name" not in response.text
-    assert "hidden-file-id" not in response.text and "Private File" not in response.text
-    # Every expected section is missing here, so the operator gets a list of names.
     assert body["sections_expected"] == 5
-    assert set(body["missing_sections"]) == {"Past Papers", "Primary", "Books", "Notes", "Marking Keys"}
+    # Mock maps to Papers (and, by candidate union, Marking Keys); Books maps
+    # to Books. Primary and Notes have no mapped folder at the root.
+    assert set(body["missing_sections"]) == {"primary", "notes"}
+    assert body["sections_found"] == 3
+    assert body["sources"]["drime"]["counts_by_section"] == counts
+    # File ids/names from the listing are never echoed -- only counts.
+    assert "hidden-file-id" not in response.text
+    assert "Private File" not in response.text
 
 
-def test_drive_health_names_only_the_sections_that_are_actually_missing(
-    client, verified_user_token, monkeypatch
-):
-    """After a root swap, a silently-empty library must look like a misconfiguration.
+def test_drive_health_drime_outage_reports_disconnected_not_502(client, verified_user_token, monkeypatch):
+    """A dead Drime reports connected=false with every section named missing."""
+    import config
+    import drime_service
 
-    Changing DRIVE_ROOT_FOLDER_ID to an unshared or wrong folder lists fine and
-    then resolves every section to nothing, which is indistinguishable from an
-    empty library. Naming the missing sections makes the cause obvious.
-    """
-    import routers.drive as drive_router
+    def boom(_root):
+        raise RuntimeError("drime down secret-project-123")
 
-    monkeypatch.setattr(drive_router, "list_children", lambda _root: [
-        {"id": "id-pp", "name": "Past Papers", "mimeType": "application/vnd.google-apps.folder"},
-        {"id": "id-bk", "name": "books", "mimeType": "application/vnd.google-apps.folder"},
-        {"id": "id-x", "name": "Something Private", "mimeType": "application/vnd.google-apps.folder"},
-    ])
-    body = client.get("/drive/health", headers=auth_headers(verified_user_token)).json()
-    # Case-insensitive match, exactly like find_child_folder.
-    assert "Books" not in body["missing_sections"]
-    assert "Past Papers" not in body["missing_sections"]
-    assert set(body["missing_sections"]) == {"Primary", "Notes", "Marking Keys"}
-    assert body["sections_found"] == 2
-    assert "Something Private" not in str(body)
-
+    monkeypatch.setattr(config.settings, "drime_api_key", "test-drime-key")
+    monkeypatch.setattr(drime_service, "_list_children", boom)
+    response = client.get("/drive/health", headers=auth_headers(verified_user_token))
+    assert response.status_code == 200
+    body = response.json()
+    assert body["connected"] is False
+    assert body["sections_found"] == 0
+    assert set(body["missing_sections"]) == {"papers", "primary", "books", "notes", "marking-keys"}
+    assert body["sources"]["drime"]["connected"] is False
+    assert "secret-project-123" not in response.text
 
 def test_user_out_does_not_expose_internal_username(client, verified_user_token):
     response = client.get("/auth/me", headers=auth_headers(verified_user_token))
@@ -248,49 +247,22 @@ def test_user_out_does_not_expose_internal_username(client, verified_user_token)
     assert "username" not in response.json()
 
 
-def test_worker_uses_authenticated_media_download_and_forwards_range():
+def test_worker_serves_only_the_drime_panel_proxy():
     from pathlib import Path
 
     worker = Path("cloudflare-worker/download-proxy/worker.js").read_text()
-    # The library folder is restricted to the service account, so downloads go
-    # through the authenticated Drive media endpoint. The anonymous uc path
-    # only ever returned HTML pages there -- and was misreported as a size cap.
-    assert "googleapis.com/drive/v3/files/" in worker
-    assert "alt=media" in worker
-    assert "oauth2.googleapis.com/token" in worker
-    assert "GOOGLE_SERVICE_ACCOUNT_JSON" in worker
-    assert "drive.google.com/uc?export=download" not in worker
-    assert "file_too_large" not in worker
-    assert 'request.headers.get("Range")' in worker
-    assert 'upstreamHeaders.set("Range", range)' in worker
+    # The Google Drive media path is gone entirely: no service-account
+    # token exchange, no Drive API fetch, no GOOGLE_SERVICE_ACCOUNT_JSON.
+    assert "googleapis.com/drive/v3/files/" not in worker
+    assert "alt=media" not in worker
+    assert "oauth2.googleapis.com/token" not in worker
+    assert "GOOGLE_SERVICE_ACCOUNT_JSON" not in worker
+    assert "/dl/google" not in worker
+    # What remains is the signed Drime proxy to the panel, Range intact.
+    assert "PANEL_BASE_URL" in worker
+    assert '"Range"' in worker
     assert "cacheEverything: true" not in worker
     assert "cacheTtl: 86400" not in worker
-
-
-def test_drive_walk_has_no_depth_limit(monkeypatch):
-    """Every level of the tree is listed, however deep it goes.
-
-    A depth cap used to omit descendants silently, so material that existed in
-    Drive simply never appeared on the shelf with nothing to explain why.
-    """
-    import drive_service
-    from config import settings
-
-    monkeypatch.setattr(settings, "drive_max_depth", 1)
-    drive_service.clear_cache()
-    children = {
-        "root": [{"id": "folder-1", "name": "One", "mimeType": "application/vnd.google-apps.folder"}],
-        "folder-1": [{"id": "folder-2", "name": "Two", "mimeType": "application/vnd.google-apps.folder"}],
-        "folder-2": [{"id": "folder-3", "name": "Three", "mimeType": "application/vnd.google-apps.folder"}],
-        "folder-3": [{"id": "pdf-deep", "name": "Deep Paper.pdf", "mimeType": "application/pdf"}],
-    }
-    monkeypatch.setattr(drive_service, "list_children", lambda folder: children.get(folder, []))
-    files = drive_service.list_files_recursive("root", force_refresh=True)
-    drive_service.clear_cache()
-
-    assert [f["id"] for f in files] == ["pdf-deep"], files
-    assert files[0]["category"] == "Three"
-
 
 def test_error_code_is_carried_by_exception_not_english_copy():
     from errors import APIError
@@ -304,24 +276,6 @@ def test_error_code_is_carried_by_exception_not_english_copy():
     assert response.headers["x-error-code"] == "email_not_verified"
     plain = asyncio.run(http_error_handler(request, HTTPException(403, "Email not verified")))
     assert "x-error-code" not in plain.headers
-
-
-def test_section_id_cache_uses_tree_ttl(monkeypatch):
-    import routers.drive as drive_router
-    from config import settings
-
-    clock = [100.0]
-    monkeypatch.setattr(settings, "drive_cache_ttl_seconds", 5)
-    monkeypatch.setattr(drive_router, "time", SimpleNamespace(time=lambda: clock[0]))
-    calls = []
-    monkeypatch.setattr(drive_router, "find_child_folder", lambda root, name: calls.append(name) or "folder-id")
-    monkeypatch.setattr(drive_router, "_section_id_cache", {})
-    assert drive_router._section_folder_id("papers") == "folder-id"
-    clock[0] = 104.0
-    assert drive_router._section_folder_id("papers") == "folder-id"
-    clock[0] = 106.0
-    assert drive_router._section_folder_id("papers") == "folder-id"
-    assert len(calls) == 2
 
 
 def test_email_sends_are_counted_and_warned_but_never_block_signup(client, monkeypatch, caplog):
@@ -391,23 +345,22 @@ def test_papers_endpoint_supports_limit_and_offset(client, fake_drive_tree, veri
         {"id": f"pdf-{index}", "name": f"Paper {index}.pdf", "mimeType": "application/pdf", "category": "Class", "size": "10"}
         for index in range(3)
     ]
-    monkeypatch.setattr(drive_router, "list_files_recursive", lambda *_args, **_kwargs: docs)
+    monkeypatch.setattr(drive_router, "_list_section_files", lambda *_args, **_kwargs: docs)
     response = client.get("/drive/papers?section=papers&limit=1&offset=1", headers=auth_headers(verified_user_token))
     assert response.status_code == 200
     assert [item["id"] for item in response.json()] == ["pdf-1"]
     assert response.headers["x-total-count"] == "3"
 
 
-def test_papers_total_count_covers_both_sources_and_category_filters(
+def test_papers_total_count_covers_category_filters(
     client, verified_user_token, monkeypatch
 ):
     import routers.drive as drive_router
 
-    # This is the combined Google + Drime result set before server pagination.
     combined = [
-        {"id": "google-1", "name": "Primary Paper 1.pdf", "mimeType": "application/pdf", "category": "Standard 8"},
-        {"id": "drime-1", "name": "Primary Paper 2.pdf", "mimeType": "application/pdf", "category": "Standard 8"},
-        {"id": "google-2", "name": "Other Paper.pdf", "mimeType": "application/pdf", "category": "Standard 7"},
+        {"id": "item-1", "name": "Primary Paper 1.pdf", "mimeType": "application/pdf", "category": "Standard 8"},
+        {"id": "item-2", "name": "Primary Paper 2.pdf", "mimeType": "application/pdf", "category": "Standard 8"},
+        {"id": "item-3", "name": "Other Paper.pdf", "mimeType": "application/pdf", "category": "Standard 7"},
     ]
     monkeypatch.setattr(drive_router, "_list_section_files", lambda *_args, **_kwargs: combined)
 
@@ -429,8 +382,7 @@ def test_drive_list_routes_are_not_rate_limited(client, verified_user_token, mon
     """
     import routers.drive as drive_router
 
-    monkeypatch.setattr(drive_router, "_section_folder_id", lambda _section: "resolved-folder-id")
-    monkeypatch.setattr(drive_router, "list_files_recursive", lambda *_a, **_kw: [])
+    monkeypatch.setattr(drive_router, "_list_section_files", lambda *_a, **_kw: [])
     headers = auth_headers(verified_user_token)
     for _ in range(60):
         assert client.get("/drive/papers", headers=headers).status_code == 200
@@ -543,48 +495,6 @@ def test_username_generation_treats_like_wildcards_as_literals(client, db_sessio
     assert names["axb@gmail.com"] == "axb"
 
 
-def test_expired_drive_tree_is_served_while_it_refreshes(monkeypatch):
-    """M-12: one cold rebuild must not stall every section's listing.
-
-    The tree cache is global with a 6-hour TTL. When it expired, every request
-    queued behind a single lock while the whole tree was walked again — hundreds
-    of sequential Drive calls — and uvicorn started shedding at
-    limit_concurrency=50. An expired-but-recent cache is now served immediately
-    while one background thread refreshes it.
-    """
-    import threading
-
-    import drive_service
-    from config import settings
-
-    calls = {"n": 0}
-    refreshed = threading.Event()
-
-    def slow_children(_parent_id):
-        calls["n"] += 1
-        if calls["n"] > 1:
-            refreshed.set()
-        return [{"id": "f1", "name": "Paper.pdf", "mimeType": "application/pdf"}]
-
-    monkeypatch.setattr(drive_service, "list_children", slow_children)
-    monkeypatch.setattr(settings, "drive_cache_ttl_seconds", 1)
-    drive_service.clear_cache()
-
-    drive_service.list_files_recursive("root")          # cold walk
-    time.sleep(1.2)                                     # TTL expired, inside the stale window
-
-    started = time.monotonic()
-    served = drive_service.list_files_recursive("root")  # must not block
-    elapsed = time.monotonic() - started
-
-    assert elapsed < 0.2, f"expired cache still waited {elapsed:.2f}s for the rebuild"
-    assert len(served) == 1
-    assert refreshed.wait(5), "no background refresh was started"
-    # Exactly one extra walk, no matter how many requests hit the stale window.
-    time.sleep(0.1)
-    assert calls["n"] == 2
-
-
 def _shelf_fixture(monkeypatch, names):
     import routers.drive as drive_router
 
@@ -672,52 +582,6 @@ def test_papers_sort_param_is_validated(client, verified_user_token, monkeypatch
     assert response.status_code == 422
 
 
-def test_drive_walk_survives_a_folder_cycle(monkeypatch):
-    """A shortcut pointing at an ancestor must not take the library down.
-
-    Removing the depth cap removed the only accidental backstop: with no bound
-    at all, a cyclic folder graph recursed until RecursionError, so *every*
-    listing for that section failed. The visited-id set is the real bound.
-    """
-    import drive_service
-
-    drive_service.clear_cache()
-    children = {
-        "root": [{"id": "A", "name": "A", "mimeType": "application/vnd.google-apps.folder"}],
-        "A": [
-            {"id": "B", "name": "B", "mimeType": "application/vnd.google-apps.folder"},
-            {"id": "pdf-a", "name": "A Paper.pdf", "mimeType": "application/pdf"},
-        ],
-        "B": [
-            # A shortcut/link that points back at the grandparent.
-            {"id": "A", "name": "A again", "mimeType": "application/vnd.google-apps.folder"},
-            {"id": "pdf-b", "name": "B Paper.pdf", "mimeType": "application/pdf"},
-        ],
-    }
-    monkeypatch.setattr(drive_service, "list_children", lambda folder: list(children.get(folder, [])))
-    files = drive_service.list_files_recursive("root", force_refresh=True)
-    drive_service.clear_cache()
-
-    assert sorted(f["id"] for f in files) == ["pdf-a", "pdf-b"]
-
-
-def test_drive_shortcut_entries_are_skipped_not_listed(monkeypatch):
-    """A shortcut is not downloadable, so it must not appear as a dead row."""
-    import drive_service
-
-    drive_service.clear_cache()
-    children = {
-        "root": [
-            {"id": "sc-1", "name": "Shortcut.pdf", "mimeType": "application/vnd.google-apps.shortcut"},
-            {"id": "pdf-1", "name": "Real.pdf", "mimeType": "application/pdf"},
-        ],
-    }
-    monkeypatch.setattr(drive_service, "list_children", lambda folder: list(children.get(folder, [])))
-    files = drive_service.list_files_recursive("root", force_refresh=True)
-    drive_service.clear_cache()
-    assert [f["id"] for f in files] == ["pdf-1"]
-
-
 def test_broadcast_reuses_one_smtp_session_and_stops_at_daily_ceiling(db_session, monkeypatch):
     import email_utils
     from config import settings
@@ -802,61 +666,3 @@ def test_broadcast_with_image_sends_html_and_inline_image(db_session, monkeypatc
     assert "text/plain" in types
     html_part = next(part for part in parts if part.get_content_type() == "text/html")
     assert "cid:announcement-image" in html_part.get_content()
-
-
-def test_drive_health_reports_each_source_separately(client, verified_user_token, monkeypatch):
-    import config
-    import drime_service
-    import routers.drive as drive_router
-
-    monkeypatch.setattr(drive_router, "list_children", lambda _root: [])
-    monkeypatch.setattr(config.settings, "drime_api_key", "test-drime-key")
-    monkeypatch.setattr(
-        drime_service,
-        "_list_children",
-        lambda root: [
-            {"id": 1, "name": "Books", "is_folder": True},
-            {"id": 2, "name": "Random Dump", "is_folder": True},
-            {"id": 3, "name": "some file.pdf", "is_folder": False},
-        ],
-    )
-    monkeypatch.setattr(
-        drime_service,
-        "list_section_files",
-        lambda section, force_refresh=False: [{"id": "x"}] if section == "books" else [],
-    )
-
-    body = client.get("/drive/health", headers=auth_headers(verified_user_token)).json()
-    assert body["sources"]["google"]["connected"] is True
-    assert body["sources"]["google"]["missing_sections"] == body["missing_sections"]
-    drime = body["sources"]["drime"]
-    assert drime["configured"] is True
-    assert drime["connected"] is True
-    assert drime["root_folders"] == ["Books", "Random Dump"]
-    assert drime["counts_by_section"] == {
-        "papers": 0, "primary": 0, "books": 1, "notes": 0, "marking-keys": 0,
-    }
-
-
-def test_drive_health_google_outage_no_longer_hides_drime(client, verified_user_token, monkeypatch):
-    """A dead Google Drive must report google-down + drime-up, not a bare 502."""
-    import config
-    import drime_service
-    import routers.drive as drive_router
-
-    def boom(_root):
-        raise RuntimeError("drive down")
-
-    monkeypatch.setattr(drive_router, "list_children", boom)
-    monkeypatch.setattr(config.settings, "drime_api_key", "test-drime-key")
-    monkeypatch.setattr(drime_service, "_list_children", lambda root: [])
-    monkeypatch.setattr(
-        drime_service, "list_section_files", lambda section, force_refresh=False: []
-    )
-
-    response = client.get("/drive/health", headers=auth_headers(verified_user_token))
-    assert response.status_code == 200
-    body = response.json()
-    assert body["connected"] is False
-    assert body["sources"]["google"]["connected"] is False
-    assert body["sources"]["drime"]["connected"] is True

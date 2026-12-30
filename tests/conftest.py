@@ -14,9 +14,8 @@ import pytest
 TEST_ENV = {
     "DATABASE_URL": "sqlite:///:memory:",
     "JWT_SECRET_KEY": "test-secret-do-not-use-in-prod",
-    "DRIVE_ROOT_FOLDER_ID": "root-folder-id",
-    "GOOGLE_SERVICE_ACCOUNT_JSON": "{}",
-    "DOWNLOAD_PROXY_BASE_URL": "https://downloads.example.test",
+    "DRIME_API_KEY": "test-drime-key",
+    "DRIME_PROXY_BASE_URL": "https://downloads.example.test",
     "DOWNLOAD_SIGNING_SECRET": "test-download-signing-secret",
     "SMTP_USER": "test@gmail.com",
     "SMTP_PASS": "test-smtp-password",
@@ -104,28 +103,29 @@ def client(db_session, monkeypatch):
 @pytest.fixture()
 def fake_drive_tree(monkeypatch):
     """
-    Stands in for drive_service.list_files_recursive so tests never hit
-    the real Google Drive API / need real service-account credentials.
+    Stands in for drime_service.list_section_files so tests never hit
+    the real Drime API / need real credentials. Items keep the short
+    test ids (file-1/file-2) the suite routes by, with Drime fields
+    attached the way the real adapter emits them.
     """
-    import drive_service
-    import routers.drive as drive_router
+    import drime_service
 
     files = [
-        {"id": "file-1", "name": "Paper One.pdf", "mimeType": "application/pdf",
+        {"id": "file-1", "drime_hash": "hash-1", "source": "drime",
+         "name": "Paper One.pdf", "mimeType": "application/pdf",
          "size": "1000", "category": "MSCE Maneb"},
-        {"id": "file-2", "name": "Book One.pdf", "mimeType": "application/pdf",
+        {"id": "file-2", "drime_hash": "hash-2", "source": "drime",
+         "name": "Book One.pdf", "mimeType": "application/pdf",
          "size": "2000", "category": "Books"},
     ]
 
     calls = {"count": 0}
 
-    def _fake_list_files_recursive(folder_id, max_depth=6, force_refresh=False):
+    def _fake_list_section_files(section, force_refresh=False):
         calls["count"] += 1
-        return files
+        return list(files)
 
-    monkeypatch.setattr(drive_service, "list_files_recursive", _fake_list_files_recursive)
-    monkeypatch.setattr(drive_router, "list_files_recursive", _fake_list_files_recursive)
-    monkeypatch.setattr(drive_router, "_section_folder_id", lambda section: "resolved-folder-id")
+    monkeypatch.setattr(drime_service, "list_section_files", _fake_list_section_files)
     return calls
 
 

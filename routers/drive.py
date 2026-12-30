@@ -2,7 +2,6 @@ import logging
 import re
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -18,7 +17,6 @@ from auth import (
 )
 from config import settings
 from database import get_db
-from drive_service import find_child_folder, list_children, list_files_recursive
 from errors import APIError
 from models import DownloadLog, SearchLog, User
 from routers.auth import _quota_out
@@ -34,16 +32,9 @@ from thumbnails import (
 router = APIRouter(prefix="/drive", tags=["drive"])
 logger = logging.getLogger(__name__)
 
-# Matches the real "Zafar Materials (Sorted)" top-level layout and the
-# dashboard sidebar's nav sections. ?section=<key> picks which subtree
-# to list.
-SECTION_FOLDERS = {
-    "papers": "Past Papers",
-    "primary": "Primary",
-    "books": "Books",
-    "notes": "Notes",
-    "marking-keys": "Marking Keys",
-}
+# The dashboard sidebar's nav sections. ?section=<key> picks which
+# section to list from Drime (folder-name mapping lives in drime_service).
+SECTIONS = ("papers", "primary", "books", "notes", "marking-keys")
 
 # Primary School is its own browse section but shares the established papers
 # allowance; it does not create a second way to spend a new daily quota.
@@ -55,153 +46,13 @@ SECTION_QUOTA_CATEGORY = {
     "marking-keys": "marking_keys",
 }
 
-# section -> (resolved_at, folder_id). Uses the same TTL as the Drive tree.
-_section_id_cache: dict[str, tuple[float, str]] = {}
-_section_lock = threading.Lock()
-
-
-def _section_folder_id(section: str) -> str:
-    folder_name = SECTION_FOLDERS.get(section)
-    if folder_name is None:
-        raise APIError(status_code=400, detail=f"Unknown section '{section}'", code="section_unknown")
-
-    hit = _section_id_cache.get(section)
-    if hit and time.time() - hit[0] < settings.drive_cache_ttl_seconds:
-        return hit[1]
-
-    with _section_lock:
-        hit = _section_id_cache.get(section)
-        if hit and time.time() - hit[0] < settings.drive_cache_ttl_seconds:
-            return hit[1]
-        folder_id = find_child_folder(settings.drive_root_folder_id, folder_name)
-        if folder_id is None:
-            raise APIError(
-                status_code=404,
-                detail="The requested library section is unavailable.",
-                code="section_unknown",
-            )
-        _section_id_cache[section] = (time.time(), folder_id)
-        return folder_id
-
-
-def _require_root():
-    if not settings.drive_root_folder_id and not settings.drime_api_key:
+def _require_library():
+    if not settings.drime_api_key:
         raise APIError(
             status_code=500,
             detail="The library is not configured.",
             code="library_unavailable",
         )
-
-
-# Folder names that mark a marking key, in Drive as well as Drime. Matched
-# against the file's own folder name: "Biology 2023 Marking Scheme" and
-# "Mark Scheme" both count.
-_MARKING_NAME = re.compile(
-    r"\bmark(?:ing)?\s*(?:keys?|schemes?)\b|\bmark\s*schemes?\b", re.IGNORECASE
-)
-
-
-def _optional_section_folder_id(section: str) -> tuple[str | None, Exception | None]:
-    """Resolve a section folder, tolerating its absence.
-
-    Goes through _section_folder_id so the caching and the error contract stay in
-    one place. Returns (id or None, the error to re-raise if nothing resolves).
-    """
-    try:
-        return _section_folder_id(section), None
-    except APIError as exc:
-        return None, exc
-
-
-def _list_google_section_files(section: str, force_refresh: bool) -> list[dict]:
-    if not settings.drive_root_folder_id:
-        return []
-
-    if section == "marking-keys":
-        # Drive stores marking schemes two ways, and both are real:
-        #   troy website / Marking Keys / Biology 2023.pdf        (own folder)
-        #   troy website / Past Papers / MANEB / Biology 2023 /
-        #                                  Biology 2023 Marking Scheme.pdf
-        # Looking only in a folder named "Marking Keys" silently reported an
-        # empty section while the papers next to those schemes listed fine --
-        # Drime already searched both places, so the two sources disagreed.
-        found: list[dict] = []
-        seen_ids: set[str] = set()
-        seen_folders: set[str] = set()
-        first_error: Exception | None = None
-
-        own_folder, own_error = _optional_section_folder_id("marking-keys")
-        if own_folder:
-            seen_folders.add(own_folder)
-            for item in list_files_recursive(own_folder, force_refresh=force_refresh):
-                if item["id"] not in seen_ids:
-                    seen_ids.add(item["id"])
-                    found.append(item)
-        else:
-            first_error = own_error
-
-        papers_folder, _ = _optional_section_folder_id("papers")
-        if papers_folder and papers_folder not in seen_folders:
-            # Reuse the cached papers walk: no extra Drive traffic. This is a
-            # best-effort extra source, not the section's contract, so a
-            # failure in one subfolder must not hide the own-folder results.
-            try:
-                for item in list_files_recursive(papers_folder, force_refresh=force_refresh):
-                    if item["id"] in seen_ids:
-                        continue
-                    # Either the folder it sits in ("Mark Schemes/") or its own
-                    # filename ("Biology 2023 Marking Scheme.pdf") can mark it as a
-                    # scheme. Drive libraries use both, often in the same tree.
-                    label = f"{item.get('category') or ''} {item.get('name') or ''}"
-                    if _MARKING_NAME.search(label):
-                        seen_ids.add(item["id"])
-                        found.append(item)
-            except Exception as exc:  # noqa: BLE001 - keep own-folder results
-                logger.warning("Marking-keys papers scan failed; own-folder results kept: %s", exc)
-
-        if not own_folder and not papers_folder:
-            if settings.drime_api_key:
-                # A Drime-only library: Google legitimately has no such folder.
-                return []
-            assert first_error is not None
-            raise first_error
-        # The section's own folder did not resolve. Past Papers is reachable,
-        # but the scan only matches files explicitly named like schemes -- the
-        # real subfolders (Marking Keys/MK MSCE Mock, MK JCE, ...) never reach
-        # the scan because they live inside the folder that failed to resolve.
-        # Returning an empty list here would surface a misconfigured section as
-        # "No marking keys" on the shelf; fail loudly instead, so the error is
-        # visible. In a dual-source deployment the other source is settled
-        # independently (never by this branch), so its files still show.
-        # A partially resolved section -- own folder missing but the scan
-        # matched schemes -- is returned as-is: a degraded answer that is
-        # honest about what it found.
-        if not own_folder and not found:
-            assert first_error is not None
-            raise first_error
-        return found
-
-    try:
-        folder_id = _section_folder_id(section)
-    except APIError as exc:
-        # A section may exist only in Drime while Google Drive remains
-        # configured for the other sections.
-        if exc.code == "section_unknown" and settings.drime_api_key:
-            return []
-        raise
-    return list_files_recursive(folder_id, force_refresh=force_refresh)
-
-
-def _settle(future, source: str) -> tuple[list[dict], Exception | None]:
-    """Return (files, error) for one library source without letting it escape."""
-    try:
-        return future.result(), None
-    except Exception as exc:  # noqa: BLE001 — deliberately contained per source
-        # First line only, capped: upstream errors embed whole response bodies,
-        # and a down source would otherwise spam multi-line JSON per request.
-        detail = str(exc).splitlines()[0][:200] if str(exc) else type(exc).__name__
-        logger.warning("Library source %s failed; returning the other source only: %s", source, detail)
-        return [], exc
 
 
 _LIBRARY_INDEX_TTL_SECONDS = 120
@@ -212,12 +63,13 @@ _library_index_lock = threading.Lock()
 def library_index() -> dict[str, dict]:
     """One id -> item map for the whole library, rebuilt at most every 2 minutes.
 
-    Validating a single file id used to walk all five sections across both
-    sources on every request (intake reports, admin featured ids): 10 recursive
-    listings to answer "does this file exist?". The per-section caches already
-    make one walk cheap, but ten of them per request is still ten cache lookups
-    and, on a cold cache, two full recursive Drive walks. Build the flat index
-    once and share it; entries are only used for existence and display names.
+    Validating a single file id used to walk all five sections on every
+    request (intake reports, admin featured ids): five recursive listings
+    to answer "does this file exist?". The per-section caches already
+    make one walk cheap, but five of them per request is still five cache
+    lookups and, on a cold cache, a full recursive Drime walk. Build the
+    flat index once and share it; entries are only used for existence and
+    display names.
     """
     now = time.monotonic()
     cached = _library_index.get("default")
@@ -226,7 +78,7 @@ def library_index() -> dict[str, dict]:
 
     index: dict[str, dict] = {}
     errors: list[Exception] = []
-    for section in SECTION_FOLDERS:
+    for section in SECTIONS:
         try:
             for item in _list_section_files(section):
                 item_id = item.get("id")
@@ -254,99 +106,57 @@ def find_library_file(file_id: str) -> dict | None:
 
 
 def _list_section_files(section: str, force_refresh: bool = False) -> list[dict]:
-    """List the requested section from each enabled source concurrently."""
+    """List the requested section from Drime, the only library source."""
     if force_refresh:
         _reset_library_index()
-    if section not in SECTION_FOLDERS:
+    if section not in SECTIONS:
         raise APIError(status_code=400, detail=f"Unknown section '{section}'", code="section_unknown")
-
-    # The source adapters maintain independent section-scoped caches. On a
-    # cold cache, parallel requests make first-page latency the slower source's
-    # latency rather than the sum of Google and Drime latency.
-    if settings.drive_root_folder_id and settings.drime_api_key:
-        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="library-source") as pool:
-            google_future = pool.submit(_list_google_section_files, section, force_refresh)
-            drime_future = pool.submit(drime_service.list_section_files, section, force_refresh)
-            # Each source is independent, so one failing must not empty the
-            # library. Drime is the optional second source: when it has a bad day
-            # (429/5xx are mapped to RuntimeError in drime_service), Google's
-            # results are still perfectly good. Before this, `google + drime`
-            # raised and every section answered 502 for every user.
-            google_files, google_error = _settle(google_future, "Google Drive")
-            drime_files, drime_error = _settle(drime_future, "Drime")
-            if google_error and drime_error:
-                # Nothing usable from either source: this is a genuine outage.
-                raise google_error
-            return google_files + drime_files
-
-    if settings.drive_root_folder_id:
-        return _list_google_section_files(section, force_refresh)
-    if settings.drime_api_key:
-        return drime_service.list_section_files(section, force_refresh)
-    return []
+    return drime_service.list_section_files(section, force_refresh)
 
 
 @router.get("/health")
 def drive_health(current_user: User = Depends(get_current_user)):
     """
-    Per-source library diagnosability: is Google Drive reachable, is Drime
-    reachable, and how much does each hold? Requires login (like everything
-    else) so this can't be used to probe the structure by an outsider.
+    Library diagnosability: is Drime reachable, and are the section
+    folders mapped? Requires login (like everything else) so this can't
+    be used to probe the structure by an outsider.
 
-    The top-level fields keep describing Google Drive (existing consumers);
-    the "sources" breakdown is the part to read when a download fails --
-    one source being down no longer hides behind the other source's files
-    in the merged listing, and neither outage turns this endpoint into a
-    bare 502.
+    Top-level fields keep the shape existing consumers read (connected,
+    sections_found/expected, missing_sections); `sources.drime` carries
+    the fuller per-section counts. A section is "missing" when none of
+    its configured folder names is present at the Drime root — a wrong
+    root or folder-name mapping lists fine and resolves every section to
+    nothing, which looks like an empty library unless it is named.
     """
-    _require_root()
-    google = {
-        "connected": False,
-        "top_level_items_count": 0,
-        "folders_count": 0,
-        "sections_found": 0,
-        "sections_expected": len(SECTION_FOLDERS),
-        "missing_sections": list(SECTION_FOLDERS.values()),
-    }
-    try:
-        children = list_children(settings.drive_root_folder_id)
-    except Exception:
-        logger.exception("Drive listing failed")
+    _require_library()
+    drime = _drime_health()
+    connected = drime.get("connected") is True
+    if connected:
+        present = {name.casefold() for name in drime.get("root_folders", [])}
+        missing = []
+        for section in SECTIONS:
+            names = drime_service._folder_names(section)
+            if section == "papers":
+                names = names - drime_service._folder_names("primary")
+            elif section == "marking-keys":
+                names = names | drime_service._folder_names("papers")
+            if not names & present:
+                missing.append(section)
     else:
-        folders = sum(1 for child in children if child.get("mimeType") == "application/vnd.google-apps.folder")
-        # Name *which* expected sections are missing, not just how many folders exist.
-        # Changing DRIVE_ROOT_FOLDER_ID used to fail silently: a wrong or unshared root
-        # lists fine and then every section resolves to nothing, which looks like an
-        # empty library rather than a misconfiguration. Names only, never IDs.
-        present_names = {
-            str(child.get("name") or "").strip().casefold()
-            for child in children
-            if child.get("mimeType") == "application/vnd.google-apps.folder"
-        }
-        missing = [
-            folder_name for folder_name in SECTION_FOLDERS.values()
-            if folder_name.strip().casefold() not in present_names
-        ]
-        google.update(
-            connected=True,
-            top_level_items_count=len(children),
-            folders_count=folders,
-            sections_found=len(SECTION_FOLDERS) - len(missing),
-            missing_sections=missing,
-        )
+        missing = list(SECTIONS)
     return {
-        "connected": google["connected"],
-        "top_level_items_count": google["top_level_items_count"],
-        "folders_count": google["folders_count"],
-        "sections_found": google["sections_found"],
-        "sections_expected": google["sections_expected"],
-        "missing_sections": google["missing_sections"],
-        "sources": {"google": google, "drime": _drime_health()},
+        "connected": connected,
+        "top_level_items_count": drime.get("top_level_items_count", 0),
+        "folders_count": drime.get("folders_count", 0),
+        "sections_found": len(SECTIONS) - len(missing),
+        "sections_expected": len(SECTIONS),
+        "missing_sections": missing,
+        "sources": {"drime": drime},
     }
 
 
 def _drime_health() -> dict:
-    """Drime half of /drive/health: configured, reachable, files per section.
+    """Drime probe for /drive/health: configured, reachable, counts per section.
 
     Root folder names are included on purpose: Drime sections are mapped by
     folder name, so seeing the actual root names is how a mis-mapped or
@@ -367,7 +177,7 @@ def _drime_health() -> dict:
         }
     )
     counts: dict[str, int | None] = {}
-    for section in SECTION_FOLDERS:
+    for section in SECTIONS:
         try:
             counts[section] = len(drime_service.list_section_files(section))
         except Exception:  # noqa: BLE001 -- one bad section must not sink the probe
@@ -375,6 +185,8 @@ def _drime_health() -> dict:
     return {
         "configured": True,
         "connected": True,
+        "top_level_items_count": len(root_entries),
+        "folders_count": len(folders),
         "root_folders": folders,
         "counts_by_section": counts,
     }
@@ -383,7 +195,7 @@ def _drime_health() -> dict:
 # --- Library ordering -------------------------------------------------------
 # The frontend (ShelfScreen) sorts what it has loaded, but pagination slices
 # server-side, so ordering must also happen *here* — otherwise page 1 of a
-# 1,000-file shelf is whatever order Drive and Drime happened to return, and a
+# 1,000-file shelf is whatever order Drime happened to return, and a
 # student paging through sees `1Bp DN-1Bp DN`-style hash names before the A-Z
 # titles. This mirrors src/lib/utils.ts compareShelfTitles exactly: strip .pdf,
 # treat "_" as a space, letters before digits/symbols, natural numeric order,
@@ -439,7 +251,6 @@ def list_papers(
     response: Response,
     section: str = "papers",
     category: str | None = None,
-    source: str | None = Query(None, pattern="^(google|drime)$"),
     q: str | None = None,
     sort: str = Query("name-asc", pattern="^(name-asc|name-desc|size-desc|size-asc)$"),
     limit: int = Query(50, ge=1, le=200),
@@ -458,23 +269,22 @@ def list_papers(
     matches (case-insensitive). ?q=<text> filters by filename, case-
     insensitive substring match, applied server-side across the selected
     section. `limit`/`offset` support incremental pages; the default is 50.
-    `X-Total-Count` reports the combined-source result count after filters and
+    `X-Total-Count` reports the result count after filters and
     before pagination, for showing an accurate total while pages load lazily.
-    `?source=google|drime` restricts the listing to one library source.
     """
     # Account-keyed only: the deployment has no trustworthy client IP (uvicorn
     # does not trust X-Forwarded-For from Koyeb's mesh), so an "IP" bucket is one
     # global bucket shared by every student. A 2000/min global ceiling let ~9
     # accounts throttle the whole school's listing; per-account keys make the
     # limit apply to the account that caused it.
-    _require_root()
+    _require_library()
     try:
         files = _list_section_files(section)  # section-scoped, warm caches are fast
     except HTTPException:
         raise
     except Exception:
-        logger.exception("Drive listing failed")
-        raise APIError(status_code=502, detail="The library could not be reached.", code="drive_unreachable")
+        logger.exception("Library listing failed")
+        raise APIError(status_code=502, detail="The library could not be reached.", code="library_unreachable")
 
     if category:
         cl = category.strip().lower()
@@ -482,16 +292,10 @@ def list_papers(
     if q:
         ql = q.strip().lower()
         files = [f for f in files if ql in f["name"].lower()]
-    if source:
-        # Split view by library source: google = Worker/Drive files,
-        # drime = panel/Drime files. Absent files carry no source tag and
-        # are Google by definition (drive_service never tags its entries).
-        files = [f for f in files if (f.get("source") or "google") == source]
-
     pdf_files = [f for f in files if f.get("mimeType") == "application/pdf"]
     # Sort *before* slicing: offset/limit is meaningless on an unordered list,
-    # and page boundaries would otherwise differ between requests as the Drive
-    # and Drime caches refresh independently.
+    # and page boundaries would otherwise differ between requests as the
+    # Drime cache refreshes.
     pdf_files = _sorted_papers(pdf_files, sort)
     total_count = len(pdf_files)
     # Keep real, server-side zero-result search terms for the admin upload
@@ -538,14 +342,14 @@ def list_categories(
     current_user: User = Depends(get_current_user),
 ):
     """Return the sorted immediate-parent folder names in a section."""
-    _require_root()
+    _require_library()
     try:
         files = _list_section_files(section)
     except HTTPException:
         raise
     except Exception:
-        logger.exception("Drive listing failed")
-        raise APIError(status_code=502, detail="The library could not be reached.", code="drive_unreachable")
+        logger.exception("Library listing failed")
+        raise APIError(status_code=502, detail="The library could not be reached.", code="library_unreachable")
     return sorted(
         {
             f["category"].strip()
@@ -580,11 +384,11 @@ def home_summary(
     which every section fails raises (502, matching /drive/papers).
     """
     del current_user
-    _require_root()
+    _require_library()
 
     pdf_files: dict[str, list[dict]] = {}
     errors: list[Exception] = []
-    for section in SECTION_FOLDERS:
+    for section in SECTIONS:
         try:
             files = _list_section_files(section)
             pdf_files[section] = [f for f in files if f.get("mimeType") == "application/pdf"]
@@ -596,7 +400,7 @@ def home_summary(
         raise APIError(
             status_code=502,
             detail="The library could not be reached.",
-            code="drive_unreachable",
+            code="library_unreachable",
         )
 
     # Section order mirrors the landing's own resolution order, and ids are
@@ -638,7 +442,7 @@ def _resolve_thumbnail_file(file_id: str, section: str | None):
     named that exact section, in which case the outage is a 502 rather than a
     misleading 404.
     """
-    sections = [section] if section else list(SECTION_FOLDERS)
+    sections = [section] if section else list(SECTIONS)
     failures = 0
     for candidate in sections:
         try:
@@ -654,7 +458,7 @@ def _resolve_thumbnail_file(file_id: str, section: str | None):
                 raise APIError(
                     status_code=502,
                     detail="The library could not be reached.",
-                    code="drive_unreachable",
+                    code="library_unreachable",
                 )
             logger.warning("Thumbnail: section %s unavailable", candidate)
             failures += 1
@@ -666,7 +470,7 @@ def _resolve_thumbnail_file(file_id: str, section: str | None):
         raise APIError(
             status_code=502,
             detail="The library could not be reached.",
-            code="drive_unreachable",
+            code="library_unreachable",
         )
     return None, None
 
@@ -684,7 +488,7 @@ def get_thumbnail(
     This is intentionally NOT a download path: it spends no allowance, issues
     no ticket and creates no DownloadLog row, and it is only ever served for
     files the caller may already see in the library. Real bytes only -- the
-    image is rasterized from the actual PDF, never served as a Drive URL.
+    image is rasterized from the actual PDF, never served as a download URL.
 
     Lives entirely in-process (one hour per-file cache); output is a JPEG of
     page 1 with dimensions and bytes capped.
@@ -692,9 +496,9 @@ def get_thumbnail(
     del current_user
     if not file_id or len(file_id) > 256:
         raise APIError(status_code=400, detail="Invalid file id", code="invalid_file_id")
-    if section is not None and section not in SECTION_FOLDERS:
+    if section is not None and section not in SECTIONS:
         raise APIError(status_code=400, detail=f"Unknown section '{section}'", code="section_unknown")
-    _require_root()
+    _require_library()
     meta, _ = _resolve_thumbnail_file(file_id, section)
     if meta is None:
         raise APIError(status_code=404, detail="File not found", code="file_missing")
@@ -756,7 +560,7 @@ def get_download_url(
     students for transfers that never happened. It also means a retry, a
     reconnect, or a resumed transfer costs the user nothing extra.
     """
-    _require_root()
+    _require_library()
     quota_category = SECTION_QUOTA_CATEGORY.get(section)
     if quota_category is None:
         raise APIError(status_code=400, detail=f"Unknown section '{section}'", code="section_unknown")
@@ -772,8 +576,8 @@ def get_download_url(
     except HTTPException:
         raise
     except Exception:
-        logger.exception("Drive listing failed")
-        raise APIError(status_code=502, detail="The library could not be reached.", code="drive_unreachable")
+        logger.exception("Library listing failed")
+        raise APIError(status_code=502, detail="The library could not be reached.", code="library_unreachable")
     if meta is None:
         raise APIError(status_code=404, detail="File not found in this section", code="file_missing")
 
@@ -797,9 +601,8 @@ def get_download_url(
     return DownloadUrlOut(
         download_id=download_id,
         url=make_signed_download_url(
-            meta.get("drime_hash", file_id),
+            meta.get("drime_hash") or str(meta.get("id") or file_id).removeprefix("drime~"),
             name,
-            source=meta.get("source", "google"),
             ticket=make_claim_token(download_id, user_id, quota_category),
         ),
         # Seconds until this link stops working. It is the resume window, so it

@@ -193,46 +193,45 @@ def read_claim_token(token: str) -> tuple[int, int, str] | None:
 
 
 def make_signed_download_url(
-    file_id: str, file_name: str, source: str = "google", ticket: str | None = None
+    file_id: str, file_name: str, ticket: str | None = None
 ) -> str:
-    """Create a resumable, source-bound Worker URL for a library file.
+    """Create a resumable signed Worker URL for a Drime library file.
+
+    Drime is the only library source. The signed message keeps the
+    `drime.` prefix the download Worker/panel verify against, and the
+    URL path is `/dl/drime/{hash}`.
 
     Lifetime is `download_link_ttl_seconds`, which is deliberately long: the URL
     is the resume handle, so a student whose connection drops two minutes in can
     reconnect and continue from the byte they reached instead of starting over.
     """
-    if not settings.download_proxy_base_url or not settings.download_signing_secret:
+    if not settings.download_signing_secret:
         raise APIError(status_code=500, detail="Download signing is not configured", code="download_signing_unavailable")
-    if source not in {"google", "drime"}:
-        raise APIError(status_code=500, detail="Download source is not supported", code="download_source_unavailable")
 
     if not ticket:
         # Nothing may download without a ticket: it is the only thing that can
         # spend an allowance unit, and it is covered by the signature.
         raise APIError(status_code=500, detail="A download ticket is required", code="download_signing_unavailable")
 
+    # Drime bytes are panel-only by design. Fail loudly here rather than
+    # minting a link that 404s at the wrong host.
+    base = settings.drime_proxy_base_url
+    if not base:
+        raise APIError(
+            status_code=503,
+            detail="Drime downloads are not configured on this server",
+            code="drime_proxy_unconfigured",
+        )
+
     expiry = int(time.time()) + settings.download_link_ttl_seconds
     # The ticket is part of the signed message so it cannot be stripped from the
     # URL to skip the allowance claim.
-    msg = f"{source}.{file_id}.{expiry}.{ticket}".encode()
+    msg = f"drime.{file_id}.{expiry}.{ticket}".encode()
     sig = hmac.new(settings.download_signing_secret.encode(), msg, hashlib.sha256).digest()
     sig_b64 = base64.urlsafe_b64encode(sig).decode().rstrip("=")
-    if source == "drime":
-        # Drime bytes are panel-only by design; the Worker serves Google
-        # Drive files and nothing else. Fail loudly here rather than
-        # minting a link that 404s at the wrong host.
-        base = settings.drime_proxy_base_url
-        if not base:
-            raise APIError(
-                status_code=503,
-                detail="Drime downloads are not configured on this server",
-                code="drime_proxy_unconfigured",
-            )
-    else:
-        base = settings.download_proxy_base_url
     base = base.rstrip("/")
     return (
-        f"{base}/dl/{source}/{quote(file_id, safe='')}"
+        f"{base}/dl/drime/{quote(file_id, safe='')}"
         f"?exp={expiry}&sig={sig_b64}&name={quote(file_name)}"
         f"&ticket={quote(ticket, safe='')}"
     )

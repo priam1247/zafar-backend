@@ -47,13 +47,13 @@ def _fake_token(client, email="student@gmail.com"):
     return client.post("/auth/login", data={"email": email, "password": "hunter22"}).json()["access_token"]
 
 
-def _stub_google_fetch(monkeypatch, real_pdf):
-    monkeypatch.setattr(thumbnails, "_fetch_google", lambda file_id: real_pdf)
+def _stub_drime_fetch(monkeypatch, real_pdf):
+    monkeypatch.setattr(thumbnails, "_fetch_drime", lambda meta: real_pdf)
 
 
 def test_thumbnail_returns_an_image_jpeg_with_caching_headers(client, db_session, fake_drive_tree, monkeypatch, real_pdf):
     """Happy path: real bytes in, bounded JPEG out, private cache headers."""
-    _stub_google_fetch(monkeypatch, real_pdf)
+    _stub_drime_fetch(monkeypatch, real_pdf)
     token = _fake_token(client)
 
     res = client.get("/drive/thumbnail/file-1", headers=auth_headers(token))
@@ -72,11 +72,11 @@ def test_thumbnail_etag_304_and_in_process_cache_hit(client, fake_drive_tree, mo
     """Second fetch is served from cache; a matching ETag yields 304."""
     calls = {"count": 0}
 
-    def counting_fetch(file_id):
+    def counting_fetch(meta):
         calls["count"] += 1
         return real_pdf
 
-    monkeypatch.setattr(thumbnails, "_fetch_google", counting_fetch)
+    monkeypatch.setattr(thumbnails, "_fetch_drime", counting_fetch)
     token = _fake_token(client)
 
     first = client.get("/drive/thumbnail/file-1", headers=auth_headers(token))
@@ -110,7 +110,7 @@ def test_thumbnail_unknown_section_returns_400(client):
 
 
 def test_thumbnail_specific_section_scope_resolves_existing_file(client, fake_drive_tree, monkeypatch, real_pdf):
-    _stub_google_fetch(monkeypatch, real_pdf)
+    _stub_drime_fetch(monkeypatch, real_pdf)
     token = _fake_token(client)
     res = client.get("/drive/thumbnail/file-1?section=papers", headers=auth_headers(token))
     assert res.status_code == 200, res.text
@@ -122,20 +122,20 @@ def test_thumbnail_specific_section_unavailable_returns_502(client, monkeypatch)
     from errors import APIError
 
     def always_fail(section, force_refresh=False):
-        raise APIError(status_code=502, detail="The library could not be reached.", code="drive_unreachable")
+        raise APIError(status_code=502, detail="The library could not be reached.", code="library_unreachable")
 
     monkeypatch.setattr("routers.drive._list_section_files", always_fail)
     token = _fake_token(client)
     res = client.get("/drive/thumbnail/file-1?section=papers", headers=auth_headers(token))
     assert res.status_code == 502
-    assert res.headers["x-error-code"] == "drive_unreachable"
+    assert res.headers["x-error-code"] == "library_unreachable"
 
 
 def test_thumbnail_all_sections_unreachable_returns_502(client, monkeypatch):
     from errors import APIError
 
     def always_fail(section, force_refresh=False):
-        raise APIError(status_code=502, detail="The library could not be reached.", code="drive_unreachable")
+        raise APIError(status_code=502, detail="The library could not be reached.", code="library_unreachable")
 
     monkeypatch.setattr("routers.drive._list_section_files", always_fail)
     token = _fake_token(client)
@@ -158,10 +158,10 @@ def test_thumbnail_non_pdf_file_returns_422(client, monkeypatch, real_pdf):
 
 
 def test_thumbnail_fetch_failure_returns_502(client, db_session, fake_drive_tree, monkeypatch):
-    def boom(file_id):
-        raise RuntimeError("service-account throttle")
+    def boom(meta):
+        raise RuntimeError("drime throttle")
 
-    monkeypatch.setattr(thumbnails, "_fetch_google", boom)
+    monkeypatch.setattr(thumbnails, "_fetch_drime", boom)
     token = _fake_token(client)
     res = client.get("/drive/thumbnail/file-1", headers=auth_headers(token))
     assert res.status_code == 502
@@ -170,7 +170,7 @@ def test_thumbnail_fetch_failure_returns_502(client, db_session, fake_drive_tree
 
 def test_thumbnail_unexpected_non_pdf_body_returns_502(client, fake_drive_tree, monkeypatch):
     """A source that returns HTML instead of a PDF is an upstream failure."""
-    monkeypatch.setattr(thumbnails, "_fetch_google", lambda file_id: b"<html>not pdf</html>")
+    monkeypatch.setattr(thumbnails, "_fetch_drime", lambda meta: b"<html>not pdf</html>")
     token = _fake_token(client)
     res = client.get("/drive/thumbnail/file-1", headers=auth_headers(token))
     assert res.status_code == 502
@@ -178,7 +178,7 @@ def test_thumbnail_unexpected_non_pdf_body_returns_502(client, fake_drive_tree, 
 
 
 def test_thumbnail_render_failure_returns_502(client, fake_drive_tree, monkeypatch, real_pdf):
-    _stub_google_fetch(monkeypatch, real_pdf)
+    _stub_drime_fetch(monkeypatch, real_pdf)
 
     def boom(pdf_bytes, max_dimension=512, quality=82, max_bytes=1_000_000):
         raise thumbnails.ThumbnailRenderError("boom")
@@ -191,7 +191,7 @@ def test_thumbnail_render_failure_returns_502(client, fake_drive_tree, monkeypat
 
 
 def test_thumbnail_over_input_cap_returns_502(client, fake_drive_tree, monkeypatch, real_pdf):
-    _stub_google_fetch(monkeypatch, real_pdf)
+    _stub_drime_fetch(monkeypatch, real_pdf)
     monkeypatch.setattr(thumbnails, "MAX_INPUT_BYTES", 10)
     token = _fake_token(client)
     res = client.get("/drive/thumbnail/file-1", headers=auth_headers(token))
@@ -200,7 +200,7 @@ def test_thumbnail_over_input_cap_returns_502(client, fake_drive_tree, monkeypat
 
 
 def test_drime_thumbnail_uses_hash_and_bearer_header(client, monkeypatch, real_pdf):
-    """Drime files resolve via their drime_hash and are served like Google ones."""
+    """Drime files resolve via their drime_hash and the Bearer API key."""
     class FakeResponse:
         def __init__(self, status_code, content):
             self.status_code = status_code

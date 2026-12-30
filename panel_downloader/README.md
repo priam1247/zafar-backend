@@ -125,7 +125,7 @@ and is never overwritten.
 Not done, and not needed to test. When you want it:
 
 ```
-DOWNLOAD_PROXY_BASE_URL = https://study.xsystemsdomains.xyz
+DRIME_PROXY_BASE_URL = the download Worker base URL
 ```
 
 in Koyeb. Every newly minted link then points here; links already issued keep
@@ -134,7 +134,7 @@ deploy either way.
 
 ## Limits, stated plainly
 
-- **Drime only.** `/dl/google/...` answers 404 rather than a broken file.
+- **Drime only.** There is no Google Drive path; `/dl/google/...` 404s at the router.
 - **One process.** Chosen so a ticket is never claimed twice; concurrency comes
   from threads.
 - **No byte accounting yet.** The service knows how many bytes it sent, but no

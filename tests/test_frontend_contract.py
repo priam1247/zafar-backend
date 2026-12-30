@@ -199,12 +199,12 @@ def test_summary_endpoint_raises_502_only_when_every_section_is_unreachable(clie
     from errors import APIError
 
     def always_fail(section, force_refresh=False):
-        raise APIError(status_code=502, detail="The library could not be reached.", code="drive_unreachable")
+        raise APIError(status_code=502, detail="The library could not be reached.", code="library_unreachable")
 
     monkeypatch.setattr(drive_router, "_list_section_files", always_fail)
     res = client.get("/drive/summary", headers=auth_headers(verified_user_token))
     assert res.status_code == 502
-    assert res.headers["x-error-code"] == "drive_unreachable"
+    assert res.headers["x-error-code"] == "library_unreachable"
 
 
 def test_summary_endpoint_omits_a_failed_section_instead_of_zeroing_it(client, monkeypatch, fake_drive_tree, verified_user_token):
@@ -216,7 +216,7 @@ def test_summary_endpoint_omits_a_failed_section_instead_of_zeroing_it(client, m
 
     def fail_books(section, force_refresh=False):
         if section == "books":
-            raise APIError(status_code=502, detail="The library could not be reached.", code="drive_unreachable")
+            raise APIError(status_code=502, detail="The library could not be reached.", code="library_unreachable")
         return real_list(section, force_refresh=force_refresh)
 
     monkeypatch.setattr(drive_router, "_list_section_files", fail_books)

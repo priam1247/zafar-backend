@@ -31,16 +31,9 @@ class Settings(BaseSettings):
     d1_database_id: str = ""
     cloudflare_api_token: str = ""
 
-    # Credentials/configuration required for the deployed application to work.
-    google_service_account_json: str = ""
     # OAuth web client ID used to validate Google Identity Services ID tokens.
     # Empty disables Google sign-in until configured in the deployment environment.
     google_client_id: str = ""
-    # The library root. This folder ("troy website") must be shared with the
-    # service account in GOOGLE_SERVICE_ACCOUNT_JSON as at least Viewer, or every
-    # section resolves to nothing. Sections are found by exact name beneath it:
-    # Past Papers, Primary, Books, Notes, Marking Keys.
-    drive_root_folder_id: str = "1sldWsn1yN-bwKKh8jjfoPyk8kYqxhPeF"
 
     daily_paper_limit: int = 10
     daily_book_limit: int = 3
@@ -57,9 +50,8 @@ class Settings(BaseSettings):
     # Operational settings
     api_docs_enabled: bool = False
     forwarded_allow_ips: str = "127.0.0.1"
-    drive_max_depth: int = 6
 
-    # Optional second library source. Credentials are set in deployment secrets.
+    # The library source: Drime. Credentials are set in deployment secrets.
     drime_api_key: str = ""
     drime_api_url: str = "https://app.drime.cloud/api/v1"
     drime_root_folder_id: str = "1016158780"
@@ -77,12 +69,10 @@ class Settings(BaseSettings):
     # uvicorn only honours X-Forwarded-Proto from a peer in FORWARDED_ALLOW_IPS.
     public_base_url: str = ""
 
-    download_proxy_base_url: str = ""
-    # Base for Drime-sourced files: a Drime-only host -- the Drime Worker
-    # (cloudflare-worker/download-proxy-drime/) or the panel downloader.
-    # Required for Drime downloads -- without it, minting a Drime link fails
-    # loudly (503). Point this at the download Worker, which proxies Drime
-    # to the panel -- the same base URL as download_proxy_base_url.
+    # Base for Drime downloads: the download Worker (cloudflare-worker/
+    # download-proxy/), which proxies signed Drime links to the panel
+    # downloader that serves the bytes. Required: without it the app refuses
+    # to start rather than minting links that go nowhere.
     drime_proxy_base_url: str = ""
     download_signing_secret: str = ""
     # Long on purpose. The signed URL is also the *resume* handle: a student whose
@@ -97,7 +87,7 @@ class Settings(BaseSettings):
     # mints admin export URLs — one key, two very different powers.
     export_signing_secret: str = ""
     export_link_ttl_seconds: int = 300
-    drive_cache_ttl_seconds: int = 21600  # 6 hours
+    library_cache_ttl_seconds: int = 21600  # 6 hours
 
     smtp_host: str = "smtp.gmail.com"
     smtp_port: int = 587
@@ -149,9 +139,8 @@ class Settings(BaseSettings):
         values = values if isinstance(values, dict) else {}
         required_fields = {
             "JWT_SECRET_KEY": "jwt_secret_key",
-            "DOWNLOAD_PROXY_BASE_URL": "download_proxy_base_url",
+            "DRIME_PROXY_BASE_URL": "drime_proxy_base_url",
             "DOWNLOAD_SIGNING_SECRET": "download_signing_secret",
-            "GOOGLE_SERVICE_ACCOUNT_JSON": "google_service_account_json",
             "SMTP_USER": "smtp_user",
             "SMTP_PASS": "smtp_pass",
         }

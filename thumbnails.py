@@ -73,18 +73,6 @@ def _read_size(meta: dict) -> int:
         return 0
 
 
-def _is_drime(meta: dict) -> bool:
-    return str(meta.get("source") or "") == "drime" or str(meta.get("id") or "").startswith("drime~")
-
-
-def _fetch_google(file_id: str) -> bytes:
-    # Same service-account auth pipeline as the recursive library listing
-    # (drive_service); the Drive media endpoint returns the raw PDF bytes.
-    from drive_service import fetch_media
-
-    return fetch_media(file_id)
-
-
 def _fetch_drime(meta: dict) -> bytes:
     drime_hash = str(meta.get("drime_hash") or str(meta.get("id") or "").removeprefix("drime~"))
     if not drime_hash:
@@ -118,13 +106,10 @@ def fetch_pdf_bytes(meta: dict) -> bytes:
             f"File is {size} bytes, over the {MAX_INPUT_BYTES}-byte thumbnail cap"
         )
     try:
-        if _is_drime(meta):
-            content = _fetch_drime(meta)
-        else:
-            content = _fetch_google(file_id)
+        content = _fetch_drime(meta)
     except ThumbnailError:
         raise
-    except Exception as exc:  # service-account errors, requests errors, etc.
+    except Exception as exc:  # requests errors, etc.
         raise ThumbnailFetchError("Source fetch failed") from exc
     if not content:
         raise ThumbnailFetchError("Source returned no bytes")
