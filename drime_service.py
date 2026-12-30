@@ -228,7 +228,7 @@ def _build_section_files(root_id: str, section: str) -> list[dict[str, Any]]:
     section_names["papers"].difference_update(section_names["primary"])
 
     if section == "marking-keys":
-        # Marking folders may be nested below a MANEB/Mock folder, or directly
+        # Marking folders may be nested below a Past Papers folder, or directly
         # below the Drime root. Inspect only those known paper roots plus any
         # directly named marking-key roots, not Books, Notes, or Primary.
         candidate_names = set(section_names["marking-keys"])

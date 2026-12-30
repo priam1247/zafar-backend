@@ -158,6 +158,7 @@ def test_drime_prefers_a_human_title_over_the_storage_slug(monkeypatch):
     from config import settings
 
     monkeypatch.setattr(settings, "drime_api_key", "test-key")
+    monkeypatch.setattr(settings, "drime_root_folder_id", "1016158780")
 
     entries = {
         "1016158780": [
@@ -195,6 +196,7 @@ def test_drime_files_directly_in_a_section_root_have_no_category(monkeypatch):
     from config import settings
 
     monkeypatch.setattr(settings, "drime_api_key", "test-key")
+    monkeypatch.setattr(settings, "drime_root_folder_id", "1016158780")
     entries = {
         "1016158780": [{"id": "10", "name": "Books", "is_folder": True}],
         "10": [
@@ -219,3 +221,75 @@ def test_drime_files_directly_in_a_section_root_have_no_category(monkeypatch):
     drime_service.clear_cache()
     assert by_hash["root-hash"]["category"] is None
     assert by_hash["nested-hash"]["category"] == "Form 1"
+
+
+def test_default_mapping_matches_troy_website_layout(monkeypatch):
+    """The shipped defaults must describe the current Drime account.
+
+    Everything lives under the "troy website" root folder, holding Primary /
+    Past Papers / Notes / Marking Keys / Books; Past Papers and Marking Keys
+    each hold the MSCE/JCE subfolders. No root or folder-name setting is
+    overridden here on purpose: this pins the defaults, so changing the
+    Drime layout without updating config fails here first.
+    """
+    import drime_service
+    from config import settings
+
+    assert settings.drime_root_folder_id == "1476647325"
+    assert settings.drime_papers_folder_names == "Past Papers"
+    monkeypatch.setattr(settings, "drime_api_key", "test-drime-key")
+    drime_service.clear_cache()
+
+    def folder(fid, name):
+        return {"id": str(fid), "name": name, "type": "folder"}
+
+    def file(name, file_hash):
+        return {"name": name, "type": "file", "mime": "application/pdf",
+                "file_size": 100, "hash": file_hash}
+
+    entries = {
+        # troy website (1476647325)
+        "1476647325": [
+            folder(1, "Primary"), folder(2, "Past Papers"), folder(3, "Notes"),
+            folder(4, "Marking Keys"), folder(5, "Books"),
+        ],
+        "1": [file("Primary Paper.pdf", "primary-hash")],
+        "2": [folder(21, "MSCE Maneb"), folder(22, "JCE Mock Exams")],
+        "21": [file("MSCE Maneb Paper.pdf", "msce-maneb-hash")],
+        "22": [file("JCE Mock Paper.pdf", "jce-mock-hash")],
+        "3": [folder(31, "Mathematics")],
+        "31": [file("Mathematics Notes.pdf", "maths-notes-hash")],
+        "4": [folder(41, "MSCE Maneb")],
+        "41": [file("MSCE Marking Key.pdf", "marking-hash")],
+        "5": [folder(51, "Form 4"), file("Loose Book.pdf", "loose-book-hash")],
+        "51": [file("Biology Form 4.pdf", "biology-hash")],
+    }
+
+    def fake_get(url, headers=None, params=None, timeout=None):
+        return SimpleNamespace(
+            status_code=200,
+            json=lambda: {"data": entries.get(str(params["folderId"]), [])},
+        )
+
+    monkeypatch.setattr(drime_service.requests, "get", fake_get)
+    try:
+        papers = {i["drime_hash"]: i for i in drime_service.list_section_files("papers")}
+        primary = {i["drime_hash"]: i for i in drime_service.list_section_files("primary")}
+        notes = {i["drime_hash"]: i for i in drime_service.list_section_files("notes")}
+        books = {i["drime_hash"]: i for i in drime_service.list_section_files("books")}
+        marking = {i["drime_hash"]: i for i in drime_service.list_section_files("marking-keys")}
+    finally:
+        drime_service.clear_cache()
+
+    assert set(papers) == {"msce-maneb-hash", "jce-mock-hash"}
+    assert papers["msce-maneb-hash"]["category"] == "MSCE Maneb"
+    assert papers["jce-mock-hash"]["category"] == "JCE Mock Exams"
+    assert set(primary) == {"primary-hash"}
+    assert set(notes) == {"maths-notes-hash"}
+    assert notes["maths-notes-hash"]["category"] == "Mathematics"
+    assert set(books) == {"biology-hash", "loose-book-hash"}
+    assert books["biology-hash"]["category"] == "Form 4"
+    assert books["loose-book-hash"]["category"] is None
+    # Marking Keys come from the Marking Keys root, not from Past Papers.
+    assert set(marking) == {"marking-hash"}
+    assert "marking-hash" not in papers

@@ -54,9 +54,14 @@ class Settings(BaseSettings):
     # The library source: Drime. Credentials are set in deployment secrets.
     drime_api_key: str = ""
     drime_api_url: str = "https://app.drime.cloud/api/v1"
-    drime_root_folder_id: str = "1016158780"
+    # The Drime account that replaced Google Drive holds everything under one
+    # root folder, "troy website", containing Primary / Past Papers / Notes /
+    # Marking Keys / Books. Past Papers and Marking Keys each hold the MSCE
+    # and JCE subfolders. The *_folder_names below are matched against the
+    # children of this root.
+    drime_root_folder_id: str = "1476647325"
     drime_workspace_id: int = 0
-    drime_papers_folder_names: str = "Mock,MANEB"
+    drime_papers_folder_names: str = "Past Papers"
     drime_primary_folder_names: str = "Primary"
     drime_books_folder_names: str = "Books"
     drime_notes_folder_names: str = "Notes"

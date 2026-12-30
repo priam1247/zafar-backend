@@ -198,7 +198,7 @@ def test_drive_health_reports_drime_counts_not_file_ids(client, verified_user_to
 
     monkeypatch.setattr(config.settings, "drime_api_key", "test-drime-key")
     monkeypatch.setattr(drime_service, "_list_children", lambda _root: [
-        {"id": "hidden-folder-id", "name": "Mock", "is_folder": True},
+        {"id": "hidden-folder-id", "name": "Past Papers", "is_folder": True},
         {"id": "hidden-folder-2", "name": "Books", "is_folder": True},
         {"id": "hidden-file-id", "name": "Private File.pdf", "is_folder": False},
     ])
@@ -212,8 +212,8 @@ def test_drive_health_reports_drime_counts_not_file_ids(client, verified_user_to
     body = response.json()
     assert body["connected"] is True
     assert body["sections_expected"] == 5
-    # Mock maps to Papers (and, by candidate union, Marking Keys); Books maps
-    # to Books. Primary and Notes have no mapped folder at the root.
+    # Past Papers maps to Papers (and, by candidate union, Marking Keys); Books
+    # maps to Books. Primary and Notes have no mapped folder at the root.
     assert set(body["missing_sections"]) == {"primary", "notes"}
     assert body["sections_found"] == 3
     assert body["sources"]["drime"]["counts_by_section"] == counts
