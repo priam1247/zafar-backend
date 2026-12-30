@@ -74,8 +74,19 @@ def _d1_audited_batch(
     target: str,
     detail: dict | None,
     statements: list[tuple[str, tuple]],
+    *,
+    audit_after: int = 1,
 ) -> int:
-    """Run mutation SQL and its audit insert in one Cloudflare D1 batch."""
+    """Run mutation SQL and its audit insert in one Cloudflare D1 batch.
+
+    The audit insert runs after the first `audit_after` statements, so its
+    `changes() > 0` predicate reflects the statement that decides success (the
+    mutation), and the return value is that statement's change count. The
+    default of 1 is the ordinary shape — one mutation, then its audit. A caller
+    with a follow-up statement (delete_user removes the download history only
+    once the guarded user delete has succeeded) puts the mutation first and the
+    follow-up second, and the audit still sits between them.
+    """
     raw = database.engine.raw_connection()
     try:
         connection = raw.driver_connection
@@ -88,8 +99,10 @@ def _d1_audited_batch(
             datetime.now(timezone.utc), actor.id, actor.email or "", action, target,
             json.dumps(detail or {}, separators=(",", ":"), sort_keys=True),
         )
-        results = connection.execute_batch([*statements, (audit_sql, audit_params)])
-        changed = int((results[-2].get("meta") or {}).get("changes") or 0)
+        batch = list(statements)
+        batch.insert(audit_after, (audit_sql, audit_params))
+        results = connection.execute_batch(batch)
+        changed = int((results[0].get("meta") or {}).get("changes") or 0)
     finally:
         raw.close()
     db.expire_all()
@@ -461,9 +474,24 @@ def change_role(
             raise APIError(409, "The last active owner cannot lose the owner role", "last_owner")
         target = db.query(User).filter(User.id == user_id).first()
         return _user_out(db, target)
-    target.role = payload.role
+    # Same guarded UPDATE as the D1 branch. The "is this the last active owner?"
+    # answer and the write must be one atomic step: two concurrent demotions
+    # (two admin tabs, a double-fired request) otherwise both read two owners,
+    # both pass, and the site is left with zero owners and no way in.
+    changed = db.execute(
+        text(
+            "UPDATE users SET role = :role WHERE id = :id AND "
+            "(role IS NULL OR role <> 'owner' OR :role = 'owner' OR "
+            "(SELECT COUNT(*) FROM users WHERE role = 'owner' AND suspended = 0) > 1)"
+        ),
+        {"role": payload.role, "id": target.id},
+    ).rowcount
+    if not changed:
+        db.rollback()
+        raise APIError(409, "The last active owner cannot lose the owner role", "last_owner")
     _audit(db, actor, "user.role", str(target.id), {"from": old_role, "to": payload.role})
     db.commit()
+    target = db.query(User).filter(User.id == user_id).first()
     return _user_out(db, target)
 
 
@@ -482,11 +510,20 @@ def delete_user(
     target_email = target.email or ""
     delete_sql = f"DELETE FROM users WHERE id = ? AND {_owner_guard('?')}"
     if database.IS_D1:
+        # Guarded user delete first, then the history removal — and the history
+        # removal is itself conditional on the user row being gone. A batch is
+        # atomic, but a guarded DELETE that matches zero rows is a *successful*
+        # statement: if the logs were deleted first (or unconditionally after),
+        # a refused delete would still wipe the user's download history and
+        # silently reset their quota while answering 409. With this order the
+        # logs survive whenever the user does, and the audit (inserted right
+        # after the user delete) records the delete only when it happened.
         changed = _d1_audited_batch(
             db, actor, "user.delete", str(target.id), {"email": target_email},
             [
-                ("DELETE FROM download_logs WHERE user_id = ?", (target.id,)),
                 (delete_sql, (target.id, 1)),
+                ("DELETE FROM download_logs WHERE user_id = ? AND NOT EXISTS "
+                 "(SELECT 1 FROM users WHERE id = ?)", (target.id, target.id)),
             ],
         )
         if not changed:

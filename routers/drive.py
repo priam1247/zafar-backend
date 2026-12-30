@@ -851,11 +851,18 @@ def claim_download_ticket(
     # confirmed count for its shelf is still below the allowance. One statement,
     # so two parallel range requests cannot both fill the last slot. As with the
     # old reservation, `RETURNING id` decides the outcome -- never rowcount.
+    #
+    # `downloaded_at` is stamped with the *claim* time, not left at the ticket's
+    # mint time. A ticket is a 24-hour resume handle, so it can be minted before
+    # midnight and claimed after; if the row kept its mint-time date, that claim
+    # would spend today's allowance without ever being counted against it (a
+    # handful of backdated tickets bypassed the daily limit entirely). The
+    # download starts now, so "today" must mean the day of the claim.
     charged = db.execute(
         text(
             """
             UPDATE download_logs
-            SET confirmed = TRUE
+            SET confirmed = TRUE, downloaded_at = :now
             WHERE id = :did
               AND confirmed = FALSE
               AND (
@@ -872,6 +879,7 @@ def claim_download_ticket(
             "uid": user_id,
             "cat": quota_category,
             "midnight": midnight,
+            "now": now,
             "limit": limit,
         },
     ).scalar_one_or_none()

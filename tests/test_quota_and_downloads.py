@@ -39,6 +39,41 @@ def test_download_enforces_quota(client, fake_drive_tree, verified_user_token, d
     assert claim_ticket(client, resp.json(), headers).status_code == 429
 
 
+def test_backdated_tickets_cannot_bypass_the_daily_quota(client, fake_drive_tree, verified_user_token, db_session):
+    """A ticket minted yesterday and claimed today spends *today's* allowance.
+
+    Tickets are 24-hour resume handles, so minting before midnight and
+    claiming after is a normal flow — but the row's `downloaded_at` used to
+    keep its mint-time date. The claim's daily-count subquery and the quota
+    endpoint both count `downloaded_at >= midnight`, so ten tickets minted
+    (and here, backdated) before midnight could all be claimed "today"
+    without ever counting against today: 10 successful claims against a
+    limit of 3. Claim must stamp the row with the claim time.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    from models import DownloadLog
+
+    headers = auth_headers(verified_user_token)
+    tickets = [
+        client.post("/drive/download/file-1?section=papers", headers=headers).json()
+        for _ in range(10)
+    ]
+
+    db = db_session()
+    yesterday = datetime.now(timezone.utc) - timedelta(days=1)
+    db.query(DownloadLog).update({DownloadLog.downloaded_at: yesterday})
+    db.commit()
+    db.close()
+
+    statuses = [claim_ticket(client, ticket, headers).status_code for ticket in tickets]
+    assert statuses == [200, 200, 200] + [429] * 7
+
+    quota = client.get("/auth/quota", headers=headers).json()
+    assert quota["papers_downloaded_today"] == 3
+    assert quota["papers_left"] == 0
+
+
 def test_completed_download_reduces_quota_on_ticket_and_refresh(client, fake_drive_tree, verified_user_token):
     headers = auth_headers(verified_user_token)
     initial_response = client.get("/auth/quota", headers=headers)

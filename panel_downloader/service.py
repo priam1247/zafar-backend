@@ -822,6 +822,7 @@ def handle_download(query: dict[str, list[str]], headers: dict[str, str], range_
     store = None
     tmp_path = None
     written = 0
+    declared_size = 0
     if (
         cache_path is not None
         and upstream.status_code == 200
@@ -861,7 +862,21 @@ def handle_download(query: dict[str, list[str]], headers: dict[str, str], range_
             upstream.close()
             if store is not None:
                 store.close()
-                if completed and written > 0 and tmp_path:
+                # `iter_bytes` ending cleanly is not proof of a complete
+                # transfer: a premature upstream close is indistinguishable
+                # from EOF, so a truncated body would otherwise be promoted to
+                # the cache and served — with a truthful-looking Content-Length
+                # — to every later student. Compare against the declared size
+                # whenever the upstream gave one; when it did not (0), there is
+                # nothing to compare and the completed stream is the best we
+                # have. An aborted stream (`completed` False) is always
+                # discarded.
+                if (
+                    completed
+                    and written > 0
+                    and tmp_path
+                    and (declared_size == 0 or written == declared_size)
+                ):
                     try:
                         os.replace(tmp_path, cache_path)
                         _evict_cache(config, cache_path)
