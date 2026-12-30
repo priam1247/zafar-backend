@@ -83,6 +83,12 @@ class Config:
     drime_api_key: str
     drime_api_base: str
     allowed_origins: str
+    # The library spans two Drime accounts. DRIME_API_KEY is the level the
+    # panel has always used ("secondary school BOOKS", Priam Chioko);
+    # DRIME2_API_KEY is the newer "troy website" account (Priam Zafar) that
+    # replaced Google Drive. A file hash exists under only one account's
+    # key, so downloads try each key until one serves the file.
+    drime2_api_key: str = ""
     drime_workspace_id: str = "0"
     cache_dir: str = ""
     cache_max_bytes: int = DEFAULT_CACHE_MAX_BYTES
@@ -90,6 +96,10 @@ class Config:
     @property
     def ready(self) -> bool:
         return bool(self.secret and self.claim_url and self.drime_api_key)
+
+    def drime_api_keys(self) -> list[str]:
+        """Every configured Drime account key, primary first, de-duplicated."""
+        return [k for k in dict.fromkeys([self.drime_api_key, self.drime2_api_key]) if k]
 
 
 def load_env_file(path: str) -> dict[str, str]:
@@ -151,6 +161,7 @@ def config_from(env: dict[str, str] | None = None, env_file: str | None = None) 
         secret=get("STREAM_DL_SECRET"),
         claim_url=get("CLAIM_URL"),
         drime_api_key=get("DRIME_API_KEY"),
+        drime2_api_key=get("DRIME2_API_KEY"),
         drime_api_base=get("DRIME_API_BASE", DEFAULT_DRIME_API).rstrip("/"),
         allowed_origins=get("ALLOWED_ORIGINS"),
         drime_workspace_id=get("DRIME_WORKSPACE_ID", "0") or "0",
@@ -474,15 +485,39 @@ def open_upstream(request: urllib.request.Request, timeout: float):
 
 
 def open_drime(config: Config, file_id: str, range_header: str | None) -> Upstream:
-    if not config.drime_api_key:
+    """Fetch a file from whichever configured Drime account owns it.
+
+    A signed link carries only the file hash, and each account answers only
+    for its own files: the wrong account's key comes back 401/403 (not its
+    file) or 404. Those two answers -- and only those -- retry with the
+    next account's key. Every other failure (outage, range error, HTML
+    error page) is authoritative and raised as before.
+    """
+    keys = config.drime_api_keys()
+    if not keys:
         raise UpstreamError("Drime is not configured on this host", 503)
+    for index, api_key in enumerate(keys):
+        try:
+            return _open_drime_with_key(config, api_key, file_id, range_header)
+        except UpstreamError as exc:
+            if exc.upstream_status not in (401, 403, 404) or index == len(keys) - 1:
+                raise
+            logger.info(
+                "Drime account %d does not hold %s (HTTP %s); trying the next account",
+                index + 1, file_id, exc.upstream_status,
+            )
+    raise UpstreamError("Drime is not configured on this host", 503)  # unreachable
+
+
+def _open_drime_with_key(config: Config, api_key: str, file_id: str,
+                         range_header: str | None) -> Upstream:
 
     # This must look like a browser request, because that is what the code that
     # already works against Drime sends. Python's default User-Agent
     # ("Python-urllib/3.x") is refused by this class of endpoint, and the refusal
     # arrives as a 403 that says nothing about the key.
     headers = {
-        "Authorization": f"Bearer {config.drime_api_key}",
+        "Authorization": f"Bearer {api_key}",
         "Accept": "application/octet-stream, application/pdf, */*",
         "Accept-Language": "en-US,en;q=0.9",
         "User-Agent": BROWSER_UA,
@@ -505,7 +540,8 @@ def open_drime(config: Config, file_id: str, range_header: str | None) -> Upstre
             detail = ""
         finally:
             exc.close()
-        detail = _redact(detail, config.drime_api_key)
+        for key in config.drime_api_keys():
+            detail = _redact(detail, key)
         logger.warning("Drime answered %s for %s: %s", exc.code, file_id, detail or "(no body)")
         if exc.code == 416:
             raise UpstreamError("Range not satisfiable", 416, exc.code, detail) from exc

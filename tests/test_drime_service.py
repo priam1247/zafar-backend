@@ -293,3 +293,79 @@ def test_default_mapping_matches_troy_website_layout(monkeypatch):
     # Marking Keys come from the Marking Keys root, not from Past Papers.
     assert set(marking) == {"marking-hash"}
     assert "marking-hash" not in papers
+
+
+def test_second_drime_account_merges_into_the_same_sections(monkeypatch):
+    """Both Drime accounts serve one library: listings union across accounts.
+
+    Account 1 ("troy website", the `drime` settings) carries Past Papers;
+    account 2 ("secondary school BOOKS", the `drime2` settings) carries the
+    flat Mock/MANEB layout. Neither key appears in the other account's
+    routing, which the fake enforces by Authorization header.
+    """
+    import drime_service
+    from config import settings
+
+    # The second account's defaults describe secondary school BOOKS.
+    assert settings.drime2_root_folder_id == "1016158780"
+    assert settings.drime2_papers_folder_names == "Mock,MANEB"
+    monkeypatch.setattr(settings, "drime_api_key", "key-troy")
+    monkeypatch.setattr(settings, "drime2_api_key", "key-secondary")
+    drime_service.clear_cache()
+
+    def folder(fid, name):
+        return {"id": str(fid), "name": name, "type": "folder"}
+
+    def file(name, file_hash):
+        return {"name": name, "type": "file", "mime": "application/pdf",
+                "file_size": 10, "hash": file_hash}
+
+    troy = {
+        "1476647325": [folder(2, "Past Papers"), folder(5, "Books")],
+        "2": [folder(21, "MSCE Maneb")],
+        "21": [file("Shared Paper.pdf", "shared-hash"), file("MSCE Paper.pdf", "troy-paper-hash")],
+        "5": [file("Troy Book.pdf", "troy-book-hash")],
+    }
+    secondary = {
+        "1016158780": [
+            folder(30, "Mock"), folder(40, "MANEB"),
+            folder(50, "Books"), folder(10, "Primary"),
+        ],
+        "30": [file("Mock Paper.pdf", "mock-hash"), file("Shared Paper.pdf", "shared-hash")],
+        "40": [file("Maneb Paper.pdf", "maneb-hash")],
+        "50": [folder(51, "Form 1")],
+        "51": [file("Form 1 Book.pdf", "form1-hash")],
+        "10": [file("Primary Paper.pdf", "primary-hash")],
+    }
+
+    def fake_get(url, headers=None, params=None, timeout=None):
+        auth = (headers or {}).get("Authorization", "")
+        assert auth in ("Bearer key-troy", "Bearer key-secondary")
+        book = troy if auth == "Bearer key-troy" else secondary
+        return SimpleNamespace(
+            status_code=200,
+            json=lambda: {"data": book.get(str(params["folderId"]), [])},
+        )
+
+    monkeypatch.setattr(drime_service.requests, "get", fake_get)
+    try:
+        papers = {i["drime_hash"]: i for i in drime_service.list_section_files("papers")}
+        books = {i["drime_hash"]: i for i in drime_service.list_section_files("books")}
+        primary = {i["drime_hash"]: i for i in drime_service.list_section_files("primary")}
+        marking = drime_service.list_section_files("marking-keys")
+    finally:
+        drime_service.clear_cache()
+
+    # Papers is the union of Past Papers (troy) and Mock+MANEB (secondary);
+    # the hash uploaded to both accounts appears once, first account wins.
+    assert set(papers) == {"shared-hash", "troy-paper-hash", "mock-hash", "maneb-hash"}
+    assert papers["shared-hash"]["drime_account"] == "drime"
+    assert papers["mock-hash"]["drime_account"] == "drime2"
+    assert papers["troy-paper-hash"]["category"] == "MSCE Maneb"
+    assert set(books) == {"troy-book-hash", "form1-hash"}
+    assert books["form1-hash"]["category"] == "Form 1"
+    assert books["form1-hash"]["drime_account"] == "drime2"
+    assert set(primary) == {"primary-hash"}
+    assert primary["primary-hash"]["drime_account"] == "drime2"
+    # Neither account has a marking-keys folder in this fixture.
+    assert marking == []
