@@ -25,26 +25,64 @@ _PAGE_SIZE = 100
 _FOLDER_MIME = "application/vnd.google-apps.folder"
 _MARKING_PATH = re.compile(r"\bmark(?:ing)?\s*(?:keys?|schemes?)\b|\bmark\s*schemes?\b", re.I)
 
-# (root id, section) -> (cached timestamp, files for that selected section).
+# (account id, root id, section) -> (cached timestamp, that account's files).
 _cache: dict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = {}
 _cache_lock = threading.Lock()
 
 
-def _folder_names(section: str) -> set[str]:
-    field = {
-        "papers": "drime_papers_folder_names",
-        "primary": "drime_primary_folder_names",
-        "books": "drime_books_folder_names",
-        "notes": "drime_notes_folder_names",
-        "marking-keys": "drime_marking_keys_folder_names",
-    }.get(section)
-    if field is None:
+_SECTION_NAME_SUFFIXES = {
+    "papers": "papers_folder_names",
+    "primary": "primary_folder_names",
+    "books": "books_folder_names",
+    "notes": "notes_folder_names",
+    "marking-keys": "marking_keys_folder_names",
+}
+
+
+def _accounts() -> list[dict[str, Any]]:
+    """The configured Drime accounts, primary first.
+
+    The library spans two Drime accounts: ``drime`` is the "troy website"
+    account and ``drime2`` is "secondary school BOOKS" (the longer-running
+    one the panel downloader fetches from). The second account joins only
+    when its key is set, so a deployment with one account behaves exactly
+    as before.
+    """
+    accounts = [{
+        "id": "drime",
+        "prefix": "drime",
+        "api_key": settings.drime_api_key,
+        "root_id": str(settings.drime_root_folder_id),
+    }]
+    if settings.drime2_api_key:
+        accounts.append({
+            "id": "drime2",
+            "prefix": "drime2",
+            "api_key": settings.drime2_api_key,
+            "root_id": str(settings.drime2_root_folder_id),
+        })
+    return accounts
+
+
+def _folder_names(section: str, account: dict[str, Any] | None = None) -> set[str]:
+    suffix = _SECTION_NAME_SUFFIXES.get(section)
+    if suffix is None:
         return set()
+    prefix = (account or {}).get("prefix", "drime")
+    raw = getattr(settings, f"{prefix}_{suffix}", "") or ""
     return {
         name.strip().casefold()
-        for name in getattr(settings, field).split(",")
+        for name in raw.split(",")
         if name.strip()
     }
+
+
+def section_folder_names(section: str) -> set[str]:
+    """Mapped folder names for a section across every configured account."""
+    names: set[str] = set()
+    for account in _accounts():
+        names |= _folder_names(section, account)
+    return names
 
 
 def _entry_list(payload: Any) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -79,13 +117,14 @@ def _api_base_url() -> str:
     return settings.drime_api_url.rstrip("/")
 
 
-def _list_children(folder_id: str) -> list[dict[str, Any]]:
-    if not settings.drime_api_key:
+def _list_children(folder_id: str, api_key: str | None = None) -> list[dict[str, Any]]:
+    api_key = settings.drime_api_key if api_key is None else api_key
+    if not api_key:
         return []
 
     url = f"{_api_base_url()}/drive/file-entries"
     headers = {
-        "Authorization": f"Bearer {settings.drime_api_key}",
+        "Authorization": f"Bearer {api_key}",
         "Accept": "application/json",
     }
     entries: list[dict[str, Any]] = []
@@ -189,20 +228,21 @@ def _normalise_file(entry: dict[str, Any], category: str | None) -> dict[str, An
     }
 
 
-def _walk(folder_id: str, folder_name: str, path: tuple[str, ...], depth: int, output: list[dict[str, Any]]) -> None:
+def _walk(folder_id: str, folder_name: str, path: tuple[str, ...], depth: int, output: list[dict[str, Any]],
+          api_key: str | None = None, account_id: str = "drime") -> None:
     # No depth cap. A shallow bound silently hides real material -- a file nested
     # seven folders deep exists in Drime and simply never appears on the shelf,
     # with nothing to tell anyone it is missing. Recursion is bounded by the
     # folder graph itself; a cycle is already impossible because the API lists
     # children of a folder id and ids are not reused down a tree.
-    for entry in _list_children(folder_id):
+    for entry in _list_children(folder_id, api_key):
         name = str(entry.get("name") or entry.get("file_name") or "").strip()
         if not name:
             continue
         if _is_folder(entry):
             child_id = entry.get("id")
             if child_id is not None:
-                _walk(str(child_id), name, (*path, name), depth + 1, output)
+                _walk(str(child_id), name, (*path, name), depth + 1, output, api_key, account_id)
         else:
             # `path` is the chain of folders from the section root down to this
             # file's parent. Length 1 means the file sits directly in the section
@@ -214,13 +254,18 @@ def _walk(folder_id: str, folder_name: str, path: tuple[str, ...], depth: int, o
             normalized = _normalise_file(entry, parent)
             if normalized:
                 normalized["drime_path"] = path
+                # Which account owns this file: thumbnails (and humans reading
+                # logs) need it to pick the right API key. Internal only --
+                # PaperOut does not expose it to the frontend.
+                normalized["drime_account"] = account_id
                 output.append(normalized)
 
 
-def _build_section_files(root_id: str, section: str) -> list[dict[str, Any]]:
+def _build_section_files(root_id: str, section: str, account: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """Walk only the Drime root folders belonging to the requested section."""
+    api_key = (account or {}).get("api_key")
     section_names = {
-        name: _folder_names(name)
+        name: _folder_names(name, account)
         for name in ("papers", "primary", "books", "notes", "marking-keys")
     }
     # Older deployments may still explicitly configure Primary in the papers
@@ -238,7 +283,7 @@ def _build_section_files(root_id: str, section: str) -> list[dict[str, Any]]:
 
     results: list[dict[str, Any]] = []
     seen_hashes: set[str] = set()
-    for root_entry in _list_children(root_id):
+    for root_entry in _list_children(root_id, api_key):
         if not _is_folder(root_entry):
             continue
         name = str(root_entry.get("name") or "").strip()
@@ -247,7 +292,8 @@ def _build_section_files(root_id: str, section: str) -> list[dict[str, Any]]:
             continue
 
         collected: list[dict[str, Any]] = []
-        _walk(str(folder_id), name, (name,), 1, collected)
+        _walk(str(folder_id), name, (name,), 1, collected,
+              api_key, (account or {}).get("id", "drime"))
         for file in collected:
             path = " / ".join(file.get("drime_path", ()))
             is_marking_key = bool(_MARKING_PATH.search(path))
@@ -266,16 +312,11 @@ def _build_section_files(root_id: str, section: str) -> list[dict[str, Any]]:
     return results
 
 
-def list_section_files(section: str, force_refresh: bool = False) -> list[dict[str, Any]]:
-    """Return Drime PDFs' containing files for one of the library sections."""
-    if not settings.drime_api_key:
-        return []
-    if section not in {"papers", "primary", "books", "notes", "marking-keys"}:
-        return []
-
-    root_id = str(settings.drime_root_folder_id)
-    cache_key = (root_id, section)
+def _list_account_section_files(account: dict[str, Any], section: str,
+                               force_refresh: bool) -> list[dict[str, Any]]:
+    """One account's files for a section, with the per-account cache."""
     ttl = settings.library_cache_ttl_seconds
+    cache_key = (account["id"], account["root_id"], section)
     now = time.monotonic()
     hit = _cache.get(cache_key)
     if not force_refresh and ttl > 0 and hit and now - hit[0] < ttl:
@@ -286,10 +327,36 @@ def list_section_files(section: str, force_refresh: bool = False) -> list[dict[s
         now = time.monotonic()
         if not force_refresh and ttl > 0 and hit and now - hit[0] < ttl:
             return list(hit[1])
-        files = _build_section_files(root_id, section)
+        files = _build_section_files(account["root_id"], section, account)
         _cache[cache_key] = (time.monotonic(), files)
         return list(files)
 
+
+def list_section_files(section: str, force_refresh: bool = False) -> list[dict[str, Any]]:
+    """Return Drime files for one section, merged across configured accounts.
+
+    The library spans two Drime accounts, so every section is the union of
+    each account's shelf. A hash present in both accounts (the same file
+    uploaded twice) appears once -- the first account's copy wins. Any
+    account failing to list raises, exactly as the single-account version
+    did: a half-empty shelf must be loud, not silent.
+    """
+    if section not in {"papers", "primary", "books", "notes", "marking-keys"}:
+        return []
+
+    accounts = [a for a in _accounts() if a["api_key"]]
+    if not accounts:
+        return []
+
+    merged: list[dict[str, Any]] = []
+    seen_hashes: set[str] = set()
+    for account in accounts:
+        for item in _list_account_section_files(account, section, force_refresh):
+            file_hash = item["drime_hash"]
+            if file_hash not in seen_hashes:
+                seen_hashes.add(file_hash)
+                merged.append(item)
+    return merged
 
 def clear_cache() -> None:
     with _cache_lock:

@@ -349,6 +349,46 @@ def test_a_rejected_drime_key_is_reported_as_such(monkeypatch):
     assert "Drime" in str(caught.value)
 
 
+def test_second_drime_account_key_is_tried_when_first_does_not_hold_the_file(monkeypatch):
+    """A signed link carries only the hash; each account answers only for its
+    own files, so the panel retries with the second account's key on 404."""
+    seen_keys = []
+
+    class FakeResponse:
+        status = 200
+        headers = {"Content-Type": "application/pdf"}
+
+        def read(self, *a):
+            return b""
+
+        def close(self):
+            pass
+
+    def fake_urlopen(request, timeout=None):
+        auth = request.get_header("Authorization")
+        seen_keys.append(auth)
+        if auth == "Bearer drime-key":
+            raise urllib.error.HTTPError(request.full_url, 404, "no", {}, None)
+        return FakeResponse()
+
+    monkeypatch.setattr("panel_downloader.service.open_upstream", fake_urlopen)
+    upstream = open_drime(config(drime2_api_key="key-two"), "f1", None)
+    assert upstream.status_code == 200
+    assert seen_keys == ["Bearer drime-key", "Bearer key-two"]
+
+
+def test_when_neither_drime_account_holds_the_file_it_is_a_404(monkeypatch):
+    def fake_urlopen(request, timeout=None):
+        raise urllib.error.HTTPError(request.full_url, 404, "no", {}, None)
+
+    monkeypatch.setattr("panel_downloader.service.open_upstream", fake_urlopen)
+    from panel_downloader.service import UpstreamError
+
+    with pytest.raises(UpstreamError) as caught:
+        open_drime(config(drime2_api_key="key-two"), "f1", None)
+    assert caught.value.status == 404
+
+
 def test_the_request_looks_like_the_one_that_already_works(monkeypatch):
     """The uploader that works against Drime sends a browser User-Agent and a
     workspaceId. Python's default agent is the difference, and this is what

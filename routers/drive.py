@@ -47,7 +47,7 @@ SECTION_QUOTA_CATEGORY = {
 }
 
 def _require_library():
-    if not settings.drime_api_key:
+    if not settings.drime_api_key and not settings.drime2_api_key:
         raise APIError(
             status_code=500,
             detail="The library is not configured.",
@@ -135,11 +135,11 @@ def drive_health(current_user: User = Depends(get_current_user)):
         present = {name.casefold() for name in drime.get("root_folders", [])}
         missing = []
         for section in SECTIONS:
-            names = drime_service._folder_names(section)
+            names = drime_service.section_folder_names(section)
             if section == "papers":
-                names = names - drime_service._folder_names("primary")
+                names = names - drime_service.section_folder_names("primary")
             elif section == "marking-keys":
-                names = names | drime_service._folder_names("papers")
+                names = names | drime_service.section_folder_names("papers")
             if not names & present:
                 missing.append(section)
     else:
@@ -158,36 +158,65 @@ def drive_health(current_user: User = Depends(get_current_user)):
 def _drime_health() -> dict:
     """Drime probe for /drive/health: configured, reachable, counts per section.
 
-    Root folder names are included on purpose: Drime sections are mapped by
-    folder name, so seeing the actual root names is how a mis-mapped or
-    messy Drime layout gets diagnosed. File ids/hashes are never included.
+    Every configured account is probed at its own root; the library is
+    connected when at least one answers. Root folder names from all
+    accounts are included on purpose: Drime sections are mapped by folder
+    name, so seeing the actual root names is how a mis-mapped or messy
+    Drime layout gets diagnosed. File ids/hashes and account keys are
+    never included.
     """
-    if not settings.drime_api_key:
+    accounts = [a for a in drime_service._accounts() if a["api_key"]]
+    if not accounts:
         return {"configured": False, "connected": None}
-    try:
-        root_entries = drime_service._list_children(str(settings.drime_root_folder_id))
-    except Exception as exc:  # noqa: BLE001 -- health must report, not raise
-        logger.warning("Drime health probe failed: %s", type(exc).__name__)
-        return {"configured": True, "connected": False, "error": type(exc).__name__}
-    folders = sorted(
-        {
+
+    root_folders: set[str] = set()
+    top_level_items_count = 0
+    folders_count = 0
+    account_status: list[dict] = []
+    connected_any = False
+    last_error: str | None = None
+    for account in accounts:
+        try:
+            root_entries = drime_service._list_children(
+                str(account["root_id"]), account["api_key"]
+            )
+        except Exception as exc:  # noqa: BLE001 -- health must report, not raise
+            logger.warning("Drime health probe failed for %s: %s", account["id"], type(exc).__name__)
+            last_error = type(exc).__name__
+            account_status.append({"id": account["id"], "connected": False})
+            continue
+        connected_any = True
+        account_status.append({"id": account["id"], "connected": True})
+        top_level_items_count += len(root_entries)
+        account_folders = {
             str(entry.get("name") or "").strip()
             for entry in root_entries
             if drime_service._is_folder(entry) and str(entry.get("name") or "").strip()
         }
-    )
+        folders_count += len(account_folders)
+        root_folders |= account_folders
+
+    if not connected_any:
+        return {
+            "configured": True,
+            "connected": False,
+            "error": last_error,
+            "accounts": account_status,
+        }
+
     counts: dict[str, int | None] = {}
     for section in SECTIONS:
         try:
-            counts[section] = len(drime_service.list_section_files(section))
+            counts[section] = len(_list_section_files(section))
         except Exception:  # noqa: BLE001 -- one bad section must not sink the probe
             counts[section] = None
     return {
         "configured": True,
         "connected": True,
-        "top_level_items_count": len(root_entries),
-        "folders_count": len(folders),
-        "root_folders": folders,
+        "top_level_items_count": top_level_items_count,
+        "folders_count": folders_count,
+        "root_folders": sorted(root_folders),
+        "accounts": account_status,
         "counts_by_section": counts,
     }
 

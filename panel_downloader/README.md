@@ -51,7 +51,8 @@ cp panel_downloader/env.example panel_downloader/.env
 |---|---|
 | `STREAM_DL_SECRET` | the API's `DOWNLOAD_SIGNING_SECRET`, character for character |
 | `CLAIM_URL` | the API base, e.g. `https://bloody-brigitta-ahzafar-de9b1709.koyeb.app` |
-| `DRIME_API_KEY` | the same Drime key the Worker uses |
+| `DRIME_API_KEY` | Drime key for the "secondary school BOOKS" account (Priam Chioko) |
+| `DRIME2_API_KEY` | Drime key for the "troy website" account (Priam Zafar); optional, needed for files that live only there |
 
 `.env` is git-ignored, so these never reach GitHub. Values are read literally —
 `$` and backticks are **not** expanded, because a mangled secret would show up as

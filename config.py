@@ -67,6 +67,19 @@ class Settings(BaseSettings):
     drime_notes_folder_names: str = "Notes"
     drime_marking_keys_folder_names: str = "Marking Keys,Marking Schemes"
 
+    # Second Drime account ("secondary school BOOKS", the account the panel
+    # downloader has always fetched from). The library spans both accounts:
+    # listings merge the two, and downloads/thumbnails try each account's key
+    # until one serves the file. Leave drime2_api_key empty to disable the
+    # second account. API URL and workspace are shared with the first account.
+    drime2_api_key: str = ""
+    drime2_root_folder_id: str = "1016158780"
+    drime2_papers_folder_names: str = "Mock,MANEB"
+    drime2_primary_folder_names: str = "Primary"
+    drime2_books_folder_names: str = "Books"
+    drime2_notes_folder_names: str = "Notes"
+    drime2_marking_keys_folder_names: str = "Marking Keys,Marking Schemes"
+
     # Absolute, public HTTPS origin this API is reached at, e.g.
     # https://bloody-brigitta-ahzafar-de9b1709.koyeb.app. Used to build links the
     # browser must follow (admin CSV exports). Left blank, the app falls back to

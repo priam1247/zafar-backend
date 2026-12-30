@@ -77,17 +77,39 @@ def _fetch_drime(meta: dict) -> bytes:
     drime_hash = str(meta.get("drime_hash") or str(meta.get("id") or "").removeprefix("drime~"))
     if not drime_hash:
         raise ThumbnailFetchError("Drime file is missing a download hash")
-    resp = requests.get(
-        f"{settings.drime_api_url.rstrip('/')}/file-entries/download/{drime_hash}",
-        headers={
-            "Authorization": f"Bearer {settings.drime_api_key}",
-            "Accept": "application/octet-stream, application/pdf, */*",
-        },
-        timeout=REQUEST_TIMEOUT,
+    # The library spans two Drime accounts; a hash only exists under the key
+    # of the account that owns the file. Listings tag each file with its
+    # account ("drime_account"), so try that key first, then the other
+    # account's key -- a stale/missing tag must not break previews.
+    primary_key = settings.drime_api_key
+    second_key = settings.drime2_api_key
+    ordered = (
+        [second_key, primary_key]
+        if meta.get("drime_account") == "drime2"
+        else [primary_key, second_key]
     )
-    if resp.status_code != 200:
-        raise ThumbnailFetchError(f"Drime download returned {resp.status_code}")
-    return resp.content
+    keys = [key for key in dict.fromkeys(ordered) if key]
+    if not keys:
+        raise ThumbnailFetchError("Drime is not configured")
+    last_status: int | None = None
+    for api_key in keys:
+        try:
+            resp = requests.get(
+                f"{settings.drime_api_url.rstrip('/')}/file-entries/download/{drime_hash}",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Accept": "application/octet-stream, application/pdf, */*",
+                },
+                timeout=REQUEST_TIMEOUT,
+            )
+        except requests.RequestException:
+            continue
+        if resp.status_code == 200:
+            return resp.content
+        last_status = resp.status_code
+    raise ThumbnailFetchError(
+        f"Drime download returned {last_status}" if last_status else "Drime download failed"
+    )
 
 
 def fetch_pdf_bytes(meta: dict) -> bytes:

@@ -197,7 +197,7 @@ def test_drive_health_reports_drime_counts_not_file_ids(client, verified_user_to
     import drime_service
 
     monkeypatch.setattr(config.settings, "drime_api_key", "test-drime-key")
-    monkeypatch.setattr(drime_service, "_list_children", lambda _root: [
+    monkeypatch.setattr(drime_service, "_list_children", lambda _root, api_key=None: [
         {"id": "hidden-folder-id", "name": "Past Papers", "is_folder": True},
         {"id": "hidden-folder-2", "name": "Books", "is_folder": True},
         {"id": "hidden-file-id", "name": "Private File.pdf", "is_folder": False},
@@ -227,7 +227,7 @@ def test_drive_health_drime_outage_reports_disconnected_not_502(client, verified
     import config
     import drime_service
 
-    def boom(_root):
+    def boom(_root, api_key=None):
         raise RuntimeError("drime down secret-project-123")
 
     monkeypatch.setattr(config.settings, "drime_api_key", "test-drime-key")

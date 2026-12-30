@@ -263,3 +263,54 @@ def test_render_thumbnail_refuses_output_over_cap():
 def test_render_thumbnail_on_garbage_raises():
     with pytest.raises(thumbnails.ThumbnailRenderError):
         thumbnails.render_thumbnail(b"definitely not a pdf")
+
+
+def _stub_two_account_keys(monkeypatch):
+    monkeypatch.setattr(thumbnails.settings, "drime_api_key", "key-one")
+    monkeypatch.setattr(thumbnails.settings, "drime2_api_key", "key-two")
+
+
+def test_fetch_drime_prefers_the_owning_accounts_key(monkeypatch, real_pdf):
+    """A file tagged drime2 is fetched with the second account's key first."""
+    _stub_two_account_keys(monkeypatch)
+
+    class FakeResponse:
+        def __init__(self, status_code, content=b""):
+            self.status_code = status_code
+            self.content = content
+
+    seen = []
+
+    def fake_get(url, headers=None, timeout=None):
+        seen.append(headers.get("Authorization"))
+        if headers.get("Authorization") == "Bearer key-two":
+            return FakeResponse(200, real_pdf)
+        return FakeResponse(404)
+
+    monkeypatch.setattr(thumbnails.requests, "get", fake_get)
+    meta = {"id": "drime~h1", "drime_hash": "h1", "drime_account": "drime2"}
+    assert thumbnails._fetch_drime(meta) == real_pdf
+    assert seen == ["Bearer key-two"]
+
+
+def test_fetch_drime_falls_back_to_the_other_account(monkeypatch, real_pdf):
+    """Wrong/absent account tag: the other account's key is still tried."""
+    _stub_two_account_keys(monkeypatch)
+
+    class FakeResponse:
+        def __init__(self, status_code, content=b""):
+            self.status_code = status_code
+            self.content = content
+
+    seen = []
+
+    def fake_get(url, headers=None, timeout=None):
+        seen.append(headers.get("Authorization"))
+        if headers.get("Authorization") == "Bearer key-one":
+            return FakeResponse(200, real_pdf)
+        return FakeResponse(404)
+
+    monkeypatch.setattr(thumbnails.requests, "get", fake_get)
+    meta = {"id": "drime~h1", "drime_hash": "h1", "drime_account": "drime2"}
+    assert thumbnails._fetch_drime(meta) == real_pdf
+    assert seen == ["Bearer key-two", "Bearer key-one"]
