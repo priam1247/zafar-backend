@@ -159,15 +159,30 @@ def _drime_health() -> dict:
     """Drime probe for /drive/health: configured, reachable, counts per section.
 
     Every configured account is probed at its own root; the library is
-    connected when at least one answers. Root folder names from all
-    accounts are included on purpose: Drime sections are mapped by folder
-    name, so seeing the actual root names is how a mis-mapped or messy
-    Drime layout gets diagnosed. File ids/hashes and account keys are
-    never included.
+    connected when at least one answers. Slots with no key are reported
+    as unconfigured rather than omitted, so a missing account cannot
+    masquerade as an empty shelf. Root folder names from all accounts
+    are included on purpose: Drime sections are mapped by folder name,
+    so seeing the actual root names is how a mis-mapped or messy Drime
+    layout gets diagnosed. File ids/hashes and account keys are never
+    included.
     """
-    accounts = [a for a in drime_service._accounts() if a["api_key"]]
+    slots = drime_service._all_account_slots()
+    accounts = [a for a in slots if a["api_key"]]
     if not accounts:
-        return {"configured": False, "connected": None}
+        return {
+            "configured": False,
+            "connected": None,
+            "accounts": [
+                {
+                    "id": slot["id"],
+                    "label": slot["label"],
+                    "configured": False,
+                    "connected": None,
+                }
+                for slot in slots
+            ],
+        }
 
     root_folders: set[str] = set()
     top_level_items_count = 0
@@ -183,40 +198,82 @@ def _drime_health() -> dict:
         except Exception as exc:  # noqa: BLE001 -- health must report, not raise
             logger.warning("Drime health probe failed for %s: %s", account["id"], type(exc).__name__)
             last_error = type(exc).__name__
-            account_status.append({"id": account["id"], "connected": False})
+            account_status.append({
+                "id": account["id"],
+                "label": account["label"],
+                "configured": True,
+                "connected": False,
+                "root_folders": [],
+            })
             continue
         connected_any = True
-        account_status.append({"id": account["id"], "connected": True})
         top_level_items_count += len(root_entries)
         account_folders = {
             str(entry.get("name") or "").strip()
             for entry in root_entries
             if drime_service._is_folder(entry) and str(entry.get("name") or "").strip()
         }
+        account_status.append({
+            "id": account["id"],
+            "label": account["label"],
+            "configured": True,
+            "connected": True,
+            "root_folders": sorted(account_folders),
+        })
         folders_count += len(account_folders)
         root_folders |= account_folders
+
+    # Report in slot order, naming unconfigured slots explicitly: an
+    # account missing its key must be visible here, or "not configured"
+    # and "configured but empty" are indistinguishable.
+    by_id = {entry["id"]: entry for entry in account_status}
+    accounts_report = [
+        by_id[slot["id"]] if slot["api_key"] else {
+            "id": slot["id"],
+            "label": slot["label"],
+            "configured": False,
+            "connected": None,
+        }
+        for slot in slots
+    ]
 
     if not connected_any:
         return {
             "configured": True,
             "connected": False,
             "error": last_error,
-            "accounts": account_status,
+            "accounts": accounts_report,
         }
 
     counts: dict[str, int | None] = {}
+    # Per-account counts are bucketed from the same merged listing (items
+    # carry their owning account), so the probe never walks Drime twice.
+    # A hash present in both accounts counts under the first account --
+    # the same copy the library itself shows.
+    per_account: dict[str, dict[str, int | None]] = {a["id"]: {} for a in accounts}
     for section in SECTIONS:
         try:
-            counts[section] = len(_list_section_files(section))
+            items = _list_section_files(section)
         except Exception:  # noqa: BLE001 -- one bad section must not sink the probe
             counts[section] = None
+            for account_counts in per_account.values():
+                account_counts[section] = None
+            continue
+        counts[section] = len(items)
+        for account in accounts:
+            per_account[account["id"]][section] = sum(
+                1 for item in items if item.get("drime_account") == account["id"]
+            )
+    for entry in accounts_report:
+        if entry["connected"]:
+            entry["sections"] = per_account.get(entry["id"], {})
     return {
         "configured": True,
         "connected": True,
         "top_level_items_count": top_level_items_count,
         "folders_count": folders_count,
         "root_folders": sorted(root_folders),
-        "accounts": account_status,
+        "accounts": accounts_report,
         "counts_by_section": counts,
     }
 

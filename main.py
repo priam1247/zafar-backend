@@ -282,6 +282,24 @@ async def lifespan(app: FastAPI):
     # import itself or runs a second time under a test client.
     Base.metadata.create_all(bind=engine)
     _run_migrations()
+    # Name every Drime account slot at boot, configured or not. A missing
+    # second key otherwise fails silently: the account simply never joins
+    # the library, and its whole shelf vanishes from the website with no
+    # error anywhere. Local import keeps the module import graph unchanged
+    # for tests that import main without serving.
+    import drime_service
+
+    for account in drime_service._all_account_slots():
+        if account["api_key"]:
+            logger.info(
+                "Drime account %s (%s) configured", account["id"], account["label"]
+            )
+        else:
+            logger.warning(
+                "Drime account %s (%s) is NOT configured (no API key set); "
+                "its shelf will be missing from the library",
+                account["id"], account["label"],
+            )
     yield
 
 

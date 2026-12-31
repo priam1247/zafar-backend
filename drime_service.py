@@ -39,29 +39,43 @@ _SECTION_NAME_SUFFIXES = {
 }
 
 
-def _accounts() -> list[dict[str, Any]]:
-    """The configured Drime accounts, primary first.
+def _all_account_slots() -> list[dict[str, Any]]:
+    """Both Drime account slots, whether or not a key is configured.
 
     The library spans two Drime accounts: ``drime`` is the "troy website"
     account and ``drime2`` is "secondary school BOOKS" (the longer-running
-    one the panel downloader fetches from). The second account joins only
-    when its key is set, so a deployment with one account behaves exactly
-    as before.
+    one the panel downloader fetches from). Listing and fetching use only
+    the configured accounts (_accounts), but health reporting and the boot
+    log need to *name* a slot whose key is missing -- an account with no
+    key is silently absent from every listing, which looks exactly like
+    an account whose shelf happens to be empty.
     """
-    accounts = [{
-        "id": "drime",
-        "prefix": "drime",
-        "api_key": settings.drime_api_key,
-        "root_id": str(settings.drime_root_folder_id),
-    }]
-    if settings.drime2_api_key:
-        accounts.append({
+    return [
+        {
+            "id": "drime",
+            "label": "troy website",
+            "prefix": "drime",
+            "api_key": settings.drime_api_key,
+            "root_id": str(settings.drime_root_folder_id),
+        },
+        {
             "id": "drime2",
+            "label": "secondary school BOOKS",
             "prefix": "drime2",
             "api_key": settings.drime2_api_key,
             "root_id": str(settings.drime2_root_folder_id),
-        })
-    return accounts
+        },
+    ]
+
+
+def _accounts() -> list[dict[str, Any]]:
+    """The configured Drime accounts, primary first.
+
+    The second account joins only when its key is set, so a deployment
+    with one account behaves exactly as before.
+    """
+    slots = _all_account_slots()
+    return [slots[0]] + ([slots[1]] if slots[1]["api_key"] else [])
 
 
 def _folder_names(section: str, account: dict[str, Any] | None = None) -> set[str]:
@@ -329,6 +343,15 @@ def _list_account_section_files(account: dict[str, Any], section: str,
             return list(hit[1])
         files = _build_section_files(account["root_id"], section, account)
         _cache[cache_key] = (time.monotonic(), files)
+        # One line per (re)build, so the backend log shows which accounts
+        # actually listed and how much each shelf held. A missing account
+        # is the absence of its line -- paired with the boot warning for an
+        # unconfigured slot, "the second shelf is gone" stops looking like
+        # "the second shelf is empty".
+        logger.info(
+            "Drime listing rebuilt: account=%s (%s) section=%s files=%d",
+            account["id"], account.get("label", ""), section, len(files),
+        )
         return list(files)
 
 

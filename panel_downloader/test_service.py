@@ -389,6 +389,36 @@ def test_when_neither_drime_account_holds_the_file_it_is_a_404(monkeypatch):
     assert caught.value.status == 404
 
 
+def test_open_drime_logs_which_account_serves_the_file(monkeypatch, caplog):
+    """The panel console must show which account served a file, so an
+    operator can tell from the log whether both accounts' keys work --
+    account 1 (secondary school BOOKS) by panel numbering, account 2
+    (troy website)."""
+    import logging
+
+    class FakeResponse:
+        status = 200
+        headers = {"Content-Type": "application/pdf"}
+
+        def read(self, *a):
+            return b""
+
+        def close(self):
+            pass
+
+    def fake_urlopen(request, timeout=None):
+        if request.get_header("Authorization") == "Bearer drime-key":
+            raise urllib.error.HTTPError(request.full_url, 404, "no", {}, None)
+        return FakeResponse()
+
+    monkeypatch.setattr("panel_downloader.service.open_upstream", fake_urlopen)
+    with caplog.at_level(logging.INFO, logger="panel_downloader"):
+        upstream = open_drime(config(drime2_api_key="key-two"), "f1", None)
+    assert upstream.status_code == 200
+    assert "Drime account 1 (secondary school BOOKS) does not hold f1" in caplog.text
+    assert "serving f1 via Drime account 2 (troy website)" in caplog.text
+
+
 def test_the_request_looks_like_the_one_that_already_works(monkeypatch):
     """The uploader that works against Drime sends a browser User-Agent and a
     workspaceId. Python's default agent is the difference, and this is what

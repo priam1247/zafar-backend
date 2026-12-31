@@ -241,6 +241,34 @@ def test_drive_health_drime_outage_reports_disconnected_not_502(client, verified
     assert body["sources"]["drime"]["connected"] is False
     assert "secret-project-123" not in response.text
 
+
+def test_drive_health_names_an_unconfigured_second_account(client, verified_user_token, monkeypatch):
+    """A slot with no key must be reported as unconfigured, not omitted --
+    otherwise a missing second shelf looks exactly like an empty one."""
+    import config
+    import drime_service
+
+    monkeypatch.setattr(config.settings, "drime_api_key", "test-drime-key")
+    monkeypatch.setattr(config.settings, "drime2_api_key", "")
+    monkeypatch.setattr(drime_service, "_list_children", lambda _root, api_key=None: [
+        {"id": "f1", "name": "Past Papers", "is_folder": True},
+    ])
+    monkeypatch.setattr(
+        drime_service, "list_section_files",
+        lambda section, force_refresh=False: [],
+    )
+    response = client.get("/drive/health", headers=auth_headers(verified_user_token))
+    assert response.status_code == 200
+    accounts = {
+        a["id"]: a for a in response.json()["sources"]["drime"]["accounts"]
+    }
+    assert accounts["drime"]["configured"] is True
+    assert accounts["drime"]["connected"] is True
+    assert accounts["drime2"]["configured"] is False
+    assert accounts["drime2"]["connected"] is None
+    assert accounts["drime2"]["label"] == "secondary school BOOKS"
+
+
 def test_user_out_does_not_expose_internal_username(client, verified_user_token):
     response = client.get("/auth/me", headers=auth_headers(verified_user_token))
     assert response.status_code == 200
