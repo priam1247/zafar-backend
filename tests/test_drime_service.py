@@ -58,12 +58,15 @@ def test_drime_api_lists_mapped_sections_and_nested_marking_keys(monkeypatch):
     monkeypatch.setattr(drime_service.requests, "get", fake_get)
 
     papers = drime_service.list_section_files("papers")
-    papers_folder_ids = {str(call[2]["folderId"]) for call in calls}
+    # Count-endpoint calls carry no folderId; only listing calls count here.
+    papers_folder_ids = {str(call[2]["folderId"]) for call in calls if "folderId" in call[2]}
     assert papers_folder_ids == {"1016158780", "30", "40", "42"}
     paper_call_count = len(calls)
 
     primary = drime_service.list_section_files("primary")
-    primary_folder_ids = {str(call[2]["folderId"]) for call in calls[paper_call_count:]}
+    primary_folder_ids = {
+        str(call[2]["folderId"]) for call in calls[paper_call_count:] if "folderId" in call[2]
+    }
     assert primary_folder_ids == {"1016158780", "10"}
     notes = drime_service.list_section_files("notes")
     books = drime_service.list_section_files("books")
@@ -660,3 +663,149 @@ def test_list_children_wall_descending_error_keeps_ascending(monkeypatch):
     entries = svc._list_children("42")
     assert {e["id"] for e in entries} == {str(i) for i in range(2500)}
     assert len(entries) == 2500
+
+
+def _ts(seconds: int) -> str:
+    from datetime import datetime, timedelta, timezone
+
+    base = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    return (base + timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _vault_entries(total: int, folder_id: str = "42", same_ts_until: int | None = None,
+                   foreign: int = 0) -> list[dict]:
+    entries = []
+    for i in range(total):
+        entries.append({
+            "id": str(i), "name": f"f{i:05d}.pdf", "type": "file",
+            "hash": f"h{i}", "mime": "application/pdf", "file_size": 1,
+            "parent_id": int(folder_id) if foreign == 0 or i < total - foreign else 999999,
+            "created_at": _ts(0 if same_ts_until is not None and i < same_ts_until else i),
+        })
+    return entries
+
+
+def _fake_drime(calls: list, folders: dict, *, honor_filters: bool = True,
+                honor_desc: bool = True, count_ok: bool = True,
+                count_override: int | None = None):
+    """Fake Drime with the wall, ordering, created_at filters and the
+    /folders/{id}/count endpoint -- the surface the production
+    WhatsApp-bot vault walk uses at ~11k files."""
+    import base64
+    import json
+    import urllib.parse
+
+    def fake_get(url, headers=None, params=None, timeout=None):
+        params = params or {}
+        calls.append({"url": url, "params": dict(params)})
+        if "/folders/" in url and url.rstrip("/").endswith("/count"):
+            if not count_ok:
+                return SimpleNamespace(status_code=500, json=lambda: {})
+            folder_id = url.rstrip("/").split("/")[-2]
+            total = count_override if count_override is not None else len(folders[folder_id])
+            return SimpleNamespace(status_code=200, json=lambda: {"count": total})
+        folder_id = str(params["folderId"])
+        lst = list(folders[folder_id])
+        order_by = params.get("orderBy")
+        if order_by == "created_at":
+            lst.sort(key=lambda e: e["created_at"])
+        elif order_by == "name" and params.get("orderDir") == "desc" and honor_desc:
+            lst.sort(key=lambda e: e["name"], reverse=True)
+        if "filters" in params and honor_filters:
+            raw = urllib.parse.unquote(params["filters"])
+            lower = json.loads(base64.b64decode(raw))[0]["value"]
+            lst = [e for e in lst if e["created_at"] >= lower]
+        page = int(params["page"])
+        per_page = min(int(params.get("perPage", 100)), 100)
+        window = lst[:2500]
+        lo = (page - 1) * per_page
+        chunk = window[lo:lo + per_page] or window[:per_page]
+        last_page = page + 1 if len(lst) > 2500 else -(-len(window) // per_page)
+        return SimpleNamespace(
+            status_code=200,
+            json=lambda: {"data": chunk, "meta": {"current_page": page, "last_page": last_page}},
+        )
+
+    return fake_get
+
+
+def _patch_fake_drime(monkeypatch, calls, folders, **kwargs):
+    import drime_service
+    from config import settings
+
+    monkeypatch.setattr(settings, "drime_api_key", "key-troy")
+    monkeypatch.setattr(drime_service.requests, "get", _fake_drime(calls, folders, **kwargs))
+    return drime_service
+
+
+def test_list_children_count_verified_complete_without_recovery(monkeypatch):
+    """A folder inside the wall whose count matches the plain walk is
+    returned as-is: no windows, no descending pass."""
+    calls: list = []
+    svc = _patch_fake_drime(monkeypatch, calls, {"42": _vault_entries(250)})
+    entries = svc._list_children("42")
+    assert {e["id"] for e in entries} == {str(i) for i in range(250)}
+    assert len(entries) == 250
+    assert not any("filters" in c["params"] or "orderDir" in c["params"] for c in calls)
+
+
+def test_list_children_wall_recovers_via_created_at_windows(monkeypatch):
+    """A 5,000-entry folder: ascending walls at 2,500, then created_at
+    windows (the bot's production technique) recover the rest. The
+    descending pass must not be needed."""
+    calls: list = []
+    svc = _patch_fake_drime(monkeypatch, calls, {"42": _vault_entries(5000)})
+    entries = svc._list_children("42")
+    assert {e["id"] for e in entries} == {str(i) for i in range(5000)}
+    assert len(entries) == 5000
+    assert any("filters" in c["params"] for c in calls)
+    assert not any(c["params"].get("orderDir") == "desc" for c in calls)
+
+
+def test_list_children_filter_ignored_falls_back_to_descending(monkeypatch):
+    """If Drime ignores the created_at filter (rows arrive older than
+    the bound), windows abandon themselves on the integrity check and
+    the descending union still completes the folder."""
+    calls: list = []
+    svc = _patch_fake_drime(
+        monkeypatch, calls, {"42": _vault_entries(5000)}, honor_filters=False
+    )
+    entries = svc._list_children("42")
+    assert {e["id"] for e in entries} == {str(i) for i in range(5000)}
+    assert len(entries) == 5000
+    assert any(c["params"].get("orderDir") == "desc" for c in calls)
+
+
+def test_list_children_stalled_windows_warn_with_exact_counts(monkeypatch, caplog):
+    """6,000 entries with 3,000 sharing one timestamp: windows stall
+    (no progress possible at that timestamp), descending recovers
+    what it can, and the shortfall is reported with exact numbers."""
+    calls: list = []
+    svc = _patch_fake_drime(
+        monkeypatch, calls, {"42": _vault_entries(6000, same_ts_until=3000)}
+    )
+    entries = svc._list_children("42")
+    assert len({e["id"] for e in entries}) == 5000
+    assert "5000 of 6000" in caplog.text
+
+
+def test_list_children_count_down_windows_still_recover(monkeypatch):
+    """Count endpoint down (500): the listing proceeds unverified --
+    windows still recover the walled folder by draining the filtered
+    set, no expected total required."""
+    calls: list = []
+    svc = _patch_fake_drime(
+        monkeypatch, calls, {"42": _vault_entries(5000)}, count_ok=False
+    )
+    entries = svc._list_children("42")
+    assert {e["id"] for e in entries} == {str(i) for i in range(5000)}
+    assert len(entries) == 5000
+
+
+def test_list_children_skips_foreign_parent_rows(monkeypatch):
+    """Rows whose parent_id names another folder are skipped (and
+    counted into a warning), never filed under this folder."""
+    calls: list = []
+    svc = _patch_fake_drime(monkeypatch, calls, {"42": _vault_entries(100, foreign=3)})
+    entries = svc._list_children("42")
+    assert {e["id"] for e in entries} == {str(i) for i in range(97)}

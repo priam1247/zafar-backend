@@ -707,6 +707,9 @@ _SNAPSHOT_FIELDS = (
     "hash", "file_hash", "download_hash",
     "name", "file_name", "display_name", "original_name",
     "extension", "mime", "mimeType", "mime_type", "file_size",
+    # Listing integrity/window recovery needs timestamps during the scan;
+    # keeping them in the snapshot also enables future delta scans.
+    "created_at",
 )
 
 _snapshot_lock = threading.Lock()
@@ -740,6 +743,35 @@ def _entry_key(entry: dict) -> str | None:
     return None
 
 
+def _fetch_listing_page(
+    config: Config, api_key: str, folder_id: str, page: int, extra: dict | None = None
+) -> tuple[list[dict], dict]:
+    """One file-entries page: (entries, pagination meta)."""
+    params = {
+        "folderId": folder_id,
+        "workspaceId": config.drime_workspace_id,
+        "perPage": 100,
+        "page": page,
+    }
+    if extra:
+        params.update(extra)
+    query = urllib.parse.urlencode(params)
+    request = urllib.request.Request(
+        f"{config.drime_api_base}/drive/file-entries?{query}",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Accept": "application/json",
+            "User-Agent": BROWSER_UA,
+        },
+    )
+    raw = open_upstream(request, _LIBRARY_SCAN_TIMEOUT)
+    try:
+        body = raw.read() or b""
+    finally:
+        raw.close()
+    return _listing_entries_meta(json.loads(body.decode("utf-8", "replace")))
+
+
 def _list_children_direction(
     config: Config, api_key: str, folder_id: str, order_dir: str | None
 ) -> tuple[list[dict], bool]:
@@ -751,36 +783,30 @@ def _list_children_direction(
     last_page/total fabricate values past the wall. A pass therefore
     also stops at the first page yielding no new entry ids and
     reports the wall; a short page is the honest end of a folder.
+    Entries whose parent_id names another folder are skipped (and
+    counted into one warning) rather than filed under the wrong path.
     """
     entries: list[dict] = []
     seen: set[str] = set()
+    foreign = 0
+
+    def _finish(result: list[dict], wall: bool) -> tuple[list[dict], bool]:
+        if foreign:
+            logger.warning(
+                "library scan: folder %s skipped %d entries belonging to another folder",
+                folder_id, foreign,
+            )
+        return result, wall
+
     for page in range(1, 10_001):
-        params = {
-            "folderId": folder_id,
-            "workspaceId": config.drime_workspace_id,
-            "perPage": 100,
-            "page": page,
-        }
-        if order_dir is not None:
-            params["orderBy"] = "name"
-            params["orderDir"] = order_dir
-        query = urllib.parse.urlencode(params)
-        request = urllib.request.Request(
-            f"{config.drime_api_base}/drive/file-entries?{query}",
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Accept": "application/json",
-                "User-Agent": BROWSER_UA,
-            },
-        )
-        raw = open_upstream(request, _LIBRARY_SCAN_TIMEOUT)
-        try:
-            body = raw.read() or b""
-        finally:
-            raw.close()
-        page_entries, meta = _listing_entries_meta(json.loads(body.decode("utf-8", "replace")))
+        extra = {"orderBy": "name", "orderDir": order_dir} if order_dir is not None else None
+        page_entries, meta = _fetch_listing_page(config, api_key, folder_id, page, extra)
         fresh: list[dict] = []
         for entry in page_entries:
+            parent_id = entry.get("parent_id")
+            if parent_id is not None and str(parent_id) != str(folder_id):
+                foreign += 1
+                continue
             key = _entry_key(entry)
             if key is None or key not in seen:
                 if key is not None:
@@ -788,39 +814,166 @@ def _list_children_direction(
                 fresh.append(entry)
         entries.extend(fresh)
         if page_entries and not fresh:
-            return entries, True  # repeat page: Drime's paging wall
+            return _finish(entries, True)  # repeat page: Drime's paging wall
         if len(page_entries) < 100:
-            return entries, False  # short page: honest end of the folder
+            return _finish(entries, False)  # short page: honest end of the folder
         last_page = meta.get("last_page") or meta.get("lastPage")
         if last_page is not None and page >= int(last_page):
-            return entries, False
+            return _finish(entries, False)
     raise LibrarySnapshotError("Drime listing did not terminate while paging one folder")
 
 
-def _list_children(config: Config, api_key: str, folder_id: str) -> list[dict]:
-    """All children of one folder, like the backend's listing.
+def _unique_entry_count(entries: list[dict]) -> int:
+    return len({key for entry in entries if (key := _entry_key(entry)) is not None})
 
-    The ascending pass runs first, exactly as before. Only if it hits
-    Drime's 2,500-entry paging wall does a descending pass (the
-    undocumented orderBy=name&orderDir=desc parameters, verified
-    against the raw API to serve the folder from the other end) run
-    and union by entry id, raising the ceiling to 5,000 per folder.
-    A folder still truncated at the wall is logged loudly here --
-    this console is where the operator will actually see it.
+
+def _fetch_folder_count(config: Config, api_key: str, folder_id: str) -> int | None:
+    """Direct-children total from Drime's count endpoint, or None.
+
+    Verification only: any failure returns None and the listing
+    proceeds unverified. The count turns "the pages stopped" into
+    arithmetic -- listed N of M -- so a truncated folder is
+    recognised instead of silently believed.
     """
-    entries, hit_wall = _list_children_direction(config, api_key, folder_id, None)
-    if not hit_wall:
-        return entries
+    query = urllib.parse.urlencode({"workspaceId": config.drime_workspace_id})
+    request = urllib.request.Request(
+        f"{config.drime_api_base}/folders/{folder_id}/count?{query}",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Accept": "application/json",
+            "User-Agent": BROWSER_UA,
+        },
+    )
+    try:
+        raw = open_upstream(request, _LIBRARY_SCAN_TIMEOUT)
+        try:
+            body = raw.read() or b""
+        finally:
+            raw.close()
+        payload = json.loads(body.decode("utf-8", "replace"))
+    except Exception as exc:  # noqa: BLE001 -- verification only; unverified beats failed
+        logger.warning(
+            "library scan: folder count unavailable for %s (%s); listing unverified",
+            folder_id, type(exc).__name__,
+        )
+        return None
+    count = payload.get("count") if isinstance(payload, dict) else None
+    if count is None and isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+        count = payload["data"].get("count")
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        logger.warning(
+            "library scan: folder count unavailable for %s; listing unverified", folder_id
+        )
+        return None
+    return count
 
+
+def _created_at_filter(lower_bound: str) -> str:
+    """Structured created_at filter in the web client's wire encoding:
+    compact JSON -> base64 -> percent-encoded; the HTTP layer encodes
+    the result once more, matching the reference client's requests."""
+    payload = json.dumps(
+        [{"key": "created_at", "operator": ">=", "value": lower_bound}],
+        separators=(",", ":"),
+    )
+    return urllib.parse.quote(base64.b64encode(payload.encode()).decode(), safe="")
+
+
+_WINDOW_PAGES = 20  # entries per window stay well under Drime's 2,500 paging wall
+
+
+def _windowed_recovery(
+    config: Config, api_key: str, folder_id: str,
+    entries: list[dict], expected: int | None,
+) -> tuple[list[dict], str]:
+    """Recover a walled folder by created_at windows: (entries, status).
+
+    Mirrors the backend's recovery (adapted from the ZaFar WhatsApp
+    bot's production vault walk): order by created_at, page a window
+    of _WINDOW_PAGES, restart from page 1 with created_at >= the
+    newest timestamp seen. Each window is a fresh first-2,500, so
+    any folder size lists completely. Rows are integrity-checked
+    (created_at >= bound, parent folder matches, entry
+    identifiable); any violation abandons the recovery untouched
+    ("abandoned") so the descending fallback still applies.
+    """
+    by_key: dict[str, dict] = {}
+    keyless: list[dict] = []
+    for entry in entries:
+        key = _entry_key(entry)
+        if key is None:
+            keyless.append(entry)
+        else:
+            by_key[key] = entry
+    stamps = [e["created_at"] for e in by_key.values() if isinstance(e.get("created_at"), str)]
+    if not stamps or len(stamps) != len(by_key):
+        return entries, "abandoned"
+
+    def _merged() -> list[dict]:
+        return [*by_key.values(), *keyless]
+
+    lower = max(stamps)
+    while True:
+        window_start = len(by_key)
+        window_lower = lower
+        max_ts = lower
+        drained = False
+        for page in range(1, _WINDOW_PAGES + 1):
+            rows, _meta = _fetch_listing_page(config, api_key, folder_id, page, {
+                "orderBy": "created_at",
+                "orderDir": "asc",
+                "pageId": folder_id,
+                "filters": _created_at_filter(lower),
+            })
+            if not rows:
+                drained = True
+                break
+            fresh_any = False
+            for row in rows:
+                stamp = row.get("created_at")
+                if not isinstance(stamp, str) or stamp < lower:
+                    return entries, "abandoned"
+                parent_id = row.get("parent_id")
+                if parent_id is not None and str(parent_id) != str(folder_id):
+                    return entries, "abandoned"
+                key = _entry_key(row)
+                if key is None:
+                    return entries, "abandoned"
+                if stamp > max_ts:
+                    max_ts = stamp
+                if key not in by_key:
+                    by_key[key] = row
+                    fresh_any = True
+            if expected is not None and len(by_key) == expected:
+                return _merged(), "complete"
+            if not fresh_any:
+                break  # wall inside this window: rotate below
+            if len(rows) < 100:
+                drained = True
+                break
+        if drained:
+            complete = expected is None or len(by_key) == expected
+            return _merged(), "complete" if complete else "incomplete"
+        if len(by_key) == window_start and max_ts == window_lower:
+            return _merged(), "incomplete"  # stalled on one shared timestamp
+        lower = max_ts
+
+
+def _descending_union(
+    config: Config, api_key: str, folder_id: str, entries: list[dict]
+) -> list[dict]:
+    """Second ordering (name descending) unioned by entry id -- the
+    pre-window wall recovery, kept as fallback when created_at
+    windows are unusable. Ceiling 5,000 per folder."""
     known = {key for entry in entries if (key := _entry_key(entry)) is not None}
     recovered = 0
     desc_wall = False
     try:
         desc_entries, desc_wall = _list_children_direction(config, api_key, folder_id, "desc")
-    except Exception as exc:  # noqa: BLE001 -- undocumented params; ascending result stands
+    except Exception as exc:  # noqa: BLE001 -- undocumented params; result so far stands
         logger.warning(
-            "library snapshot: descending listing pass unavailable for folder %s (%s); "
-            "keeping the ascending entries",
+            "library scan: descending listing pass unavailable for folder %s (%s); "
+            "keeping the entries listed so far",
             folder_id, type(exc).__name__,
         )
     else:
@@ -833,9 +986,55 @@ def _list_children(config: Config, api_key: str, folder_id: str) -> list[dict]:
                 recovered += 1
     if desc_wall or recovered == 0:
         logger.warning(
-            "library snapshot: folder %s may be truncated at Drime's paging wall "
+            "library scan: folder %s may be truncated at Drime's paging wall "
             "(%d unique entries listed); subdivide the folder in Drime to list it fully",
-            folder_id, len(entries),
+            folder_id, _unique_entry_count(entries),
+        )
+    return entries
+
+
+def _list_children(config: Config, api_key: str, folder_id: str) -> list[dict]:
+    """All children of one folder, like the backend's listing --
+    count-verified where Drime allows, recovered through created_at
+    windows when a folder outgrows the 2,500-entry paging wall, with
+    the descending union as final fallback. Anything still short of
+    the folder's expected total is logged here with exact numbers --
+    this console is where the operator will actually see it.
+    """
+    entries, hit_wall = _list_children_direction(config, api_key, folder_id, None)
+    expected = _fetch_folder_count(config, api_key, folder_id)
+
+    def _incomplete(ents: list[dict]) -> bool:
+        return hit_wall or (expected is not None and _unique_entry_count(ents) != expected)
+
+    if _incomplete(entries):
+        before = _unique_entry_count(entries)
+        try:
+            entries, status = _windowed_recovery(config, api_key, folder_id, entries, expected)
+        except Exception as exc:  # noqa: BLE001 -- recovery must never lose the plain result
+            logger.warning(
+                "library scan: created_at window recovery unavailable for folder %s (%s)",
+                folder_id, type(exc).__name__,
+            )
+            status = "abandoned"
+        if status == "complete":
+            logger.info(
+                "library scan: folder %s completed via created_at windows (+%d entries)",
+                folder_id, _unique_entry_count(entries) - before,
+            )
+        elif _incomplete(entries):
+            if status == "abandoned":
+                logger.warning(
+                    "library scan: created_at windows unusable for folder %s; "
+                    "falling back to the descending pass",
+                    folder_id,
+                )
+            entries = _descending_union(config, api_key, folder_id, entries)
+    if expected is not None and _unique_entry_count(entries) != expected:
+        logger.warning(
+            "library scan: folder %s listing incomplete: %d of %d entries listed; "
+            "subdivide the folder in Drime to list it fully",
+            folder_id, _unique_entry_count(entries), expected,
         )
     return entries
 
