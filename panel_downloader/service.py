@@ -58,7 +58,7 @@ CHUNK = 64 * 1024
 CLAIM_TIMEOUT = 10.0
 # Bump on every panel code change: /healthz reports it, which is the only way
 # to confirm from a browser that a manual upload actually landed.
-PANEL_CODE_VERSION = 5
+PANEL_CODE_VERSION = 6
 # Pauses before claim retries (total attempts = 1 + len(...)). The backend
 # sleeps on its free tier, so the first claim after a wake-up often fails
 # while it boots; the claim is idempotent, so repeating it is safe.
@@ -1054,6 +1054,25 @@ def _list_children(config: Config, api_key: str, folder_id: str) -> list[dict]:
     return entries
 
 
+def _entry_is_pdf(entry: dict, name: str) -> bool:
+    """Would the backend's normaliser call this entry a PDF?
+
+    Mirrors drime_service's resolution (mime fields, then filename
+    guess, then a .pdf extension) because the website shelves filter
+    on exactly that: entries resolving to anything else are counted
+    by the panel but never shelved.
+    """
+    mime = entry.get("mime") or entry.get("mimeType") or entry.get("mime_type")
+    if not mime and name:
+        mime = mimetypes.guess_type(name)[0]
+    if not mime:
+        ext = str(entry.get("extension") or "").lower().lstrip(".")
+        if not ext and "." in name:
+            ext = name.rsplit(".", 1)[-1].lower()
+        mime = "application/pdf" if ext == "pdf" else None
+    return mime == "application/pdf"
+
+
 def _scan_account(
     config: Config, api_key: str, root_id: str, backend_account_id: str
 ) -> list[dict]:
@@ -1079,6 +1098,8 @@ def _scan_account(
     no_name = 0
     root_level = 0
     duplicate_hash = 0
+    non_pdf = 0
+    folder_counts: dict[str, int] = {}
     seen_hashes: set[str] = set()
     visited: set[str] = set()
     folders_done = 0
@@ -1089,7 +1110,7 @@ def _scan_account(
     )
 
     def _process(path: tuple[str, ...], entries: list[dict]) -> list[tuple[str, tuple[str, ...]]]:
-        nonlocal no_hash, no_name, root_level, duplicate_hash, folders_done
+        nonlocal no_hash, no_name, root_level, duplicate_hash, non_pdf, folders_done
         subfolders: list[tuple[str, tuple[str, ...]]] = []
         for entry in entries:
             name = str(entry.get("name") or entry.get("file_name") or "").strip()
@@ -1112,6 +1133,10 @@ def _scan_account(
                 no_name += 1
             if not path:
                 root_level += 1
+            if not _entry_is_pdf(entry, name):
+                non_pdf += 1
+            top_folder = path[0] if path else "(root)"
+            folder_counts[top_folder] = folder_counts.get(top_folder, 0) + 1
             items.append({
                 "account_id": backend_account_id,
                 "path": list(path),
@@ -1153,10 +1178,18 @@ def _scan_account(
             raise
     logger.info(
         "library snapshot: account %s scan diagnostics: %d entries "
-        "(no-hash=%d no-name=%d root-level=%d duplicate-hash=%d) in %.1fs",
+        "(no-hash=%d no-name=%d root-level=%d duplicate-hash=%d non-pdf=%d) in %.1fs",
         backend_account_id, len(items), no_hash, no_name, root_level, duplicate_hash,
-        time.monotonic() - started,
+        non_pdf, time.monotonic() - started,
     )
+    # Per-top-folder counts partition the panel-vs-website gap folder by
+    # folder: the website shelves are exactly these folders, filtered to
+    # PDFs, so each line here should reconcile against a shelf count.
+    for folder_name in sorted(folder_counts):
+        logger.info(
+            "library scan: account %s folder %r: %d entries",
+            backend_account_id, folder_name, folder_counts[folder_name],
+        )
     return items
 
 
