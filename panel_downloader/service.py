@@ -39,6 +39,7 @@ import os
 import re
 import threading
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -57,7 +58,7 @@ CHUNK = 64 * 1024
 CLAIM_TIMEOUT = 10.0
 # Bump on every panel code change: /healthz reports it, which is the only way
 # to confirm from a browser that a manual upload actually landed.
-PANEL_CODE_VERSION = 4
+PANEL_CODE_VERSION = 5
 # Pauses before claim retries (total attempts = 1 + len(...)). The backend
 # sleeps on its free tier, so the first claim after a wake-up often fails
 # while it boots; the claim is idempotent, so repeating it is safe.
@@ -1005,9 +1006,23 @@ def _list_children(config: Config, api_key: str, folder_id: str) -> list[dict]:
     expected = _fetch_folder_count(config, api_key, folder_id)
 
     def _incomplete(ents: list[dict]) -> bool:
-        return hit_wall or (expected is not None and _unique_entry_count(ents) != expected)
+        # The count endpoint is the arbiter when it answers: a folder whose
+        # unique entries already equal the expected total is complete even
+        # if paging hit the wall on the way (exactly-2,500-entry folders hit
+        # the wall on the repeat page). Recovery — window rotations plus a
+        # descending pass — used to run anyway, doubling or tripling the
+        # requests for folders that needed none of it.
+        if expected is not None:
+            return _unique_entry_count(ents) != expected
+        return hit_wall
 
     if _incomplete(entries):
+        logger.info(
+            "library scan: folder %s listing incomplete (%d of %s entries); "
+            "recovering via created_at windows",
+            folder_id, _unique_entry_count(entries),
+            expected if expected is not None else "unknown",
+        )
         before = _unique_entry_count(entries)
         try:
             entries, status = _windowed_recovery(config, api_key, folder_id, entries, expected)
@@ -1044,10 +1059,16 @@ def _scan_account(
 ) -> list[dict]:
     """Every file under one account's root, recursively, as snapshot items:
     the raw entry fields the backend's normaliser needs, the folder path
-    from the root, and the backend's account id for the file."""
+    from the root, and the backend's account id for the file.
+
+    Folder listings run on a small thread pool: the walk is hundreds of
+    sequential Drime requests otherwise, and a scan that takes most of an
+    hour with nothing in the console looks exactly like a hang. Four
+    workers listings at once keeps the request rate modest while cutting
+    wall time roughly fourfold; classification and counting stay on the
+    main thread, so results (and the diagnostics) are identical.
+    """
     items: list[dict] = []
-    stack: list[tuple[str, tuple[str, ...]]] = [(root_id, ())]
-    visited: set[str] = set()
     # Shelf-exclusion diagnostics: the website drops entries with no
     # download hash or no name (its normaliser requires both), files
     # sitting directly in the root belong to no shelf, and duplicate
@@ -1059,17 +1080,23 @@ def _scan_account(
     root_level = 0
     duplicate_hash = 0
     seen_hashes: set[str] = set()
-    while stack:
-        folder_id, path = stack.pop()
-        if folder_id in visited:
-            continue
-        visited.add(folder_id)
-        for entry in _list_children(config, api_key, folder_id):
+    visited: set[str] = set()
+    folders_done = 0
+    started = time.monotonic()
+    logger.info(
+        "library scan: account %s scan started (root %s)",
+        backend_account_id, root_id,
+    )
+
+    def _process(path: tuple[str, ...], entries: list[dict]) -> list[tuple[str, tuple[str, ...]]]:
+        nonlocal no_hash, no_name, root_level, duplicate_hash, folders_done
+        subfolders: list[tuple[str, tuple[str, ...]]] = []
+        for entry in entries:
             name = str(entry.get("name") or entry.get("file_name") or "").strip()
             if _is_folder_entry(entry):
                 child_id = entry.get("id")
                 if name and child_id is not None:
-                    stack.append((str(child_id), (*path, name)))
+                    subfolders.append((str(child_id), (*path, name)))
                 continue
             if len(items) >= _LIBRARY_MAX_ENTRIES:
                 raise LibrarySnapshotError("library scan exceeded the entry cap")
@@ -1090,10 +1117,45 @@ def _scan_account(
                 "path": list(path),
                 "entry": {field: entry[field] for field in _SNAPSHOT_FIELDS if field in entry},
             })
+        folders_done += 1
+        if folders_done % 10 == 0:
+            logger.info(
+                "library scan: account %s progress: %d folders, %d files, %.0fs elapsed",
+                backend_account_id, folders_done, len(items),
+                time.monotonic() - started,
+            )
+        return subfolders
+
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="library-scan") as pool:
+        pending: dict = {}
+
+        def _submit(folder_id: str, path: tuple[str, ...]) -> None:
+            if folder_id in visited:
+                return
+            visited.add(folder_id)
+            future = pool.submit(_list_children, config, api_key, folder_id)
+            pending[future] = (folder_id, path)
+
+        try:
+            _submit(str(root_id), ())
+            while pending:
+                done, _not_done = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    _folder_id, path = pending.pop(future)
+                    # A failed listing fails the account scan, exactly as
+                    # the sequential walk did; in-flight listings are
+                    # cancelled rather than awaited.
+                    for child_id, child_path in _process(path, future.result()):
+                        _submit(child_id, child_path)
+        except BaseException:
+            for future in pending:
+                future.cancel()
+            raise
     logger.info(
         "library snapshot: account %s scan diagnostics: %d entries "
-        "(no-hash=%d no-name=%d root-level=%d duplicate-hash=%d)",
+        "(no-hash=%d no-name=%d root-level=%d duplicate-hash=%d) in %.1fs",
         backend_account_id, len(items), no_hash, no_name, root_level, duplicate_hash,
+        time.monotonic() - started,
     )
     return items
 
