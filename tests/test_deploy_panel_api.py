@@ -14,6 +14,7 @@ panel, including single-line ::error::/::warning:: diagnostics.
 import importlib.util
 import io
 import json
+import ssl
 import sys
 import urllib.error
 import urllib.parse
@@ -49,6 +50,9 @@ class FakeResponse:
 
     def read(self, *args):
         return self._body
+
+    def close(self):
+        pass
 
     def __enter__(self):
         return self
@@ -289,3 +293,31 @@ def test_missing_config_exits_2_without_network(monkeypatch, tmp_path, missing):
         lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not call network")),
     )
     assert module.main(env) == 2
+
+
+def test_signed_upload_tolerates_tls_eof_on_response_read(monkeypatch, tmp_path):
+    """Wings closes TLS without close_notify after accepting (live-observed
+    UNEXPECTED_EOF_WHILE_READING on every file): headers received means the
+    upload was accepted, and read-back verification is the arbiter."""
+
+    class EofResponse(FakeResponse):
+        def read(self, *args):
+            raise ssl.SSLError("UNEXPECTED_EOF_WHILE_READING")
+
+    def handler(request):
+        pre = _preamble(request)
+        if pre is not None:
+            return pre
+        path = _path(request)
+        if path.endswith("/files/upload") and request.get_method() == "GET":
+            return FakeResponse(SIGNED_URL_JSON)
+        if "wings.example.test" in request.full_url:
+            return EofResponse(b"")
+        if path.endswith("/files/contents"):
+            return FakeResponse(FILE_BYTES)
+        raise AssertionError(f"unexpected request: {request.get_method()} {request.full_url}")
+
+    module, calls = _setup(monkeypatch, tmp_path, handler)
+    assert module.main(dict(ENV)) == 0
+    # Accepted on the signed transport -- no fallback needed.
+    assert not any(_path(c).endswith("/files/write") for c in calls)
