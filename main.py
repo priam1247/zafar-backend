@@ -459,24 +459,29 @@ async def security_headers(request: Request, call_next):
 # enforcement did, so for a while "maintenance" was a banner students could
 # walk straight past with a direct API call. Enforced here, in the app, so
 # it covers every endpoint at once and cannot be forgotten in a new router.
+# The refusal contract (503 + X-Error-Code: maintenance_mode + Retry-After)
+# follows the frontend handover doc (zafar-frontend PR #90, §3).
 #
 # Exemptions, by design -- the frontend gate is a UX layer over the same
 # contract, not the boundary itself:
-# - health probes, the public /site-config the gate polls, and API docs;
-#   CORS preflights are handled by the method check in the middleware.
+# - health probes, the public /site-config the gate polls, API docs, and
+#   /admin/whoami: the gate's owner signal must answer for editor/viewer
+#   too (their handlers still enforce roles). CORS preflights are handled
+#   by the method check in the middleware.
 # - ALL of /auth/: sign-in, register, verify, refresh and password reset
 #   stay live while closed. Students sign in and land on the frontend's
 #   maintenance screen; an owner with an expired session can sign back in
-#   (TOTP included) and reopen the site. The library/data surface below
-#   stays blocked server-side regardless of session state.
-# - ALL of /admin/: handlers there enforce roles themselves (owner-only
-#   settings, audited), and the off-switch must stay reachable.
+#   (TOTP included) and reopen the site.
+# /admin is deliberately NOT exempt: only the owner bypasses (via
+# _is_owner below, DB role only), so editors and viewers are refused like
+# students — settings included. The owner keeps the off-switch here.
 # Everything else -- the library, downloads, requests, reports -- refuses
 # non-owners with a maintenance 503 while the flag is on. The flag itself
 # is cached in site_settings (5s TTL, busted in-request by settings PATCH).
-_MAINTENANCE_EXEMPT_PREFIXES = ("/admin", "/auth/")
+_MAINTENANCE_EXEMPT_PREFIXES = ("/auth/",)
 _MAINTENANCE_EXEMPT_PATHS = {
     "/health", "/health/db", "/site-config", "/docs", "/openapi.json", "/redoc",
+    "/admin/whoami",
 }
 
 
@@ -516,6 +521,14 @@ async def maintenance_mode(request: Request, call_next):
         # site is gone for good. The security headers are repeated here because
         # short-circuiting skips security_headers (this middleware wraps it);
         # CORS headers are added by CORSMiddleware outside this one.
+        # Recorded like any other 5xx, but labelled with the code so the
+        # operations view can tell a maintenance wave from an outage.
+        try:
+            with SessionLocal() as db:
+                db.add(ApiErrorEvent(route=f"{path} [maintenance_mode]"[:160], status=503))
+                db.commit()
+        except Exception:  # noqa: BLE001 - recording must never mask the refusal
+            logging.getLogger(__name__).exception("Could not record maintenance refusal")
         return JSONResponse(
             status_code=503,
             content={
@@ -524,7 +537,7 @@ async def maintenance_mode(request: Request, call_next):
             },
             headers={
                 "Retry-After": "300",
-                "X-Error-Code": "maintenance",
+                "X-Error-Code": "maintenance_mode",
                 "Cache-Control": "no-store",
                 "X-Content-Type-Options": "nosniff",
                 "X-Frame-Options": "DENY",
@@ -563,10 +576,9 @@ async def http_error_handler(request: Request, exc: HTTPException):
     if exc.status_code == 429:
         headers.setdefault("Retry-After", "60")
     content: dict = {"detail": exc.detail}
-    if code == "maintenance":
+    if code == "maintenance_mode":
         # Same body shape the maintenance middleware sends, so clients see
-        # one closure contract whether the refusal came from the middleware
-        # or from a handler (login/Google sign-in, which exempt owners).
+        # one closure contract wherever a refusal is raised.
         content["maintenance"] = True
     return JSONResponse(status_code=exc.status_code, content=content, headers=headers)
 
