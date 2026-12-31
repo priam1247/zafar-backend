@@ -838,6 +838,66 @@ def test_library_snapshot_count_mismatch_warns_with_numbers(tmp_path, monkeypatc
     assert "4000 of 4500" in caplog.text
 
 
+def test_library_scan_diagnostics_count_shelf_exclusions(tmp_path, monkeypatch, caplog):
+    """The scan log partitions entries the website shelves drop --
+    no download hash, no name, root-level (no section), duplicate
+    hashes -- so a panel-vs-website count gap is explainable from
+    the console in numbers instead of guessed at."""
+    import json
+    import urllib.parse
+
+    monkeypatch.setattr("panel_downloader.service._snapshot_ram", None)
+    monkeypatch.setattr("panel_downloader.service._snapshot_building", False)
+
+    troy = {
+        "1476647325": [
+            {"id": "9", "name": "Loose Root.pdf", "hash": "root-hash", "file_size": 1},
+            {"id": "2", "name": "Past Papers", "type": "folder"},
+        ],
+        "2": [
+            {"id": "20", "name": "Paper.pdf", "hash": "dup-hash", "file_size": 1},
+            {"id": "21", "name": "Paper Copy.pdf", "hash": "dup-hash", "file_size": 1},
+            {"id": "22", "name": "Hashless.pdf", "file_size": 1},
+            {"id": "23", "hash": "nameless-hash", "file_size": 1},
+        ],
+    }
+
+    class FakeResponse:
+        status = 200
+        headers = {"Content-Type": "application/json"}
+
+        def __init__(self, payload):
+            self._payload = payload
+
+        def read(self, *a):
+            return self._payload
+
+        def close(self):
+            pass
+
+    def fake_urlopen(request, timeout=None):
+        parsed = urllib.parse.urlparse(request.full_url)
+        params = urllib.parse.parse_qs(parsed.query)
+        if parsed.path.endswith("/count"):
+            folder = parsed.path.rstrip("/").split("/")[-2]
+            n = 0 if request.get_header("Authorization") == "Bearer drime-key" else len(troy.get(folder, []))
+            return FakeResponse(json.dumps({"count": n}).encode())
+        if request.get_header("Authorization") == "Bearer drime-key":
+            return FakeResponse(b'{"data": []}')
+        folder = params["folderId"][0]
+        return FakeResponse(json.dumps({"data": troy.get(folder, [])}).encode())
+
+    monkeypatch.setattr("panel_downloader.service.open_upstream", fake_urlopen)
+    cfg = config(drime2_api_key="key-two", cache_dir=str(tmp_path))
+    with caplog.at_level(logging.INFO, logger="panel_downloader"):
+        get_library_snapshot(cfg, force=True)
+
+    assert (
+        "account drime scan diagnostics: 5 entries "
+        "(no-hash=1 no-name=1 root-level=1 duplicate-hash=1)"
+    ) in caplog.text
+
+
 def test_the_request_looks_like_the_one_that_already_works(monkeypatch):
     """The uploader that works against Drime sends a browser User-Agent and a
     workspaceId. Python's default agent is the difference, and this is what
