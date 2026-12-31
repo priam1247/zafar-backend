@@ -735,6 +735,109 @@ def test_library_snapshot_paging_wall_recovers_via_descending_pass(tmp_path, mon
     assert seen_desc  # the descending pass actually ran
 
 
+def _panel_vault_urlopen(total, *, count_override=None):
+    """Fake Drime for panel scans: BOOKS empty; the troy root holds one
+    folder (id 2) with `total` entries carrying distinct created_at
+    timestamps, behind the paging wall and served with created_at
+    filters, name-descending order and the count endpoint -- the
+    surface the WhatsApp bot's production vault walk uses."""
+    import base64
+    import json
+    import urllib.parse
+    from datetime import datetime, timedelta, timezone
+
+    base = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    entries = [{
+        "id": str(i), "name": f"f{i:05d}.pdf", "hash": f"h{i}",
+        "file_size": 1, "mime": "application/pdf", "parent_id": 2,
+        "created_at": (base + timedelta(seconds=i)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    } for i in range(total)]
+    calls: list[dict] = []
+
+    class FakeResponse:
+        status = 200
+        headers = {"Content-Type": "application/json"}
+
+        def __init__(self, payload):
+            self._payload = payload
+
+        def read(self, *a):
+            return self._payload
+
+        def close(self):
+            pass
+
+    def fake_urlopen(request, timeout=None):
+        parsed = urllib.parse.urlparse(request.full_url)
+        params = urllib.parse.parse_qs(parsed.query)
+        calls.append(dict(params))
+        if parsed.path.endswith("/count"):
+            folder = parsed.path.rstrip("/").split("/")[-2]
+            counts = {"1476647325": 1, "1016158780": 0, "2": count_override or total}
+            return FakeResponse(json.dumps({"count": counts.get(folder, 0)}).encode())
+        if request.get_header("Authorization") == "Bearer drime-key":
+            return FakeResponse(b'{"data": []}')
+        folder = params["folderId"][0]
+        if folder == "1476647325":
+            payload = {"data": [{"id": "2", "name": "Big", "type": "folder",
+                                 "parent_id": 1476647325}]}
+            return FakeResponse(json.dumps(payload).encode())
+        lst = list(entries)
+        order_by = params.get("orderBy", [None])[0]
+        if order_by == "created_at":
+            lst.sort(key=lambda e: e["created_at"])
+        elif order_by == "name" and params.get("orderDir") == ["desc"]:
+            lst.sort(key=lambda e: e["name"], reverse=True)
+        if "filters" in params:
+            raw = urllib.parse.unquote(params["filters"][0])
+            lower = json.loads(base64.b64decode(raw))[0]["value"]
+            lst = [e for e in lst if e["created_at"] >= lower]
+        page = int(params["page"][0])
+        window = lst[:2500]
+        chunk = window[(page - 1) * 100:page * 100] or window[:100]
+        last_page = page + 1 if len(lst) > 2500 else -(-len(window) // 100)
+        payload = {"data": chunk, "meta": {"current_page": page, "last_page": last_page}}
+        return FakeResponse(json.dumps(payload).encode())
+
+    return fake_urlopen, calls
+
+
+def test_library_snapshot_recovers_wall_folder_via_windows(tmp_path, monkeypatch):
+    """3,000 files in one folder (past Drime's 2,500 paging wall):
+    ascending stalls at the wall, created_at windows recover the
+    rest -- the technique the WhatsApp bot runs in production --
+    and timestamps are kept in the snapshot entries."""
+    monkeypatch.setattr("panel_downloader.service._snapshot_ram", None)
+    monkeypatch.setattr("panel_downloader.service._snapshot_building", False)
+    fake_urlopen, calls = _panel_vault_urlopen(3000)
+    monkeypatch.setattr("panel_downloader.service.open_upstream", fake_urlopen)
+    cfg = config(drime2_api_key="key-two", cache_dir=str(tmp_path))
+    snapshot = get_library_snapshot(cfg, force=True)
+
+    hashes = [i["entry"]["hash"] for i in snapshot["entries"]]
+    assert snapshot["accounts_failed"] == []
+    assert len(hashes) == 3000
+    assert set(hashes) == {f"h{i}" for i in range(3000)}
+    assert all("created_at" in i["entry"] for i in snapshot["entries"])
+    assert any("filters" in c for c in calls)
+    assert not any(c.get("orderDir") == ["desc"] for c in calls)
+
+
+def test_library_snapshot_count_mismatch_warns_with_numbers(tmp_path, monkeypatch, caplog):
+    """Count endpoint says 4,500 but listing can only ever produce
+    4,000: windows drain, descending adds nothing, and the panel
+    console gets the exact shortfall instead of a silent pass."""
+    monkeypatch.setattr("panel_downloader.service._snapshot_ram", None)
+    monkeypatch.setattr("panel_downloader.service._snapshot_building", False)
+    fake_urlopen, _calls = _panel_vault_urlopen(4000, count_override=4500)
+    monkeypatch.setattr("panel_downloader.service.open_upstream", fake_urlopen)
+    cfg = config(drime2_api_key="key-two", cache_dir=str(tmp_path))
+    snapshot = get_library_snapshot(cfg, force=True)
+
+    assert len(snapshot["entries"]) == 4000
+    assert "4000 of 4500" in caplog.text
+
+
 def test_the_request_looks_like_the_one_that_already_works(monkeypatch):
     """The uploader that works against Drime sends a browser User-Agent and a
     workspaceId. Python's default agent is the difference, and this is what
