@@ -42,7 +42,7 @@ from schemas import (
     UserRegister,
     VerifyCode,
 )
-from site_settings import effective_limits, maintenance_closed
+from site_settings import effective_limits
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 logger = logging.getLogger(__name__)
@@ -50,32 +50,10 @@ logger = logging.getLogger(__name__)
 CODE_TTL_MINUTES = 10
 
 
-def _refuse_while_maintenance_closed(db: Session, user: User | None) -> None:
-    """503 for non-owners while maintenance is on; owners pass through.
-
-    The maintenance middleware in main.py exempts /auth/login and
-    /auth/google for exactly this reason: an owner whose session token has
-    expired must be able to sign in (with TOTP, as usual) to reach the
-    admin panel and turn maintenance off. Blocking login too left exactly
-    one way back in — editing the flag directly in the database.
-
-    Callers place this *after* credential verification (password login:
-    after the suspended/verified checks; Google: after the token and
-    mailbox checks, before any account side effects), so a wrong password
-    still answers the ordinary 401 and a correct student password during
-    closure answers the same maintenance 503 the middleware sends
-    everywhere else. `user=None` is a first-ever Google sign-in: not an
-    owner, so no account is created while closed.
-    """
-    if user is not None and user.role == "owner":
-        return
-    if maintenance_closed(db):
-        raise APIError(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="The library is temporarily closed for maintenance. Please try again shortly.",
-            code="maintenance",
-            headers={"Retry-After": "300"},
-        )
+# Maintenance closure does not apply to /auth (see the exemptions in
+# main.py): students sign in and land on the frontend's maintenance
+# screen, and an owner with an expired session can always sign back
+# in to reopen the site. The library/data surface stays blocked.
 
 
 def _verify_owner_totp(user: User, code: str, db: Session) -> bool:
@@ -472,7 +450,6 @@ def login(
             detail="Email not verified. Check your Gmail for the code.",
             code="email_not_verified",
         )
-    _refuse_while_maintenance_closed(db, user)
     mfa_verified = _verify_owner_totp(user, totp_code, db)
     return Token(access_token=create_access_token(user, mfa_verified=mfa_verified))
 
@@ -542,7 +519,6 @@ def login_with_google(
     user = db.query(User).filter(User.email == email).first()
     # Before any account creation or promotion: while closed, only an
     # existing owner account may sign in this way (see password login).
-    _refuse_while_maintenance_closed(db, user)
     if user is None:
         display_name = claims.get("name")
         if not isinstance(display_name, str) or not display_name.strip():

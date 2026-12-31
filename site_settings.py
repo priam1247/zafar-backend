@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import json
+import logging
+import threading
+import time
 
 from sqlalchemy.orm import Session
 
@@ -20,15 +23,47 @@ def get_admin_settings(db: Session) -> AdminSiteSettings | None:
     return db.query(AdminSiteSettings).filter(AdminSiteSettings.id == 1).first()
 
 
-def maintenance_closed(db: Session) -> bool:
-    """Direct (uncached) read of the maintenance flag on an open session.
+# --- maintenance flag cache ---------------------------------------------------
+# The middleware in main.py runs on every request, so the flag is cached
+# for a few seconds here; the admin PATCH that flips it busts the cache in
+# the same request (see routers/admin.py), and the short TTL bounds any
+# other staleness. A database failure reads as "not closed": a dead DB has
+# its own 503s and must never be mistaken for a maintenance closure.
+_MAINTENANCE_TTL_SECONDS = 5
+_maintenance_state: dict[str, float | bool] = {"checked_at": 0.0, "closed": False}
+_maintenance_lock = threading.Lock()
 
-    The middleware in main.py caches this for 5s because it runs on every
-    request; the auth handlers call this on their own session after other
-    queries have already succeeded, so an exact read is right there.
-    """
-    row = get_admin_settings(db)
-    return bool(row.maintenance) if row is not None else False
+
+def maintenance_closed_cached() -> bool:
+    now = time.monotonic()
+    if now - float(_maintenance_state["checked_at"]) < _MAINTENANCE_TTL_SECONDS:
+        return bool(_maintenance_state["closed"])
+    with _maintenance_lock:
+        now = time.monotonic()
+        if now - float(_maintenance_state["checked_at"]) < _MAINTENANCE_TTL_SECONDS:
+            return bool(_maintenance_state["closed"])
+        closed = False
+        try:
+            from database import SessionLocal
+
+            with SessionLocal() as db:
+                row = get_admin_settings(db)
+                closed = bool(row.maintenance) if row is not None else False
+        except Exception:  # noqa: BLE001 - a DB problem must not close the site
+            logging.getLogger(__name__).warning(
+                "Could not read the maintenance flag; serving normally", exc_info=True
+            )
+            closed = False
+        _maintenance_state["closed"] = closed
+        _maintenance_state["checked_at"] = now
+        return closed
+
+
+def bust_maintenance_cache() -> None:
+    """Force the next maintenance check to re-read the flag (settings PATCH
+    calls this in the same request that commits the flip)."""
+    with _maintenance_lock:
+        _maintenance_state["checked_at"] = 0.0
 
 
 def effective_limits(db: Session) -> dict[str, int]:

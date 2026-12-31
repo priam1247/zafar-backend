@@ -36,7 +36,7 @@ from models import (
 )
 from routers.auth import _hash_code, _new_code
 from routers.drive import SECTIONS, _list_section_files, _resolve_thumbnail_file, library_index
-from site_settings import LIMIT_KEYS, effective_limits, get_admin_settings
+from site_settings import LIMIT_KEYS, bust_maintenance_cache, effective_limits, get_admin_settings
 from thumbnails import ThumbnailError, get_thumbnail
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -713,6 +713,9 @@ def update_settings(
         )
         if not changed:
             raise APIError(503, "Could not persist site settings", "admin_settings_unavailable")
+        if "maintenance" in changes:
+            # The flag must flip in this request, not up to a cache TTL later.
+            bust_maintenance_cache()
         return read_settings(actor, db)
     if row is None:
         row = AdminSiteSettings(id=1)
@@ -731,6 +734,9 @@ def update_settings(
     row.updated_by = actor.id
     _audit(db, actor, "settings.update", "site", {"fields": sorted(changes)})
     db.commit()
+    if "maintenance" in changes:
+        # The flag must flip in this request, not up to a cache TTL later.
+        bust_maintenance_cache()
     # Return the state the running quota code now reads from persistent DB.
     return read_settings(actor, db)
 
