@@ -116,10 +116,11 @@ file that opens.
 
 ## Auto-deploy from GitHub
 
-Pushes to `main` under `panel_downloader/` deploy to this panel over SFTP
-(and restart it, when configured). One-time setup is in
-`docs/PANEL_GITHUB_DEPLOY.md` — the server `.env` is excluded from deploys
-and is never overwritten.
+Pushes to `main` under `panel_downloader/` deploy to this panel through
+the panel API (`scripts/deploy_panel_api.py`): files are uploaded over
+HTTPS, read back and byte-verified, then the server is restarted via the
+panel API. One-time setup is in `docs/PANEL_GITHUB_DEPLOY.md` — the server
+`.env` is excluded from deploys and is never overwritten.
 
 ## Turning it on for the website
 
