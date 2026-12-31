@@ -32,6 +32,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import logging
 import mimetypes
 import os
@@ -45,11 +46,16 @@ from dataclasses import dataclass
 logger = logging.getLogger("panel_downloader")
 
 DEFAULT_DRIME_API = "https://app.drime.cloud/api/v1"
+# Drime root folders per account, for the startup listing check only.
+# Panel numbering is the reverse of the backend's: account 1 below is
+# BOOKS, account 2 is troy website. Defaults match the backend's roots.
+DEFAULT_BOOKS_ROOT_ID = "1016158780"
+DEFAULT_TROY_ROOT_ID = "1476647325"
 CHUNK = 64 * 1024
 CLAIM_TIMEOUT = 10.0
 # Bump on every panel code change: /healthz reports it, which is the only way
 # to confirm from a browser that a manual upload actually landed.
-PANEL_CODE_VERSION = 2
+PANEL_CODE_VERSION = 3
 # Pauses before claim retries (total attempts = 1 + len(...)). The backend
 # sleeps on its free tier, so the first claim after a wake-up often fails
 # while it boots; the claim is idempotent, so repeating it is safe.
@@ -93,6 +99,11 @@ class Config:
     drime_workspace_id: str = "0"
     cache_dir: str = ""
     cache_max_bytes: int = DEFAULT_CACHE_MAX_BYTES
+    # Root folder per account for the startup listing check (see
+    # account_slots). Defaults are the two accounts' roots as configured
+    # on the backend.
+    drime_books_root_id: str = DEFAULT_BOOKS_ROOT_ID
+    drime_troy_root_id: str = DEFAULT_TROY_ROOT_ID
 
     @property
     def ready(self) -> bool:
@@ -101,6 +112,19 @@ class Config:
     def drime_api_keys(self) -> list[str]:
         """Every configured Drime account key, primary first, de-duplicated."""
         return [k for k in dict.fromkeys([self.drime_api_key, self.drime2_api_key]) if k]
+
+    def account_slots(self) -> tuple[tuple[int, str, str, str], ...]:
+        """(number, label, api_key, root_id) per Drime account, panel numbering.
+
+        1 is DRIME_API_KEY ("secondary school BOOKS"), 2 is DRIME2_API_KEY
+        ("troy website") -- the reverse of the backend's numbering, which
+        is why every log line names the account instead of trusting the
+        reader to know. Root ids feed the startup listing check.
+        """
+        return (
+            (1, "secondary school BOOKS", self.drime_api_key, self.drime_books_root_id),
+            (2, "troy website", self.drime2_api_key, self.drime_troy_root_id),
+        )
 
 
 def load_env_file(path: str) -> dict[str, str]:
@@ -166,6 +190,8 @@ def config_from(env: dict[str, str] | None = None, env_file: str | None = None) 
         drime_api_base=get("DRIME_API_BASE", DEFAULT_DRIME_API).rstrip("/"),
         allowed_origins=get("ALLOWED_ORIGINS"),
         drime_workspace_id=get("DRIME_WORKSPACE_ID", "0") or "0",
+        drime_books_root_id=get("DRIME_BOOKS_ROOT_ID", DEFAULT_BOOKS_ROOT_ID),
+        drime_troy_root_id=get("DRIME_TROY_ROOT_ID", DEFAULT_TROY_ROOT_ID),
         cache_dir=get("PANEL_CACHE_DIR")
         or os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache"),
         cache_max_bytes=max(
@@ -519,13 +545,9 @@ def open_drime(config: Config, file_id: str, range_header: str | None) -> Upstre
     # number survives filtering, so "account 2" always means the second
     # configured slot even when the first key is empty. Identical keys
     # pasted into both slots are tried once, as before.
-    slots = (
-        (1, "secondary school BOOKS", config.drime_api_key),
-        (2, "troy website", config.drime2_api_key),
-    )
     attempts: list[tuple[int, str, str]] = []
     seen_keys: set[str] = set()
-    for number, label, api_key in slots:
+    for number, label, api_key, _root_id in config.account_slots():
         if api_key and api_key not in seen_keys:
             seen_keys.add(api_key)
             attempts.append((number, label, api_key))
@@ -545,6 +567,112 @@ def open_drime(config: Config, file_id: str, range_header: str | None) -> Upstre
         logger.info("serving %s via Drime account %d (%s)", file_id, number, label)
         return upstream
     raise UpstreamError("Drime is not configured on this host", 503)  # unreachable
+
+
+STARTUP_CHECK_TIMEOUT = 8  # seconds; boot must stay well under gunicorn's worker timeout
+_FOLDER_MIME = "application/vnd.google-apps.folder"  # mirrors the backend's listing test
+
+
+def _is_folder_entry(entry: dict) -> bool:
+    """Same folder test the backend listing uses, so the startup check
+    counts the same folders the library maps sections from."""
+    return (
+        entry.get("is_folder") is True
+        or entry.get("isFolder") is True
+        or str(entry.get("type", entry.get("file_type", ""))).casefold() in {"folder", "directory"}
+        or (entry.get("mime") or entry.get("mimeType") or entry.get("mime_type")) == _FOLDER_MIME
+    )
+
+
+def _listing_entries(payload: object) -> list[dict]:
+    """The entry list inside a Drime listing payload, tolerating the
+    shapes the backend's listing accepts (bare list, or entries under
+    data/entries/files, possibly nested). Anything else is a failure
+    the caller reports -- a health check must not guess."""
+    data = payload
+    for _ in range(3):
+        if isinstance(data, list):
+            return [row for row in data if isinstance(row, dict)]
+        if not isinstance(data, dict):
+            break
+        data = data.get("data", data.get("entries", data.get("files", [])))
+    raise ValueError("Drime API response did not contain a file list")
+
+
+def _probe_drime_root(config: Config, api_key: str, root_id: str) -> list[str]:
+    """Folder names at one Drime account's root, through the same listing
+    endpoint the backend walks. Raises on any transport, HTTP or parse
+    failure; the caller turns that into one log line."""
+    query = urllib.parse.urlencode({
+        "folderId": root_id,
+        "workspaceId": config.drime_workspace_id,
+        "perPage": 100,
+        "page": 1,
+    })
+    request = urllib.request.Request(
+        f"{config.drime_api_base}/drive/file-entries?{query}",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Accept": "application/json",
+            "User-Agent": BROWSER_UA,
+        },
+    )
+    raw = open_upstream(request, STARTUP_CHECK_TIMEOUT)
+    try:
+        body = raw.read() or b""
+    finally:
+        raw.close()
+    payload = json.loads(body.decode("utf-8", "replace"))
+    return sorted({
+        name
+        for entry in _listing_entries(payload)
+        if _is_folder_entry(entry)
+        for name in [str(entry.get("name") or "").strip()]
+        if name
+    })
+
+
+def check_drime_accounts(config: Config) -> None:
+    """Log, per Drime account, whether its root lists -- at startup only.
+
+    The backend reports the same fact in its boot log, but on hosts
+    whose service logs the operator cannot see (Koyeb's free tier) that
+    report might as well not exist. This console is always visible, so
+    the panel checks both accounts itself on every (re)start: key
+    configured or not, root reachable or not, and the folder names it
+    found. Never raises and never logs a key: a failed check is one
+    WARNING line, not a boot failure.
+    """
+    for number, label, api_key, root_id in config.account_slots():
+        prefix = f"Drime check: account {number} ({label})"
+        if not api_key:
+            logger.warning(
+                "%s NOT CONFIGURED (no API key); files from this account cannot be served",
+                prefix,
+            )
+            continue
+        try:
+            folders = _probe_drime_root(config, api_key, root_id)
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = _summarise_detail((exc.read() or b"").decode("utf-8", "replace"))
+            except Exception:  # noqa: BLE001 - reporting must not mask the failure
+                detail = ""
+            finally:
+                exc.close()
+            logger.warning("%s FAILED -- HTTP %s %s", prefix, exc.code, detail or "(no body)")
+            continue
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            logger.warning(
+                "%s FAILED -- %s",
+                prefix, _summarise_detail(str(exc)) or type(exc).__name__,
+            )
+            continue
+        names = ", ".join(folders[:12]) or "(none)"
+        if len(folders) > 12:
+            names += ", ..."
+        logger.info("%s OK -- root %s lists %d folders: %s", prefix, root_id, len(folders), names)
 
 
 def _open_drime_with_key(config: Config, api_key: str, file_id: str,

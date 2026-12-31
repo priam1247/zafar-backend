@@ -27,6 +27,7 @@ from panel_downloader import run as runner
 from panel_downloader.service import (
     Config,
     Upstream,
+    check_drime_accounts,
     content_disposition,
     cors_headers,
     expected_signature,
@@ -495,6 +496,65 @@ def test_non_retryable_answers_still_warn_once_cleanly(monkeypatch, caplog):
             open_drime(config(drime2_api_key="key-two"), "f1", None)
     assert "Drime answered 429 for f1: slow down please" in caplog.text
     assert all("\n" not in r.getMessage() for r in caplog.records)
+
+
+def test_startup_drime_check_logs_both_accounts_listing(monkeypatch, caplog):
+    """At boot the panel reports each account's root listing in its own
+    console (some hosts hide the backend's boot log): account number,
+    name and folders found -- never an API key."""
+    import json
+    import logging
+
+    class FakeResponse:
+        headers = {"Content-Type": "application/json"}
+
+        def __init__(self, payload):
+            self._payload = payload
+
+        def read(self, *a):
+            return self._payload
+
+        def close(self):
+            pass
+
+    def fake_urlopen(request, timeout=None):
+        auth = request.get_header("Authorization")
+        if auth == "Bearer drime-key":
+            folders = ["Mock", "MANEB", "Books"]
+        else:
+            assert auth == "Bearer key-two"
+            folders = ["Past Papers", "Books", "Notes"]
+        entries = [{"id": str(i), "name": n, "type": "folder"} for i, n in enumerate(folders)]
+        return FakeResponse(json.dumps({"data": entries}).encode())
+
+    monkeypatch.setattr("panel_downloader.service.open_upstream", fake_urlopen)
+    with caplog.at_level(logging.INFO, logger="panel_downloader"):
+        check_drime_accounts(config(drime2_api_key="key-two"))
+    assert "Drime check: account 1 (secondary school BOOKS) OK" in caplog.text
+    assert "lists 3 folders: Books, MANEB, Mock" in caplog.text
+    assert "Drime check: account 2 (troy website) OK" in caplog.text
+    assert "lists 3 folders: Books, Notes, Past Papers" in caplog.text
+    assert "key-two" not in caplog.text and "drime-key" not in caplog.text
+
+
+def test_startup_drime_check_names_missing_key_and_failed_root(monkeypatch, caplog):
+    """A slot with no key and a slot whose root refuses both surface as
+    single WARNING lines, and the check returns normally either way."""
+    import io
+    import logging
+
+    html = b"<html><head><title>Forbidden</title></head><body>x</body></html>"
+
+    def fake_urlopen(request, timeout=None):
+        raise urllib.error.HTTPError(
+            request.full_url, 403, "Forbidden", {}, io.BytesIO(html))
+
+    monkeypatch.setattr("panel_downloader.service.open_upstream", fake_urlopen)
+    with caplog.at_level(logging.DEBUG, logger="panel_downloader"):
+        check_drime_accounts(config())  # no second key in this config
+    assert "account 2 (troy website) NOT CONFIGURED" in caplog.text
+    assert "account 1 (secondary school BOOKS) FAILED -- HTTP 403 Forbidden" in caplog.text
+    assert "<html" not in caplog.text
 
 
 def test_the_request_looks_like_the_one_that_already_works(monkeypatch):

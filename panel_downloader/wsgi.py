@@ -31,6 +31,7 @@ try:
     from panel_downloader.service import (  # noqa: E402
         PANEL_CODE_VERSION,
         _cache_stats,
+        check_drime_accounts,
         config_from,
         cors_headers,
         handle_download,
@@ -40,6 +41,7 @@ except ModuleNotFoundError:
     from service import (  # noqa: E402
         PANEL_CODE_VERSION,
         _cache_stats,
+        check_drime_accounts,
         config_from,
         cors_headers,
         handle_download,
@@ -51,6 +53,17 @@ logger = logging.getLogger("panel_downloader")
 
 def _config():
     return config_from()
+
+
+# Report both Drime accounts in this console at boot. The backend's own
+# boot log is invisible on hosts that hide service logs (Koyeb free
+# tier), and a missing key otherwise fails silently -- the account's
+# files simply start failing one by one. The check only logs; it must
+# never block or break boot, so any surprise is one WARNING line.
+try:
+    check_drime_accounts(_config())
+except Exception as exc:  # noqa: BLE001 - reporting must never block boot
+    logger.warning("Drime startup check failed: %s", type(exc).__name__)
 
 
 def application(environ, start_response):
