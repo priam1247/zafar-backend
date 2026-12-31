@@ -26,14 +26,17 @@ Transports, tried in order for each file:
   2. Raw write -- POST files/write with the body as the file content.
   3. Legacy multipart POST straight to files/upload (older panels).
 
-Every file is read back with GET files/contents and compared byte-for-byte;
-a mismatch fails the deploy instead of leaving a half-written server.
+Every transport is verified per file by reading it back with GET
+files/contents and comparing byte-for-byte; a mismatch falls through to
+the next transport, and if none lands the deploy fails instead of
+leaving a half-written server.
 Per-transport failures are printed as single-line ::warning:: annotations
 and the final ::error:: names every attempt, so a panel mismatch is
 diagnosable from the Actions log/annotations alone.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import posixpath
@@ -159,6 +162,12 @@ def _multipart(filename: str, data: bytes, fields: dict[str, str]) -> tuple[byte
     return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
 
 
+def _is_tls_eof(exc: BaseException) -> bool:
+    """True when a connection error is just the peer's abrupt TLS close."""
+    reason = getattr(exc, "reason", exc)
+    return isinstance(reason, (ssl.SSLEOFError, http.client.RemoteDisconnected))
+
+
 def _upload_signed(env, remote: str, data: bytes) -> None:
     """GET files/upload for a one-time Wings URL, then POST the file there."""
     directory = posixpath.dirname(remote) or "/"
@@ -180,20 +189,26 @@ def _upload_signed(env, remote: str, data: bytes) -> None:
         "Content-Type": content_type,
         "User-Agent": _USER_AGENT,
     })
-    response = urllib.request.urlopen(request, timeout=TIMEOUT)
     try:
-        response.read()
-    except ssl.SSLError:
+        response = urllib.request.urlopen(request, timeout=TIMEOUT)
+        try:
+            response.read()
+        except ssl.SSLError:
+            pass  # EOF on response read: see _is_tls_eof below
+        finally:
+            response.close()
+    except (urllib.error.URLError, ssl.SSLError, http.client.RemoteDisconnected) as exc:
         # Observed live against Wings: it accepts the upload, responds, then
         # closes the TLS session without close_notify, and Python raises
-        # UNEXPECTED_EOF_WHILE_READING while reading the (already-sent)
-        # response. Headers were received, so Wings accepted the file; the
-        # caller's byte-for-byte read-back comparison is the arbiter, not
-        # this response's teardown. Errors during the request itself still
-        # propagate above.
-        pass
-    finally:
-        response.close()
+        # UNEXPECTED_EOF_WHILE_READING -- during header read inside urlopen
+        # just as often as during body read, wrapped in URLError. The bytes
+        # were already sent and Wings only speaks after storing the file, so
+        # EOF here means "maybe accepted": swallow it and let the caller's
+        # byte-for-byte read-back verification decide. A genuine connection
+        # failure also lands here, but then read-back mismatches and the
+        # next transport is tried -- nothing is silently believed.
+        if not _is_tls_eof(exc):
+            raise
 
 
 def _write_raw(env, remote: str, data: bytes) -> None:
@@ -213,10 +228,12 @@ def _upload_legacy(env, remote: str, data: bytes) -> None:
 def _write_file(env, remote: str, data: bytes) -> str:
     """Write one file, negotiating transports. Returns the one that worked.
 
-    Raises RuntimeError listing every transport's failure when none did --
-    the per-transport detail is what makes a panel-version mismatch
-    diagnosable from the Actions log alone.
+    Each transport is verified by reading the file back and comparing
+    bytes before it counts as success -- a transport that reports success
+    but didn't land (or a TLS-EOF-tolerated "maybe") falls through to the
+    next one. Raises RuntimeError listing every attempt when none lands.
     """
+    query = urllib.parse.urlencode({"file": remote})
     attempts: list[str] = []
     transports = [
         ("signed upload", _upload_signed),
@@ -226,15 +243,33 @@ def _write_file(env, remote: str, data: bytes) -> str:
     for label, transport in transports:
         try:
             transport(env, remote, data)
-            return label
         except urllib.error.HTTPError as exc:
             detail = f"HTTP {exc.code} {_http_detail(exc)}".rstrip()
             print(f"::warning::{remote}: {label} failed: {detail}")
             attempts.append(f"{label}: {detail}")
+            continue
         except (OSError, ValueError, KeyError, TypeError) as exc:
             detail = f"{type(exc).__name__}: {exc}"
             print(f"::warning::{remote}: {label} failed: {detail}")
             attempts.append(f"{label}: {detail}")
+            continue
+        try:
+            landed = _call(env, "GET", _server_files_path(env, f"contents?{query}"))
+        except urllib.error.HTTPError as exc:
+            detail = f"read-back HTTP {exc.code} {_http_detail(exc)}".rstrip()
+            print(f"::warning::{remote}: {label} {detail}")
+            attempts.append(f"{label}: {detail}")
+            continue
+        except OSError as exc:
+            detail = f"read-back failed: {type(exc).__name__}: {exc}"
+            print(f"::warning::{remote}: {label} {detail}")
+            attempts.append(f"{label}: {detail}")
+            continue
+        if landed == data:
+            return label
+        detail = "read-back mismatch (server copy differs from the repo copy)"
+        print(f"::warning::{remote}: {label}: {detail}")
+        attempts.append(f"{label}: {detail}")
     raise RuntimeError("; ".join(attempts))
 
 
@@ -276,19 +311,12 @@ def main(env: dict | None = None) -> int:
 
     for local, rel in files:
         remote = posixpath.join(base, rel.replace(os.sep, "/"))
-        query = urllib.parse.urlencode({"file": remote})
         with open(local, "rb") as handle:
             data = handle.read()
         print(f"  uploading {rel} ({len(data)} bytes) -> {remote}")
         try:
             transport = _write_file(env, remote, data)
-            if _call(env, "GET", _server_files_path(env, f"contents?{query}")) != data:
-                print(f"::error::{rel}: server copy differs from the repo copy")
-                return 2
-        except urllib.error.HTTPError as exc:
-            print(f"::error::{rel}: HTTP {exc.code} {_http_detail(exc)}")
-            return 2
-        except (OSError, RuntimeError) as exc:
+        except RuntimeError as exc:
             print(f"::error::{rel}: {exc}")
             return 2
         print(f"  {rel} written via {transport} and verified")

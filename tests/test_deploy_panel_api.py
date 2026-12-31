@@ -186,6 +186,9 @@ def test_all_transports_failing_reports_each_attempt_on_one_line(monkeypatch, tm
 
 
 def test_read_back_mismatch_fails_the_deploy(monkeypatch, tmp_path, capsys):
+    """Every transport "succeeds" but the server copy never matches: the
+    deploy must fail (exit 2) naming the read-back mismatches."""
+
     def handler(request):
         pre = _preamble(request)
         if pre is not None:
@@ -195,13 +198,19 @@ def test_read_back_mismatch_fails_the_deploy(monkeypatch, tmp_path, capsys):
             return FakeResponse(SIGNED_URL_JSON)
         if "wings.example.test" in request.full_url:
             return FakeResponse(b"")
+        if path.endswith("/files/write"):
+            return FakeResponse(b"")
+        if path.endswith("/files/upload") and request.get_method() == "POST":
+            return FakeResponse(b"")
         if path.endswith("/files/contents"):
             return FakeResponse(b"truncated copy")
         raise AssertionError(f"unexpected request: {request.get_method()} {request.full_url}")
 
     module, _calls = _setup(monkeypatch, tmp_path, handler)
     assert module.main(dict(ENV)) == 2
-    assert "differs from the repo copy" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "signed upload: read-back mismatch" in out
+    assert "server copy differs from the repo copy" in out
 
 
 def test_daemon_type_is_auto_detected_and_exported(monkeypatch, tmp_path):
@@ -321,3 +330,38 @@ def test_signed_upload_tolerates_tls_eof_on_response_read(monkeypatch, tmp_path)
     assert module.main(dict(ENV)) == 0
     # Accepted on the signed transport -- no fallback needed.
     assert not any(_path(c).endswith("/files/write") for c in calls)
+
+
+def test_tls_eof_with_stale_content_falls_through_to_next_transport(monkeypatch, tmp_path, capsys):
+    """Wings EOFs AND the file didn't land (stale content read back): the
+    signed attempt must not be believed -- files/write carries it."""
+
+    class EofResponse(FakeResponse):
+        def read(self, *args):
+            raise ssl.SSLError("UNEXPECTED_EOF_WHILE_READING")
+
+    state = {"contents_calls": 0}
+
+    def handler(request):
+        pre = _preamble(request)
+        if pre is not None:
+            return pre
+        path = _path(request)
+        if path.endswith("/files/upload") and request.get_method() == "GET":
+            return FakeResponse(SIGNED_URL_JSON)
+        if "wings.example.test" in request.full_url:
+            return EofResponse(b"")
+        if path.endswith("/files/write"):
+            assert request.data == FILE_BYTES
+            return FakeResponse(b"")
+        if path.endswith("/files/contents"):
+            state["contents_calls"] += 1
+            if state["contents_calls"] == 1:
+                return FakeResponse(b"stale previous copy")
+            return FakeResponse(FILE_BYTES)
+        raise AssertionError(f"unexpected request: {request.get_method()} {request.full_url}")
+
+    module, calls = _setup(monkeypatch, tmp_path, handler)
+    assert module.main(dict(ENV)) == 0
+    assert any(_path(c).endswith("/files/write") for c in calls)
+    assert "signed upload: read-back mismatch" in capsys.readouterr().out
