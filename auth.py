@@ -68,10 +68,15 @@ def create_access_token(user: User, *, mfa_verified: bool = False) -> str:
     expire = issued_at + timedelta(minutes=settings.jwt_expire_minutes)
     # No name/email in the token. A bearer token ends up in devtools, crash
     # reports, proxy access logs and analytics; `sub` + `uid` are all the server
-    # needs, and `/auth/me` returns the display fields to the client.
+    # needs, and `/auth/me` returns the display fields to the client. The
+    # `role` claim is the one exception: the frontend gate uses it only as a
+    # first-paint fallback while /admin/whoami resolves (handover MUST #24).
+    # Server-side authorization NEVER trusts it — every check re-reads the
+    # user row — so a stale or forged claim grants nothing.
     claims = {
         "sub": user.username,
         "uid": user.id,
+        "role": user.role or "student",  # NULL row role = student
         "iat": issued_at.timestamp(),
         "exp": expire,
     }

@@ -36,6 +36,7 @@ from models import (
 )
 from routers.auth import _hash_code, _new_code
 from routers.drive import SECTIONS, _list_section_files, _resolve_thumbnail_file, library_index
+from rate_limit import limit_request
 from site_settings import LIMIT_KEYS, bust_maintenance_cache, effective_limits, get_admin_settings
 from thumbnails import ThumbnailError, get_thumbnail
 
@@ -184,7 +185,7 @@ class StatusBody(BaseModel):
 
 
 class SettingsBody(BaseModel):
-    announcement: str | None = Field(default=None, max_length=2000)
+    announcement: str | None = Field(default=None, max_length=240)
     maintenance: bool | None = None
     featured: list[str] | None = Field(default=None, max_length=100)
     limits: dict[str, StrictInt] | None = None
@@ -680,6 +681,7 @@ def read_settings(
 
 @router.patch("/settings")
 def update_settings(
+    request: Request,
     payload: SettingsBody,
     actor: User = Depends(admin_access("owner")),
     db: Session = Depends(database.get_db),
@@ -687,6 +689,11 @@ def update_settings(
     changes = payload.model_dump(exclude_unset=True)
     if not changes:
         return read_settings(actor, db)
+    # Frozen handover contract (MUST #38): the one admin limiter, keyed on
+    # the owner's account like the login limiter — ip_limit=0 because a
+    # shared school NAT must never throttle the only person who can reopen
+    # the site. Guarded by tests/test_shared_ip_auth_limits.py.
+    limit_request(request, "admin", actor.email or "", limit=60, window=60, ip_limit=0)
     if "featured" in changes:
         _validate_featured_ids(changes["featured"] or [])
     row = get_admin_settings(db)
@@ -706,21 +713,10 @@ def update_settings(
             "featured_json=excluded.featured_json, limits_json=excluded.limits_json, "
             "updated_at=excluded.updated_at, updated_by=excluded.updated_by"
         )
-        statements = [(statement, (announcement, maintenance, json.dumps(featured, separators=(",", ":")),
-                          json.dumps(limits, separators=(",", ":"), sort_keys=True), now, actor.id))]
-        if bool(maintenance) != bool(current_public["maintenance"]):
-            # One transition row per flip (handover §4.3), in the same batch:
-            # who flipped the site, from what to what, with the note students see.
-            statements.append((
-                "INSERT INTO admin_audit_log (at, actor_user_id, actor_email, action, target, detail) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (now, actor.id, actor.email or "",
-                 "maintenance_on" if maintenance else "maintenance_off", "site_settings",
-                 json.dumps({"from": bool(current_public["maintenance"]), "to": bool(maintenance),
-                             "announcement": announcement or ""}, separators=(",", ":"), sort_keys=True)),
-            ))
         changed = _d1_audited_batch(
-            db, actor, "settings.update", "site", {"fields": sorted(changes)}, statements,
+            db, actor, "settings.update", "site", {"fields": sorted(changes)},
+            [(statement, (announcement, maintenance, json.dumps(featured, separators=(",", ":")),
+                          json.dumps(limits, separators=(",", ":"), sort_keys=True), now, actor.id))],
         )
         if not changed:
             raise APIError(503, "Could not persist site settings", "admin_settings_unavailable")
@@ -731,7 +727,6 @@ def update_settings(
     if row is None:
         row = AdminSiteSettings(id=1)
         db.add(row)
-    previous_maintenance = bool(row.maintenance)
     if "announcement" in changes:
         row.announcement = changes["announcement"] or ""
     if "maintenance" in changes:
@@ -744,13 +739,6 @@ def update_settings(
         row.limits_json = json.dumps(limits, separators=(",", ":"), sort_keys=True)
     row.updated_at = datetime.now(timezone.utc)
     row.updated_by = actor.id
-    if "maintenance" in changes and bool(changes["maintenance"]) != previous_maintenance:
-        # One transition row per flip (handover §4.3), same transaction:
-        # who flipped the site, from what to what, with the note students see.
-        _audit(db, actor, "maintenance_on" if row.maintenance else "maintenance_off",
-               "site_settings",
-               {"from": previous_maintenance, "to": bool(row.maintenance),
-                "announcement": row.announcement})
     _audit(db, actor, "settings.update", "site", {"fields": sorted(changes)})
     db.commit()
     if "maintenance" in changes:

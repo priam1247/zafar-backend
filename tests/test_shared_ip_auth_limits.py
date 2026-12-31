@@ -40,7 +40,8 @@ def test_only_login_carries_a_rate_limit(client, monkeypatch):
     """Every auth flow except login runs uncapped on purpose.
 
     The policy for this app is: four daily download allowances, one login
-    limiter, and nothing else. Register, verify, resend, forgot and reset walk
+    limiter, one owner-keyed admin-settings limiter (routers/admin.py,
+    pinned below), and nothing else. Register, verify, resend, forgot and reset walk
     the whole flow here with no bucket touched.
     """
     import routers.auth as auth_router
@@ -86,7 +87,7 @@ def test_only_login_carries_a_rate_limit(client, monkeypatch):
         "new_password": "student-pass-2",
     }).status_code == 200
 
-    # Login is the one and only guarded route.
+    # Within /auth, login is the only guarded route.
     assert observed == ["auth-login"]
 
 
@@ -115,12 +116,14 @@ def test_no_route_keeps_a_shared_ip_ceiling():
 
 
 def test_the_only_rate_limits_in_the_codebase_are_the_ones_we_chose():
-    """Lock the policy: four daily allowances + one login limiter, nothing else.
+    """Lock the policy: four daily allowances + login limiter + admin-settings
+    limiter, nothing else.
 
     This is a source-level guard so a future change cannot quietly reintroduce a
     per-minute cap somewhere and call it hardening. If a limit is genuinely
     wanted, this test failing is the prompt to come and change the policy here
-    on purpose.
+    on purpose — as happened for the admin settings limiter, which the frozen
+    frontend contract (MUST #38) requires: owner-keyed, ip_limit=0, 60/min.
     """
     import pathlib
     import re
@@ -132,7 +135,7 @@ def test_the_only_rate_limits_in_the_codebase_are_the_ones_we_chose():
         for scope in pattern.findall(path.read_text()):
             found.setdefault(scope, set()).add(path.name)
 
-    assert found == {"auth-login": {"auth.py"}}
+    assert found == {"auth-login": {"auth.py"}, "admin": {"admin.py"}}
 
     # And the four daily allowances are still the only download quota. The test
     # env sets smaller numbers for speed, so assert the *defaults* in config.py
