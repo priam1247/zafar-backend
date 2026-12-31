@@ -37,6 +37,7 @@ from __future__ import annotations
 import json
 import os
 import posixpath
+import ssl
 import sys
 import urllib.error
 import urllib.parse
@@ -179,8 +180,20 @@ def _upload_signed(env, remote: str, data: bytes) -> None:
         "Content-Type": content_type,
         "User-Agent": _USER_AGENT,
     })
-    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+    response = urllib.request.urlopen(request, timeout=TIMEOUT)
+    try:
         response.read()
+    except ssl.SSLError:
+        # Observed live against Wings: it accepts the upload, responds, then
+        # closes the TLS session without close_notify, and Python raises
+        # UNEXPECTED_EOF_WHILE_READING while reading the (already-sent)
+        # response. Headers were received, so Wings accepted the file; the
+        # caller's byte-for-byte read-back comparison is the arbiter, not
+        # this response's teardown. Errors during the request itself still
+        # propagate above.
+        pass
+    finally:
+        response.close()
 
 
 def _write_raw(env, remote: str, data: bytes) -> None:
