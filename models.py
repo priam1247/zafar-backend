@@ -34,10 +34,9 @@ class User(Base):
     is_verified = Column(Boolean, default=False, nullable=False)
     verification_code = Column(String, nullable=True)
     code_expires_at = Column(DateTime(timezone=True), nullable=True)
-    # Brute-force guard on /auth/verify — a bare 6-digit code with no
-    # attempt limit is trivially guessable otherwise. Reset to 0 whenever
-    # a fresh code is issued (register/resend); locks out at 5 (see
-    # routers/auth.py verify()).
+    # Wrong-guess counter for /auth/verify. At VERIFY_MAX_ATTEMPTS the
+    # pending code is invalidated (routers/auth.py verify()) and a fresh
+    # code must be requested via the cooldown-limited resend.
     verification_attempts = Column(Integer, default=0, nullable=False)
 
     # Separate from verification_code/is_verified on purpose — resetting a

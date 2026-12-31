@@ -6,3 +6,6 @@ httpx==0.27.2
 # tests import it, so it is a test dependency and is declared here — it was
 # installed by hand the first time, which is why CI collected 0 tests.
 werkzeug==3.1.3
+# tests/test_panel_deploy_script.py drives the Wings deploy script's SSH path
+# through paramiko fakes; without it those tests skip silently in CI.
+paramiko==5.1.0

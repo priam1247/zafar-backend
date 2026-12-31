@@ -103,7 +103,7 @@ def _d1_audited_batch(
         batch = list(statements)
         batch.insert(audit_after, (audit_sql, audit_params))
         results = connection.execute_batch(batch)
-        changed = int((results[0].get("meta") or {}).get("changes") or 0)
+        changed = int((results[audit_after - 1].get("meta") or {}).get("changes") or 0)
     finally:
         raw.close()
     db.expire_all()
@@ -189,6 +189,24 @@ class SettingsBody(BaseModel):
     maintenance: bool | None = None
     featured: list[str] | None = Field(default=None, max_length=100)
     limits: dict[str, StrictInt] | None = None
+
+    @field_validator("announcement")
+    @classmethod
+    def clean_announcement(cls, value):
+        # An explicit null means "clear the announcement" (the ORM path has
+        # always coerced it to ""); normalise here so the D1 upsert never
+        # writes NULL into the NOT NULL column.
+        return "" if value is None else value
+
+    @field_validator("maintenance")
+    @classmethod
+    def clean_maintenance(cls, value):
+        # Null is not a maintenance state. Coercing it to False (the ORM
+        # path's old bool(None)) would silently reopen the site on a client
+        # that sent null meaning "unset"; refuse it instead.
+        if value is None:
+            raise ValueError("maintenance must be true or false, not null")
+        return value
 
     @field_validator("featured")
     @classmethod
@@ -294,6 +312,9 @@ def overview(
             "signups": signups_by_day.get(day, 0),
             "downloads": downloads_by_day.get(day, 0),
             "failed": failed_by_day.get(day, 0),
+            # Honest name for the same number: unclaimed tickets, not proven
+            # failures. "failed" stays for existing consumers.
+            "unclaimed": failed_by_day.get(day, 0),
         }
 
     total_users = db.query(func.count(User.id)).scalar() or 0
@@ -331,7 +352,8 @@ def overview(
     ).group_by(SearchLog.q).order_by(func.sum(func.coalesce(SearchLog.count, 1)).desc()).limit(10).all()
     return {
         "users": {"total": int(total_users), "verified": int(verified_users), "new_today": int(new_today)},
-        "downloads": {"today": today_downloads, "total": int(total_downloads), "failed_today": today_failed},
+        "downloads": {"today": today_downloads, "total": int(total_downloads),
+                      "failed_today": today_failed, "unclaimed_today": today_failed},
         "daily": list(daily.values()),
         "top_files": top_files,
         # No subject is stored in the production schema; omit rather than guess.
@@ -511,27 +533,30 @@ def delete_user(
     target_email = target.email or ""
     delete_sql = f"DELETE FROM users WHERE id = ? AND {_owner_guard('?')}"
     if database.IS_D1:
-        # Guarded user delete first, then the history removal — and the history
-        # removal is itself conditional on the user row being gone. A batch is
-        # atomic, but a guarded DELETE that matches zero rows is a *successful*
-        # statement: if the logs were deleted first (or unconditionally after),
-        # a refused delete would still wipe the user's download history and
-        # silently reset their quota while answering 409. With this order the
-        # logs survive whenever the user does, and the audit (inserted right
-        # after the user delete) records the delete only when it happened.
+        # Children before parent, under the same guard: the history delete
+        # only matches while the owner guard would still let the user delete
+        # through, so a refused delete (409) leaves the logs untouched, and
+        # with foreign keys enforced the parent delete can never trip over
+        # rows still pointing at it. The audit sits after the user delete
+        # (audit_after=2) and records it only when it happened.
         changed = _d1_audited_batch(
             db, actor, "user.delete", str(target.id), {"email": target_email},
             [
+                ("DELETE FROM download_logs WHERE user_id = ? AND EXISTS "
+                 "(SELECT 1 FROM users WHERE id = ? AND " + _owner_guard("?") + ")",
+                 (target.id, target.id, 1)),
                 (delete_sql, (target.id, 1)),
-                ("DELETE FROM download_logs WHERE user_id = ? AND NOT EXISTS "
-                 "(SELECT 1 FROM users WHERE id = ?)", (target.id, target.id)),
             ],
+            audit_after=2,
         )
         if not changed:
             raise APIError(409, "The last active owner cannot be deleted", "last_owner")
         return Response(status_code=status.HTTP_204_NO_CONTENT)
-    # Delete the user first: if the guard refuses (another owner was removed
-    # concurrently), the download logs must survive with their user.
+    # Delete the history first, inside this transaction: with foreign keys
+    # enforced the parent delete would fail outright while rows still point
+    # at it, and if the guard refuses below the rollback restores the logs
+    # untouched — a refused delete must not silently reset a quota.
+    db.query(DownloadLog).filter(DownloadLog.user_id == target.id).delete(synchronize_session=False)
     changed = db.execute(
         text(f"DELETE FROM users WHERE id = :id AND {_owner_guard(':guard')}"),
         {"id": target.id, "guard": 1},
@@ -539,7 +564,6 @@ def delete_user(
     if not changed:
         db.rollback()
         raise APIError(409, "The last active owner cannot be deleted", "last_owner")
-    db.query(DownloadLog).filter(DownloadLog.user_id == target.id).delete(synchronize_session=False)
     _audit(db, actor, "user.delete", str(target.id), {"email": target_email})
     # The row is already gone, deleted by SQL the session did not issue. Expunge
     # it, or a later flush tries to UPDATE/DELETE a row it thinks is persistent
@@ -705,13 +729,25 @@ def update_settings(
         limits = dict(current_public["limits"])
         limits.update(changes.get("limits") or {})
         now = datetime.now(timezone.utc)
+        # Only the columns this PATCH changed are written back. The upsert
+        # used to rewrite the whole row from the snapshot read above, so two
+        # overlapping PATCHes (announcement edit racing a maintenance flip)
+        # silently undid each other; the INSERT side still carries the full
+        # snapshot for the very first row, the conflict side is a diff.
+        set_columns = ["updated_at=excluded.updated_at", "updated_by=excluded.updated_by"]
+        if "announcement" in changes:
+            set_columns.append("announcement=excluded.announcement")
+        if "maintenance" in changes:
+            set_columns.append("maintenance=excluded.maintenance")
+        if "featured" in changes:
+            set_columns.append("featured_json=excluded.featured_json")
+        if "limits" in changes:
+            set_columns.append("limits_json=excluded.limits_json")
         statement = (
             "INSERT INTO admin_site_settings "
             "(id, announcement, maintenance, featured_json, limits_json, updated_at, updated_by) "
             "VALUES (1, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET "
-            "announcement=excluded.announcement, maintenance=excluded.maintenance, "
-            "featured_json=excluded.featured_json, limits_json=excluded.limits_json, "
-            "updated_at=excluded.updated_at, updated_by=excluded.updated_by"
+            + ", ".join(set_columns)
         )
         changed = _d1_audited_batch(
             db, actor, "settings.update", "site", {"fields": sorted(changes)},

@@ -454,6 +454,18 @@ def test_a_demoted_owner_loses_the_bypass_role_comes_from_the_row(client, closed
     assert blocked.headers["x-error-code"] == "maintenance"
 
 
+def test_announcement_over_240_chars_is_rejected(client, admin_token):
+    """Frozen MUST #39: the student-facing note is capped at 240 chars;
+    240 exactly still saves."""
+    headers = {"Authorization": f"Bearer {admin_token}"}
+    too_long = client.patch("/admin/settings", json={"announcement": "x" * 241}, headers=headers)
+    assert too_long.status_code == 422
+
+    saved = client.patch("/admin/settings", json={"announcement": "x" * 240}, headers=headers)
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["announcement"] == "x" * 240
+
+
 def test_no_settings_row_means_the_site_is_open(client):
     """Fresh install: nothing configured, nothing closed."""
     site_settings.bust_maintenance_cache()

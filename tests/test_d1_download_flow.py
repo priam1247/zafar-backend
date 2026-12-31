@@ -206,12 +206,12 @@ def test_d1_limit_reached_is_429_not_500(d1_client, d1_headers, monkeypatch):
         assert res.status_code == 200, res.text
         assert claim(res.json()).status_code == 200, res.text
 
+    # F-007: with the allowance spent, minting refuses at click time with the
+    # same 429 the claim would return — no blind navigation to a dead link.
     ticket = client.post("/drive/download/file-1?section=papers", headers=d1_headers)
-    assert ticket.status_code == 200, ticket.text
-    exhausted = claim(ticket.json())
-    assert exhausted.status_code == 429
-    assert exhausted.headers["X-Error-Code"] == "limit_reached"
-    assert "Retry-After" in exhausted.headers
+    assert ticket.status_code == 429, ticket.text
+    assert ticket.headers["X-Error-Code"] == "limit_reached"
+    assert "Retry-After" in ticket.headers
 
 
 def test_d1_confirm_of_another_users_download_is_404(d1_client, d1_headers, monkeypatch, db_session):

@@ -175,7 +175,7 @@ def test_all_transports_failing_reports_each_attempt_on_one_line(monkeypatch, tm
     module, _calls = _setup(monkeypatch, tmp_path, handler)
     assert module.main(dict(ENV)) == 2
     out = capsys.readouterr().out
-    error_lines = [l for l in out.splitlines() if l.startswith("::error::service.py:")]
+    error_lines = [line for line in out.splitlines() if line.startswith("::error::service.py:")]
     assert len(error_lines) == 1
     assert "signed upload: HTTP 404" in error_lines[0]
     assert "files/write: HTTP 404" in error_lines[0]

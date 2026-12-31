@@ -611,6 +611,61 @@ def test_transport_does_not_retry_a_bad_request(monkeypatch):
     assert opened["requests"] == 1
 
 
+def _resetting_transport(monkeypatch, fail_first_only=False):
+    """Transport whose connections reset during request(); optionally the
+    second connection answers a well-formed D1 success."""
+    import http.client as http_client
+
+    opened = {"connections": 0, "requests": 0}
+
+    class ResetConnection:
+        def __init__(self, *args, **kwargs):
+            opened["connections"] += 1
+            self.dead = not fail_first_only or opened["connections"] == 1
+
+        def request(self, method, path, body=None, headers=None):
+            opened["requests"] += 1
+            if self.dead:
+                raise ConnectionResetError("connection reset by peer")
+
+        def getresponse(self):
+            class _Response:
+                status = 200
+
+                def read(self):
+                    return b'{"success": true, "result": [{"success": true, "results": []}]}'
+
+            return _Response()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(http_client, "HTTPSConnection", ResetConnection)
+    monkeypatch.setattr(d1_dbapi.D1HTTPTransport, "_backoff", staticmethod(lambda attempt: None))
+    transport = d1_dbapi.D1HTTPTransport(
+        "acc", "db", "token",
+        base_url="https://api.cloudflare.com/client/v4/{account_id}/{database_id}",
+    )
+    return transport, opened
+
+
+def test_transport_never_replays_a_write_whose_reply_was_lost(monkeypatch):
+    """DB02: a reset after the request was sent is ambiguous for a write —
+    the INSERT may already have landed, so replaying duplicates rows."""
+    transport, opened = _resetting_transport(monkeypatch)
+    with pytest.raises(d1_dbapi.OperationalError):
+        transport.send({"sql": "INSERT INTO t VALUES (1)", "params": []})
+    assert opened["requests"] == 1, "a write is sent exactly once"
+
+
+def test_transport_retries_a_read_whose_reply_was_lost(monkeypatch):
+    """DB02 counterpart: reads are idempotent, so a lost reply still retries."""
+    transport, opened = _resetting_transport(monkeypatch, fail_first_only=True)
+    result = transport.send({"sql": "SELECT 1", "params": []})
+    assert result == [{"success": True, "results": []}]
+    assert opened["requests"] == 2
+
+
 def test_second_boot_does_not_re_run_migrations(monkeypatch, d1_engine, fake):
     """M-14: a repeat deploy must not burn D1 statements on no-op DDL."""
     import main
@@ -622,9 +677,13 @@ def test_second_boot_does_not_re_run_migrations(monkeypatch, d1_engine, fake):
 
     main._run_migrations()
     second_boot_cost = fake.post_count - after_first
-    # One marker read plus the inspector's own reflection queries -- versus
-    # ~20 DDL/DML statements and two full-table DELETEs on every previous boot.
-    assert second_boot_cost <= 4, f"second boot cost {second_boot_cost} D1 calls"
+    # One marker read, the inspector's reflection for the three tables the
+    # required-column guard checks, and the two retention DELETEs -- versus
+    # ~20 DDL/DML statements on every previous boot. The guard and the
+    # pruning are deliberate (a stale marker must not skip missing columns,
+    # and retention must not depend on a migration running), so the bound
+    # is one marker read + reflection + 2 deletes, not the old <=4.
+    assert second_boot_cost <= 8, f"second boot cost {second_boot_cost} D1 calls"
 
 
 def test_migration_marker_records_the_current_version(monkeypatch, d1_engine):

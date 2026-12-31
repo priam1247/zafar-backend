@@ -306,13 +306,13 @@ def test_error_code_is_carried_by_exception_not_english_copy():
     assert "x-error-code" not in plain.headers
 
 
-def test_email_sends_are_counted_and_warned_but_never_block_signup(client, monkeypatch, caplog):
-    """Past the daily counter, registration still works.
+def test_email_sends_stop_at_the_daily_ceiling(client, db_session, monkeypatch, caplog):
+    """Past the daily counter, code sends stop (honest 503), never over-send.
 
-    The counter mirrors Gmail's own ceiling. When it tripped, every student got a
-    429 that locked them out of signup and password reset until midnight -- a cap
-    they could do nothing about. Now exhaustion is logged and the send is still
-    attempted, so a genuinely throttled Gmail produces its own delivery error.
+    The counter mirrors Gmail's own ceiling. Previously exhaustion was only
+    logged while sends continued anyway — real sends sailed past the limit
+    while the counter froze at it, risking a Gmail throttle/ban. Now the
+    third send is refused before SMTP, and the counter equals real sends.
     """
     from config import settings
 
@@ -326,8 +326,18 @@ def test_email_sends_are_counted_and_warned_but_never_block_signup(client, monke
         )
     assert first.status_code == second.status_code == 201
     assert "Gmail daily send counter reached" in caplog.text
-    # Still succeeds: the counter is a warning, not a lock.
-    assert past_the_limit.status_code == 201, past_the_limit.text
+    assert past_the_limit.status_code == 503, past_the_limit.text
+    assert past_the_limit.headers["x-error-code"] == "email_delivery_failed"
+
+    from sqlalchemy import text
+
+    db = db_session()
+    day = datetime.now(timezone.utc).date().isoformat()
+    count = db.execute(
+        text("SELECT count FROM email_send_counters WHERE day = :day"), {"day": day}
+    ).scalar()
+    db.close()
+    assert count == 2, "counter must equal real sends — never frozen below them"
 
 
 def test_registration_and_resend_return_503_on_smtp_failure(client, monkeypatch):

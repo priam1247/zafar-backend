@@ -36,13 +36,14 @@ def test_email_account_limits_do_not_block_other_students_on_same_ip():
         raise AssertionError("the first student's own account limit should still apply")
 
 
-def test_only_login_carries_a_rate_limit(client, monkeypatch):
-    """Every auth flow except login runs uncapped on purpose.
+def test_auth_flows_carry_only_the_chosen_identifier_limiters(client, monkeypatch):
+    """The chosen identifier-keyed limiters guard these flows, nothing else.
 
-    The policy for this app is: four daily download allowances, one login
-    limiter, one owner-keyed admin-settings limiter (routers/admin.py,
-    pinned below), and nothing else. Register, verify, resend, forgot and reset walk
-    the whole flow here with no bucket touched.
+    Policy: four daily download allowances plus ip_limit=0 limiters on
+    login, verification-code send/verify, password-reset send/attempts, and
+    the admin settings PATCH (owner-keyed). This walk records exactly the
+    chosen scopes in order. A correct reset code records none on purpose:
+    match-first means no limiter can ever refuse the legitimate owner.
     """
     import routers.auth as auth_router
 
@@ -87,8 +88,13 @@ def test_only_login_carries_a_rate_limit(client, monkeypatch):
         "new_password": "student-pass-2",
     }).status_code == 200
 
-    # Within /auth, login is the only guarded route.
-    assert observed == ["auth-login"]
+    assert observed == [
+        "auth-resend-burst", "auth-resend-hourly",  # resend
+        "auth-verify",                              # verify
+        "auth-login",                               # login
+        "auth-forgot",                              # forgot-password
+        # reset-password with the correct code: deliberately unthrottled
+    ]
 
 
 def test_no_route_keeps_a_shared_ip_ceiling():
@@ -116,8 +122,9 @@ def test_no_route_keeps_a_shared_ip_ceiling():
 
 
 def test_the_only_rate_limits_in_the_codebase_are_the_ones_we_chose():
-    """Lock the policy: four daily allowances + login limiter + admin-settings
-    limiter, nothing else.
+    """Lock the policy: four daily allowances + the chosen identifier-keyed
+    limiters (login, code send/verify, reset send/attempts, admin settings),
+    nothing else, and never an IP bucket.
 
     This is a source-level guard so a future change cannot quietly reintroduce a
     per-minute cap somewhere and call it hardening. If a limit is genuinely
@@ -135,7 +142,15 @@ def test_the_only_rate_limits_in_the_codebase_are_the_ones_we_chose():
         for scope in pattern.findall(path.read_text()):
             found.setdefault(scope, set()).add(path.name)
 
-    assert found == {"auth-login": {"auth.py"}, "admin": {"admin.py"}}
+    assert found == {
+        "auth-login": {"auth.py"},
+        "auth-resend-burst": {"auth.py"},
+        "auth-resend-hourly": {"auth.py"},
+        "auth-verify": {"auth.py"},
+        "auth-forgot": {"auth.py"},
+        "auth-reset": {"auth.py"},
+        "admin": {"admin.py"},
+    }
 
     # And the four daily allowances are still the only download quota. The test
     # env sets smaller numbers for speed, so assert the *defaults* in config.py

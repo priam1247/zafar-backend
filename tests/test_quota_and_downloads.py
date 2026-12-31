@@ -23,7 +23,8 @@ def test_download_enforces_quota(client, fake_drive_tree, verified_user_token, d
     """DAILY_PAPER_LIMIT is set to 3 in tests/conftest.py.
 
     The allowance is spent at *claim* time (first byte range), not at ticket
-    time, so three tickets all succeed and the fourth claim is the one blocked.
+    time — but once it is spent, minting refuses immediately (F-007) instead
+    of handing out a link whose claim can only fail.
     """
     headers = auth_headers(verified_user_token)
 
@@ -33,10 +34,11 @@ def test_download_enforces_quota(client, fake_drive_tree, verified_user_token, d
         assert "url" in resp.json()
         assert claim_ticket(client, resp.json(), headers).status_code == 200
 
-    # A fourth ticket is still free to mint -- claiming it is what fails.
+    # The fourth mint is refused at click time with the claim's own 429.
     resp = client.post("/drive/download/file-1?section=papers", headers=headers)
-    assert resp.status_code == 200
-    assert claim_ticket(client, resp.json(), headers).status_code == 429
+    assert resp.status_code == 429
+    assert resp.headers["x-error-code"] == "limit_reached"
+    assert resp.headers["retry-after"]
 
 
 def test_backdated_tickets_cannot_bypass_the_daily_quota(client, fake_drive_tree, verified_user_token, db_session):
@@ -259,11 +261,12 @@ def test_each_section_has_an_independent_daily_quota(client, fake_drive_tree, ve
             response = client.post(f"/drive/download/file-1?section={section}", headers=headers)
             assert response.status_code == 200, (section, response.text)
             assert claim_ticket(client, response.json(), headers).status_code == 200, section
+        # Over the limit, minting itself refuses (F-007) — there is no ticket
+        # left to send to the claim endpoint.
         ticket = client.post(f"/drive/download/file-1?section={section}", headers=headers)
-        assert ticket.status_code == 200, (section, ticket.text)
-        blocked = claim_ticket(client, ticket.json(), headers)
-        assert blocked.status_code == 429
-        assert blocked.headers["retry-after"]
+        assert ticket.status_code == 429, (section, ticket.text)
+        assert ticket.headers["x-error-code"] == "limit_reached"
+        assert ticket.headers["retry-after"]
 
     quota_response = client.get("/auth/quota", headers=headers)
     assert quota_response.status_code == 200
@@ -374,9 +377,9 @@ def test_abandoned_downloads_cost_nothing_without_waiting(client, fake_drive_tre
         ticket = client.post("/drive/download/file-1?section=books", headers=headers).json()
         assert claim_ticket(client, ticket, headers).status_code == 200
 
-    # Allowance is spent, so a new claim fails ...
-    blocked = client.post("/drive/download/file-1?section=books", headers=headers).json()
-    assert claim_ticket(client, blocked, headers).status_code == 429
+    # Allowance is spent, so the next mint is refused outright (F-007) ...
+    blocked = client.post("/drive/download/file-1?section=books", headers=headers)
+    assert blocked.status_code == 429
 
     # ... but the shelf is not "pending" anywhere: the count is exactly the two
     # that actually downloaded.

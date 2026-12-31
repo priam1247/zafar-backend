@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 # Bump this whenever a step is added below. Reusing a version string that an
 # earlier release already wrote makes the marker claim work is done that never
 # ran, and the schema silently ends up a mix of two releases.
-MIGRATION_VERSION = "2026-12-05"
+MIGRATION_VERSION = "2026-12-30"
 
 
 def _run_migrations():
@@ -44,7 +44,8 @@ def _run_migrations():
     used to fire on every deploy even when the schema was already current, and
     the two history DELETEs re-scanned whole tables to remove nothing. A
     one-row marker in `schema_meta` records that a version's steps have run, so
-    a second boot in the same release is a single SELECT.
+    a second boot in the same release is a marker read, the column reflection
+    behind the required-column guard, and the two retention DELETEs.
     """
     # inspect() works against SQLite, Postgres, or anything else SQLAlchemy
     # supports — unlike "PRAGMA table_info", which is SQLite-only and
@@ -52,6 +53,7 @@ def _run_migrations():
     inspector = inspect(engine)
     cols = {c["name"] for c in inspector.get_columns("users")}
     dl_cols = {c["name"] for c in inspector.get_columns("download_logs")}
+    search_cols = {c["name"] for c in inspector.get_columns("search_log")}
     table_names = set(inspector.get_table_names())
 
     # Which columns this release absolutely requires to exist. The version
@@ -61,12 +63,33 @@ def _run_migrations():
     # string an earlier release had already written, so the marker said "applied"
     # and the column was never created. Every request that touched the column then
     # 503'd, and the schema was a mix of two releases.
-    required_user_columns = {"reset_attempts_at"}
-    missing_required = required_user_columns - cols
+    # Every column a step below can add, across every table the steps touch.
+    # Guarding only reset_attempts_at (the column behind the original mishap)
+    # would still let a stale marker skip, say, users.signup_method or
+    # search_log.count on a database migrated by a release that reused this
+    # version string before those steps existed.
+    required_columns = {
+        "users": {
+            "email", "password_changed_at", "tokens_valid_from", "is_verified",
+            "verification_code", "code_expires_at", "name", "verification_attempts",
+            "reset_code", "reset_code_expires_at", "reset_attempts", "reset_attempts_at",
+            "role", "suspended", "signup_method", "last_active_at",
+            "admin_totp_secret", "admin_totp_enabled", "admin_totp_last_step",
+        },
+        "download_logs": {"confirmed"},
+        "search_log": {"count"},
+    }
+    present_columns = {"users": cols, "download_logs": dl_cols, "search_log": search_cols}
+    missing_required = {
+        f"{table}.{column}"
+        for table, required in required_columns.items()
+        for column in required - present_columns[table]
+    }
 
     if "schema_meta" in table_names:
         if not missing_required and _schema_is_current(engine):
             logger.info("Schema already at %s; skipping migrations", MIGRATION_VERSION)
+            _prune_history(engine)
             return
         if missing_required:
             logger.warning(
@@ -131,14 +154,8 @@ def _run_migrations():
 
         # Search repeats are collapsed into a counter instead of re-inserted.
         # Legacy rows get NULL and are counted as 1.
-        try:
-            search_cols = {
-                row[1] for row in conn.execute(text("PRAGMA table_info(search_log)"))
-            }
-            if search_cols and "count" not in search_cols:
-                conn.execute(text("ALTER TABLE search_log ADD COLUMN count INTEGER"))
-        except Exception:
-            pass  # Postgres/production D1 handled by the ORM's create_all
+        if search_cols and "count" not in search_cols:
+            conn.execute(text("ALTER TABLE search_log ADD COLUMN count INTEGER"))
 
         # Admin additions are nullable/disabled by default. Existing accounts
         # stay ordinary students until an owner is explicitly bootstrapped.
@@ -164,16 +181,9 @@ def _run_migrations():
             "CREATE INDEX IF NOT EXISTS ix_downloads_user_time "
             "ON download_logs(user_id, downloaded_at)"
         ))
-        # Bound the operational/search history without pruning the durable
-        # admin audit trail.
-        conn.execute(
-            text("DELETE FROM api_error_events WHERE at < :cutoff"),
-            {"cutoff": datetime.now(timezone.utc) - timedelta(days=90)},
-        )
-        conn.execute(
-            text("DELETE FROM search_log WHERE at < :cutoff"),
-            {"cutoff": datetime.now(timezone.utc) - timedelta(days=180)},
-        )
+        # History retention is NOT part of the gated steps any more: it runs
+        # on every boot via _prune_history below, so a database whose schema
+        # is already current still gets its 90/180-day pruning.
         # Collapse Gmail aliases onto the canonical identity. Without this, the
         # accounts already created with dots or +tags keep their independent
         # daily quotas, so fixing registration alone would not close the bypass.
@@ -195,6 +205,27 @@ def _run_migrations():
             {"version": MIGRATION_VERSION, "at": datetime.now(timezone.utc)},
         )
         conn.commit()  # one commit for everything
+    _prune_history(engine)
+
+
+def _prune_history(engine) -> None:
+    """Bound the operational/search history without pruning the durable
+    admin audit trail.
+
+    Runs on every boot, including the schema-current fast path: retention
+    used to live inside the migration steps, so a database that needed no
+    migration also got no pruning, ever.
+    """
+    with engine.connect() as conn:
+        conn.execute(
+            text("DELETE FROM api_error_events WHERE at < :cutoff"),
+            {"cutoff": datetime.now(timezone.utc) - timedelta(days=90)},
+        )
+        conn.execute(
+            text("DELETE FROM search_log WHERE at < :cutoff"),
+            {"cutoff": datetime.now(timezone.utc) - timedelta(days=180)},
+        )
+        conn.commit()
 
 
 def _schema_is_current(engine) -> bool:
@@ -237,13 +268,31 @@ def _canonicalise_existing_gmail_rows(conn) -> None:
                 renames += 1
             continue
 
-        # Several rows for one inbox. Keep a verified account if there is one;
-        # otherwise keep the oldest, which is the one a student is most likely
-        # to still remember the password for.
-        group.sort(key=lambda row: (not row[2], row[0]))
-        survivor_id, _survivor_email, _ = group[0]
+        # Several rows for one inbox. Only a verified account may absorb the
+        # others. The earlier version kept the oldest row and deleted the
+        # rest regardless of verification, which could destroy the one
+        # account its owner can still sign in to (an unverified row holding
+        # the canonical spelling beat a verified alias by age alone) — the
+        # opposite of the promise in the docstring above.
+        verified = [row for row in group if row[2]]
+        if not verified:
+            logger.warning(
+                "Gmail canonicalisation left %d unverified duplicate account(s) "
+                "for %s untouched: no verified account to merge into (ids %s)",
+                len(group), canonical, [row[0] for row in group],
+            )
+            continue
+        # The canonical spelling's own row wins when it is verified; otherwise
+        # the oldest verified account absorbs the unverified duplicates.
+        verified.sort(key=lambda row: (row[1] != canonical, row[0]))
+        survivor_id = verified[0][0]
         removed = []
-        for user_id, _email, _verified in group[1:]:
+        for user_id, _email, is_verified in group:
+            if user_id == survivor_id or is_verified:
+                # A verified duplicate keeps its row (and alias spelling) for
+                # an admin to merge deliberately; a startup migration must
+                # never delete a sign-in-able account on its own authority.
+                continue
             conn.execute(
                 text("UPDATE download_logs SET user_id = :keep WHERE user_id = :merge"),
                 {"keep": survivor_id, "merge": user_id},
@@ -254,7 +303,8 @@ def _canonicalise_existing_gmail_rows(conn) -> None:
             text("UPDATE users SET email = :new WHERE id = :id"),
             {"new": canonical, "id": survivor_id},
         )
-        merged.append((canonical, survivor_id, removed))
+        if removed:
+            merged.append((canonical, survivor_id, removed))
 
     # This step DELETES rows, so it has to say so. An operator reading the deploy
     # log can see exactly which accounts were folded together and into what.
@@ -507,6 +557,12 @@ def _is_owner(request: Request) -> bool:
             user = db.query(User).filter(User.username == payload.get("sub")).first()
             return user is not None and user.role == "owner" and not user.suspended
     except Exception:  # noqa: BLE001
+        # Fail closed (the owner gets the maintenance refusal), but never
+        # silently: a DB that cannot answer the owner check during
+        # maintenance is an incident an operator must see in the log.
+        logging.getLogger(__name__).exception(
+            "Owner check failed; treating the caller as a non-owner"
+        )
         return False
 
 

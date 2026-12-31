@@ -420,6 +420,31 @@ def test_admin_no_store_and_noindex_headers(client, db_session):
     assert response.headers["x-robots-tag"] == "noindex, nofollow"
 
 
+def test_settings_explicit_nulls_are_coerced_or_refused(client, db_session):
+    """DB04: announcement null clears (never NULL into the NOT NULL column
+    on the D1 path); maintenance null is refused rather than coerced to False."""
+    owner_id, _ = _make_user(db_session, email="owner-nulls@gmail.com", role="owner", totp=True)
+    headers = auth_headers(_token(owner_id, db_session, mfa=True))
+
+    resp = client.patch("/admin/settings", json={"announcement": None}, headers=headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["announcement"] == ""
+
+    resp = client.patch("/admin/settings", json={"maintenance": None}, headers=headers)
+    assert resp.status_code == 422, resp.text
+
+
+def test_successful_search_is_not_recorded(client, db_session, fake_drive_tree, verified_user_token):
+    """LB01: only zero-result searches are recorded, as the privacy notice says."""
+    response = client.get("/drive/papers?section=papers&q=paper", headers=auth_headers(verified_user_token))
+    assert response.status_code == 200
+    assert response.json()  # "Paper One.pdf" matched
+    from models import SearchLog
+    db = db_session()
+    assert db.query(SearchLog).count() == 0
+    db.close()
+
+
 def test_zero_result_search_is_recorded_from_real_drive_response(client, db_session, fake_drive_tree, verified_user_token):
     response = client.get("/drive/papers?section=papers&q=missing+biology+2031", headers=auth_headers(verified_user_token))
     assert response.status_code == 200

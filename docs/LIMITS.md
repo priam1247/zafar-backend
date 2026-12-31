@@ -32,7 +32,9 @@ add one without changing this file and the policy guard in
 ### A unit is spent when bytes start moving, never on a ticket
 
 `POST /drive/download/{file_id}` mints a signed URL and a ticket id but charges
-nothing. The allowance is spent by `POST /drive/claim/{token}`, which the
+nothing — unless the allowance is already spent, in which case minting itself
+refuses with 429 `limit_reached`, so the browser never navigates blind to a
+link whose claim can only fail. The allowance is spent by `POST /drive/claim/{token}`, which the
 download proxy calls on the first byte range. **That is the only place in the
 service that spends a unit** — `POST /drive/confirm/{id}` is a deprecated no-op
 kept so older clients do not error.
@@ -62,13 +64,19 @@ would actually have cleared in five minutes.
 | Scope | Limit | Window | Keyed by |
 | --- | --- | --- | --- |
 | `auth-login` | 10 | 60 s | email address |
+| `auth-verify` | 10 | 60 s | email address |
+| `auth-resend-burst` | 1 | 60 s | email address |
+| `auth-resend-hourly` | 5 | 3600 s | email address |
+| `auth-forgot` | 3 | 3600 s | email address |
+| `auth-reset` | 10 | 60 s | email address (wrong guesses only) |
+| `admin` (settings PATCH) | 60 | 60 s | owner email |
 
-The only request rate limit in the service. Keyed per account, not per IP, so a
-shared school NAT or carrier gateway does not lock a class out.
+Every limiter is keyed per account, not per IP (`ip_limit=0`), so a shared
+school NAT or carrier gateway does not lock a class out.
 
 Note: there is no other lockout on login (no failed-attempt counter, no
-`locked_until`), so this limiter is the sole guard against password guessing.
-Removing it would leave `POST /auth/login` unbounded.
+`locked_until`), so the login limiter is the sole guard against password
+guessing. Removing it would leave `POST /auth/login` unbounded.
 
 ## 3. What replaces the old attempt ceilings
 
@@ -81,13 +89,14 @@ What bounds guessing now:
 
 | Flow | Bound |
 | --- | --- |
-| `POST /auth/verify` | The code's own 10-minute TTL (`CODE_TTL_MINUTES`). Wrong entries are a plain 400, every time. |
-| `POST /auth/reset-password` | A **rolling per-account budget** of 25 wrong codes in a 6-hour window (`RESET_LOCKOUT_ATTEMPTS`), tracked via `users.reset_attempts_at`. Requesting a fresh code does **not** reset it. |
-| `POST /auth/forgot-password` | Will not mint a new code while the account is inside that budget. |
+| `POST /auth/verify` | `auth-verify` limiter (10/60 s per email), and the code is **invalidated after 10 wrong guesses** (`VERIFY_MAX_ATTEMPTS`) on top of its 10-minute TTL. Every failure — unknown account, already verified, wrong or dead code — is the same plain 400 `code_invalid`. |
+| `POST /auth/reset-password` | **Match-first:** a correct, unexpired code always succeeds, whatever the budget says. Wrong guesses are bounded by the `auth-reset` limiter (10/60 s) and a **rolling per-account budget** of 25 wrong codes in a 6-hour window (`RESET_LOCKOUT_ATTEMPTS`), tracked via `users.reset_attempts_at`; at the budget, further wrong guesses get 429 `too_many_attempts` with `Retry-After` = seconds until the window frees. Requesting a fresh code does **not** reset the budget. |
+| `POST /auth/forgot-password` | `auth-forgot` limiter (3/hour per email), and no new code is minted while the account is inside the wrong-code budget. Every code send (register, resend, forgot) is additionally bounded by `auth-resend-burst`/`auth-resend-hourly` and stops entirely at the daily Gmail ceiling (§4). |
 
 The reset bound is deliberately **independent of code length**, so it stays
 correct whatever the code format becomes, and it never touches the happy path —
-25 mistypes in six hours is not a student, it is a script.
+the right code works on the first try regardless of the budget; 25 *wrong*
+codes in six hours is not a student, it is a script.
 
 Why the budget must survive requesting a fresh code: a new code invalidating
 the old guesses does **not** by itself make guessing infeasible. Random guesses
@@ -105,7 +114,7 @@ cleartext.
 
 | Cap | Was | Now |
 | --- | --- | --- |
-| `email_daily_limit` | 500/day, then **429 until midnight** — locked every student out of signup and password reset | Still counted and logged, but exhaustion no longer fails the request. Gmail's own throttling produces a real delivery error instead. |
+| `email_daily_limit` | 500/day, then **429 until midnight** — locked every student out of signup and password reset | Counted durably; at the ceiling, code sends **stop**: register/resend answer 503 `email_delivery_failed`, reset codes are not staged. (For a while sends continued past the cap uncounted once the counter froze at 500 — the counter now gates again, with an honest error instead of a false success.) |
 | `MAX_VERIFY_ATTEMPTS` / `MAX_RESET_ATTEMPTS` | 5 per code | Removed; see §3 |
 | `limit_concurrency` | 50 — answered 503 as soon as the count was reached | None |
 | `timeout_keep_alive` | 15 s | 75 s |
@@ -130,7 +139,7 @@ resumes after an interruption.
 | Limit | Value | Where | Effect |
 | --- | --- | --- | --- |
 | Login limiter | 10 per 60 s per email (`ip_limit=0`) | `routers/auth.py` -> `rate_limit.limit_request` | 429 on the 11th attempt in the window (§2) |
-| Reset-code lockout | 25 wrong codes per rolling 6 h per account | `routers/auth.py` (`RESET_LOCKOUT_ATTEMPTS`) | Further verify/reset attempts and new codes refused until the window passes (§3) |
+| Reset-code lockout | 25 wrong codes per rolling 6 h per account | `routers/auth.py` (`RESET_LOCKOUT_ATTEMPTS`) | Wrong reset guesses refused with 429 until the window passes; a correct code always succeeds (§3) |
 | Auth code TTL | 10 minutes | `routers/auth.py` (`CODE_TTL_MINUTES`) | Code expires; request a fresh one |
 | Request body (global) | 64 KiB | `main.py` (`MAX_REQUEST_BODY_BYTES`) | 413 on larger JSON bodies |
 | Broadcast-image route body | 1.1 MB | `main.py` (`MAX_IMAGE_UPLOAD_BODY_BYTES`) | 413 on larger uploads (owner-only route) |
@@ -142,8 +151,8 @@ resumes after an interruption.
 | File-id length | max 256 chars | Panel `MAX_FILE_ID`; Worker `FILE_ID_PATTERN` | Longer ids rejected (404/400); real library ids are far shorter |
 
 Soft limits that never deny a download: the Gmail mirror counter
-(`email_daily_limit`, 500/day — counted and warned at 400, but sending is
-still attempted past it), the panel disk-cache size (2 GB cap with
+(`email_daily_limit`, 500/day — counted, warned at 400, and sends stop at
+500), the panel disk-cache size (2 GB cap with
 oldest-first eviction; oversized files are served uncached), and listing
 cache staleness (6 h TTL with a 30-minute stale-serve window while the
 library rebuilds in the background).
