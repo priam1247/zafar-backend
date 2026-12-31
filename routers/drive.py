@@ -389,12 +389,14 @@ def list_papers(
     if q:
         ql = _normalise_for_search(q)
         files = [f for f in files if ql in _normalise_for_search(f["name"])]
-    pdf_files = [f for f in files if f.get("mimeType") == "application/pdf"]
+    # Shelves carry documents (PDF/Word/PowerPoint/Excel/text), not only
+    # PDFs -- see drime_service.DOCUMENT_MIME_TYPES.
+    doc_files = [f for f in files if drime_service.is_document_mime(f.get("mimeType"))]
     # Sort *before* slicing: offset/limit is meaningless on an unordered list,
     # and page boundaries would otherwise differ between requests as the
     # Drime cache refreshes.
-    pdf_files = _sorted_papers(pdf_files, sort)
-    total_count = len(pdf_files)
+    doc_files = _sorted_papers(doc_files, sort)
+    total_count = len(doc_files)
     # Keep real, server-side zero-result search terms for the admin upload
     # queue. Store no account identity or token; the query is bounded. Only
     # zero-result terms: the privacy notice promises exactly that, and a
@@ -433,7 +435,7 @@ def list_papers(
             db.add(SearchLog(q=query, results=total_count, section=section, count=1))
         db.commit()
     response.headers["X-Total-Count"] = str(total_count)
-    pdf_files = pdf_files[offset:offset + limit]
+    doc_files = doc_files[offset:offset + limit]
     return [
         PaperOut(
             id=f["id"],
@@ -441,7 +443,7 @@ def list_papers(
             category=f.get("category"),
             size_bytes=int(f["size"]) if f.get("size") else None,
         )
-        for f in pdf_files
+        for f in doc_files
     ]
 
 
@@ -464,7 +466,7 @@ def list_categories(
         {
             f["category"].strip()
             for f in files
-            if f.get("mimeType") == "application/pdf"
+            if drime_service.is_document_mime(f.get("mimeType"))
             and isinstance(f.get("category"), str)
             and f["category"].strip()
         },
@@ -501,7 +503,7 @@ def home_summary(
     for section in SECTIONS:
         try:
             files = _list_section_files(section)
-            pdf_files[section] = [f for f in files if f.get("mimeType") == "application/pdf"]
+            pdf_files[section] = [f for f in files if drime_service.is_document_mime(f.get("mimeType"))]
         except Exception as exc:  # noqa: BLE001 - the other sections still answer
             logger.warning("Library section %s unavailable for landing summary: %s", section, exc)
             errors.append(exc)
@@ -688,7 +690,10 @@ def get_download_url(
     except Exception:
         logger.exception("Library listing failed")
         raise APIError(status_code=502, detail="The library could not be reached.", code="library_unreachable")
-    if meta is None:
+    if meta is None or not drime_service.is_document_mime(meta.get("mimeType")):
+        # Not a shelved document (missing, or a non-document file that
+        # happens to sit in the folder): minting refuses exactly like a
+        # missing file, so downloads only ever serve shelved documents.
         raise APIError(status_code=404, detail="File not found in this section", code="file_missing")
 
     # A ticket is free: it only proves the file exists and the caller may ask
@@ -727,7 +732,11 @@ def get_download_url(
     db.commit()
     download_id = download.id
 
-    name = meta["name"] if meta["name"].lower().endswith(".pdf") else meta["name"] + ".pdf"
+    raw_name = meta["name"]
+    suffix = raw_name.rsplit(".", 1)[-1].casefold() if "." in raw_name else ""
+    # Keep real document extensions (".docx" must not become ".docx.pdf");
+    # extensionless Drime names are legacy PDFs and gain ".pdf" as before.
+    name = raw_name if suffix in drime_service.DOCUMENT_EXTENSIONS else raw_name + ".pdf"
     return DownloadUrlOut(
         download_id=download_id,
         url=make_signed_download_url(

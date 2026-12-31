@@ -481,6 +481,36 @@ def _is_folder(entry: dict[str, Any]) -> bool:
     )
 
 
+# Document types the shelves carry. The library used to be PDF-only,
+# which silently dropped every Word/PowerPoint/Excel study file in
+# Drime; the shelves now carry the common office/text document mimes
+# (panel_downloader mirrors this set for its non-document counter).
+DOCUMENT_MIME_TYPES = frozenset({
+    "application/pdf",
+    "application/msword",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.ms-powerpoint",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.ms-excel",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.oasis.opendocument.text",
+    "application/vnd.oasis.opendocument.spreadsheet",
+    "application/vnd.oasis.opendocument.presentation",
+    "application/rtf",
+    "text/plain",
+})
+
+DOCUMENT_EXTENSIONS = frozenset({
+    "pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx",
+    "odt", "ods", "odp", "rtf", "txt",
+})
+
+
+def is_document_mime(mime_type) -> bool:
+    """True when a normalised mime type belongs on a shelf."""
+    return (mime_type or "").split(";")[0].strip().lower() in DOCUMENT_MIME_TYPES
+
+
 def _normalise_file(entry: dict[str, Any], category: str | None) -> dict[str, Any] | None:
     file_hash = entry.get("hash") or entry.get("file_hash") or entry.get("download_hash")
     if not isinstance(file_hash, str) or not file_hash:
@@ -501,7 +531,11 @@ def _normalise_file(entry: dict[str, Any], category: str | None) -> dict[str, An
         return None
     name = name.strip()
     extension = str(entry.get("extension") or "").casefold().lstrip(".")
-    mime_type = entry.get("mime") or entry.get("mimeType") or entry.get("mime_type") or mimetypes.guess_type(name)[0]
+    mime_type = entry.get("mime") or entry.get("mimeType") or entry.get("mime_type")
+    if not mime_type or mime_type == "application/octet-stream":
+        # Drime hands out octet-stream for plenty of real documents; the
+        # filename guess is more truthful than the generic bucket.
+        mime_type = mimetypes.guess_type(name)[0] or mime_type
     if not mime_type and extension == "pdf":
         mime_type = "application/pdf"
     mime_type = mime_type or "application/octet-stream"
