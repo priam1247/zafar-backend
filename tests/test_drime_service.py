@@ -369,3 +369,54 @@ def test_second_drime_account_merges_into_the_same_sections(monkeypatch):
     assert primary["primary-hash"]["drime_account"] == "drime2"
     # Neither account has a marking-keys folder in this fixture.
     assert marking == []
+
+
+def test_listing_build_logs_each_account_with_its_file_count(monkeypatch, caplog):
+    """Every listing (re)build logs one line per account with its file
+    count, so the backend log shows whether both accounts listed -- a
+    missing second account is the absence of its line, not a silent
+    empty shelf."""
+    import logging
+
+    import drime_service
+    from config import settings
+
+    monkeypatch.setattr(settings, "drime_api_key", "key-troy")
+    monkeypatch.setattr(settings, "drime2_api_key", "key-secondary")
+    drime_service.clear_cache()
+
+    def folder(fid, name):
+        return {"id": str(fid), "name": name, "type": "folder"}
+
+    def file(name, file_hash):
+        return {"name": name, "type": "file", "mime": "application/pdf",
+                "file_size": 10, "hash": file_hash}
+
+    troy = {
+        "1476647325": [folder(2, "Past Papers")],
+        "2": [file("Troy Paper.pdf", "troy-hash")],
+    }
+    secondary = {
+        "1016158780": [folder(30, "Mock")],
+        "30": [file("Mock Paper.pdf", "mock-hash"),
+               file("Mock Paper 2.pdf", "mock2-hash")],
+    }
+
+    def fake_get(url, headers=None, params=None, timeout=None):
+        auth = (headers or {}).get("Authorization", "")
+        book = troy if auth == "Bearer key-troy" else secondary
+        return SimpleNamespace(
+            status_code=200,
+            json=lambda: {"data": book.get(str(params["folderId"]), [])},
+        )
+
+    monkeypatch.setattr(drime_service.requests, "get", fake_get)
+    try:
+        with caplog.at_level(logging.INFO, logger="drime_service"):
+            merged = drime_service.list_section_files("papers")
+    finally:
+        drime_service.clear_cache()
+
+    assert {i["drime_hash"] for i in merged} == {"troy-hash", "mock-hash", "mock2-hash"}
+    assert "account=drime (troy website) section=papers files=1" in caplog.text
+    assert "account=drime2 (secondary school BOOKS) section=papers files=2" in caplog.text

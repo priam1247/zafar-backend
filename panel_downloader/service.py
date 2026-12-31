@@ -493,19 +493,38 @@ def open_drime(config: Config, file_id: str, range_header: str | None) -> Upstre
     next account's key. Every other failure (outage, range error, HTML
     error page) is authoritative and raised as before.
     """
-    keys = config.drime_api_keys()
-    if not keys:
+    # Slot order is this host's own numbering: 1 is DRIME_API_KEY
+    # (secondary school BOOKS), 2 is DRIME2_API_KEY (troy website) -- the
+    # reverse of the backend's numbering, which is exactly why the log
+    # names the account instead of trusting the reader to know. The slot
+    # number survives filtering, so "account 2" always means the second
+    # configured slot even when the first key is empty. Identical keys
+    # pasted into both slots are tried once, as before.
+    slots = (
+        (1, "secondary school BOOKS", config.drime_api_key),
+        (2, "troy website", config.drime2_api_key),
+    )
+    attempts: list[tuple[int, str, str]] = []
+    seen_keys: set[str] = set()
+    for number, label, api_key in slots:
+        if api_key and api_key not in seen_keys:
+            seen_keys.add(api_key)
+            attempts.append((number, label, api_key))
+    if not attempts:
         raise UpstreamError("Drime is not configured on this host", 503)
-    for index, api_key in enumerate(keys):
+    for position, (number, label, api_key) in enumerate(attempts):
         try:
-            return _open_drime_with_key(config, api_key, file_id, range_header)
+            upstream = _open_drime_with_key(config, api_key, file_id, range_header)
         except UpstreamError as exc:
-            if exc.upstream_status not in (401, 403, 404) or index == len(keys) - 1:
+            if exc.upstream_status not in (401, 403, 404) or position == len(attempts) - 1:
                 raise
             logger.info(
-                "Drime account %d does not hold %s (HTTP %s); trying the next account",
-                index + 1, file_id, exc.upstream_status,
+                "Drime account %d (%s) does not hold %s (HTTP %s); trying the next account",
+                number, label, file_id, exc.upstream_status,
             )
+            continue
+        logger.info("serving %s via Drime account %d (%s)", file_id, number, label)
+        return upstream
     raise UpstreamError("Drime is not configured on this host", 503)  # unreachable
 
 
