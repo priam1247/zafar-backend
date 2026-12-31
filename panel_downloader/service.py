@@ -37,6 +37,7 @@ import logging
 import mimetypes
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -51,11 +52,12 @@ DEFAULT_DRIME_API = "https://app.drime.cloud/api/v1"
 # BOOKS, account 2 is troy website. Defaults match the backend's roots.
 DEFAULT_BOOKS_ROOT_ID = "1016158780"
 DEFAULT_TROY_ROOT_ID = "1476647325"
+DEFAULT_LIBRARY_TTL_SECONDS = 3600  # library snapshot freshness window
 CHUNK = 64 * 1024
 CLAIM_TIMEOUT = 10.0
 # Bump on every panel code change: /healthz reports it, which is the only way
 # to confirm from a browser that a manual upload actually landed.
-PANEL_CODE_VERSION = 3
+PANEL_CODE_VERSION = 4
 # Pauses before claim retries (total attempts = 1 + len(...)). The backend
 # sleeps on its free tier, so the first claim after a wake-up often fails
 # while it boots; the claim is idempotent, so repeating it is safe.
@@ -104,6 +106,8 @@ class Config:
     # on the backend.
     drime_books_root_id: str = DEFAULT_BOOKS_ROOT_ID
     drime_troy_root_id: str = DEFAULT_TROY_ROOT_ID
+    # How long a library snapshot counts as fresh before a rebuild is due.
+    library_ttl_seconds: int = DEFAULT_LIBRARY_TTL_SECONDS
 
     @property
     def ready(self) -> bool:
@@ -192,6 +196,9 @@ def config_from(env: dict[str, str] | None = None, env_file: str | None = None) 
         drime_workspace_id=get("DRIME_WORKSPACE_ID", "0") or "0",
         drime_books_root_id=get("DRIME_BOOKS_ROOT_ID", DEFAULT_BOOKS_ROOT_ID),
         drime_troy_root_id=get("DRIME_TROY_ROOT_ID", DEFAULT_TROY_ROOT_ID),
+        library_ttl_seconds=_env_int(
+            get, "PANEL_LIBRARY_TTL_SECONDS", DEFAULT_LIBRARY_TTL_SECONDS
+        ),
         cache_dir=get("PANEL_CACHE_DIR")
         or os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache"),
         cache_max_bytes=max(
@@ -584,19 +591,27 @@ def _is_folder_entry(entry: dict) -> bool:
     )
 
 
-def _listing_entries(payload: object) -> list[dict]:
-    """The entry list inside a Drime listing payload, tolerating the
-    shapes the backend's listing accepts (bare list, or entries under
-    data/entries/files, possibly nested). Anything else is a failure
-    the caller reports -- a health check must not guess."""
+def _listing_entries_meta(payload: object) -> tuple[list[dict], dict]:
+    """Entries plus pagination meta from a Drime listing payload,
+    tolerating the shapes the backend's listing accepts (bare list, or
+    entries under data/entries/files, possibly nested). Anything else
+    is a failure the caller reports -- a health check must not guess."""
     data = payload
+    meta: dict = {}
     for _ in range(3):
         if isinstance(data, list):
-            return [row for row in data if isinstance(row, dict)]
+            return [row for row in data if isinstance(row, dict)], meta
         if not isinstance(data, dict):
             break
+        if isinstance(data.get("meta"), dict):
+            meta = data["meta"]
         data = data.get("data", data.get("entries", data.get("files", [])))
     raise ValueError("Drime API response did not contain a file list")
+
+
+def _listing_entries(payload: object) -> list[dict]:
+    entries, _meta = _listing_entries_meta(payload)
+    return entries
 
 
 def _probe_drime_root(config: Config, api_key: str, root_id: str) -> list[str]:
@@ -673,6 +688,265 @@ def check_drime_accounts(config: Config) -> None:
         if len(folders) > 12:
             names += ", ..."
         logger.info("%s OK -- root %s lists %d folders: %s", prefix, root_id, len(folders), names)
+
+
+# --- library snapshot ---------------------------------------------------------
+# The panel is the beefy host (gigabytes of RAM/disk, always on), so it --
+# not the tiny backend instance -- does the recursive Drime scans. It
+# persists one JSON snapshot (raw entry fields with folder paths, tagged
+# with the *backend's* account ids) and serves it to the backend over an
+# authenticated endpoint; the backend maps it to shelves with its usual
+# logic. Freshness: rebuilt at most every library_ttl_seconds; stale
+# copies are served while a rebuild runs, and a copy on disk survives
+# panel restarts.
+
+_LIBRARY_FEED_MESSAGE = b"panel-library-feed-v1"
+_LIBRARY_SCAN_TIMEOUT = 30.0
+_LIBRARY_MAX_ENTRIES = 100_000  # sanity cap: a runaway walk must fail, not OOM
+_SNAPSHOT_FIELDS = (
+    "hash", "file_hash", "download_hash",
+    "name", "file_name", "display_name", "original_name",
+    "extension", "mime", "mimeType", "mime_type", "file_size",
+)
+
+_snapshot_lock = threading.Lock()
+_snapshot_ram: dict | None = None
+_snapshot_building = False
+
+
+class LibrarySnapshotError(RuntimeError):
+    """No snapshot could be built or loaded; the backend falls back to
+    walking Drime itself."""
+
+
+def library_feed_token(secret: str) -> str:
+    """Bearer token for the library feed endpoint, derived from the shared
+    signing secret so no second secret has to be configured anywhere.
+    Rotating STREAM_DL_SECRET/DOWNLOAD_SIGNING_SECRET rotates this too,
+    and the two sides match exactly when the signing secrets match."""
+    return hmac.new(secret.encode(), _LIBRARY_FEED_MESSAGE, hashlib.sha256).hexdigest()
+
+
+def verify_library_token(secret: str, provided: str) -> bool:
+    return bool(secret and provided) and hmac.compare_digest(library_feed_token(secret), provided)
+
+
+def _list_children(config: Config, api_key: str, folder_id: str) -> list[dict]:
+    """All children of one folder, paginated like the backend's listing."""
+    entries: list[dict] = []
+    for page in range(1, 10_000):
+        query = urllib.parse.urlencode({
+            "folderId": folder_id,
+            "workspaceId": config.drime_workspace_id,
+            "perPage": 100,
+            "page": page,
+        })
+        request = urllib.request.Request(
+            f"{config.drime_api_base}/drive/file-entries?{query}",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Accept": "application/json",
+                "User-Agent": BROWSER_UA,
+            },
+        )
+        raw = open_upstream(request, _LIBRARY_SCAN_TIMEOUT)
+        try:
+            body = raw.read() or b""
+        finally:
+            raw.close()
+        page_entries, meta = _listing_entries_meta(json.loads(body.decode("utf-8", "replace")))
+        entries.extend(page_entries)
+        last_page = meta.get("last_page") or meta.get("lastPage")
+        if last_page is not None:
+            if page >= int(last_page):
+                return entries
+        elif len(page_entries) < 100:
+            return entries
+    raise LibrarySnapshotError("Drime listing did not terminate while paging one folder")
+
+
+def _scan_account(
+    config: Config, api_key: str, root_id: str, backend_account_id: str
+) -> list[dict]:
+    """Every file under one account's root, recursively, as snapshot items:
+    the raw entry fields the backend's normaliser needs, the folder path
+    from the root, and the backend's account id for the file."""
+    items: list[dict] = []
+    stack: list[tuple[str, tuple[str, ...]]] = [(root_id, ())]
+    visited: set[str] = set()
+    while stack:
+        folder_id, path = stack.pop()
+        if folder_id in visited:
+            continue
+        visited.add(folder_id)
+        for entry in _list_children(config, api_key, folder_id):
+            name = str(entry.get("name") or entry.get("file_name") or "").strip()
+            if _is_folder_entry(entry):
+                child_id = entry.get("id")
+                if name and child_id is not None:
+                    stack.append((str(child_id), (*path, name)))
+                continue
+            if len(items) >= _LIBRARY_MAX_ENTRIES:
+                raise LibrarySnapshotError("library scan exceeded the entry cap")
+            items.append({
+                "account_id": backend_account_id,
+                "path": list(path),
+                "entry": {field: entry[field] for field in _SNAPSHOT_FIELDS if field in entry},
+            })
+    return items
+
+
+def _build_library_snapshot(config: Config) -> dict:
+    """One full scan of both accounts. A failed account is recorded and
+    skipped -- the snapshot then says so explicitly (accounts_failed)
+    instead of pretending its shelf is empty."""
+    entries: list[dict] = []
+    failed: list[str] = []
+    ok: list[str] = []
+    for number, label, api_key, root_id in config.account_slots():
+        # Snapshot items carry the backend's account ids (panel slot 1 is
+        # BOOKS = backend "drime2"; slot 2 is troy website = "drime").
+        backend_id = "drime2" if number == 1 else "drime"
+        if not api_key:
+            continue
+        try:
+            scanned = _scan_account(config, api_key, root_id, backend_id)
+        except Exception as exc:  # noqa: BLE001 - one bad account must not sink the snapshot
+            failed.append(backend_id)
+            logger.warning(
+                "library snapshot: account %d (%s) scan failed: %s",
+                number, label, _summarise_detail(str(exc)) or type(exc).__name__,
+            )
+            continue
+        ok.append(backend_id)
+        entries.extend(scanned)
+        logger.info(
+            "library snapshot: account %d (%s) scanned %d files",
+            number, label, len(scanned),
+        )
+    if not ok:
+        raise LibrarySnapshotError("no Drime account could be scanned")
+    return {
+        "generated_at": int(time.time()),
+        "accounts_ok": ok,
+        "accounts_failed": failed,
+        "entries": entries,
+    }
+
+
+def _snapshot_disk_path(config: Config) -> str:
+    return os.path.join(config.cache_dir, "library-snapshot.json")
+
+
+def _load_snapshot_disk(config: Config) -> dict | None:
+    try:
+        with open(_snapshot_disk_path(config), encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict) or not isinstance(payload.get("entries"), list):
+        return None
+    return payload
+
+
+def _store_snapshot(config: Config, snapshot: dict) -> None:
+    global _snapshot_ram
+    tmp_path = _snapshot_disk_path(config) + ".tmp"
+    try:
+        os.makedirs(config.cache_dir, exist_ok=True)
+        with open(tmp_path, "w", encoding="utf-8") as handle:
+            json.dump(snapshot, handle)
+        os.replace(tmp_path, _snapshot_disk_path(config))
+    except OSError as exc:
+        logger.warning(
+            "library snapshot: could not persist to disk: %s", _summarise_detail(str(exc))
+        )
+    with _snapshot_lock:
+        _snapshot_ram = snapshot
+
+
+def _snapshot_fresh(config: Config, snapshot: dict | None) -> bool:
+    if not snapshot:
+        return False
+    generated_at = snapshot.get("generated_at") or 0
+    return (time.time() - generated_at) < max(config.library_ttl_seconds, 0)
+
+
+def _rebuild_snapshot(config: Config) -> None:
+    global _snapshot_building
+    try:
+        snapshot = _build_library_snapshot(config)
+        _store_snapshot(config, snapshot)
+        logger.info(
+            "library snapshot rebuilt: %d entries (accounts ok=%s failed=%s)",
+            len(snapshot["entries"]),
+            ",".join(snapshot["accounts_ok"]) or "-",
+            ",".join(snapshot["accounts_failed"]) or "-",
+        )
+    except Exception as exc:  # noqa: BLE001 - logged; stale copies keep serving
+        logger.error(
+            "library snapshot rebuild failed: %s",
+            _summarise_detail(str(exc)) or type(exc).__name__,
+        )
+    finally:
+        with _snapshot_lock:
+            _snapshot_building = False
+
+
+def _kick_snapshot_rebuild(config: Config) -> None:
+    global _snapshot_building
+    with _snapshot_lock:
+        if _snapshot_building:
+            return
+        _snapshot_building = True
+    threading.Thread(target=_rebuild_snapshot, args=(config,), daemon=True).start()
+
+
+def get_library_snapshot(config: Config, force: bool = False) -> dict:
+    """The current snapshot, building or refreshing as needed.
+
+    Fresh copy -> returned as-is. Stale copy -> returned immediately
+    while one background rebuild runs (stale-while-revalidate). No copy
+    anywhere -> built synchronously (the first ever request; boot-time
+    pre-build normally makes this unreachable). Raises
+    LibrarySnapshotError when nothing can be served.
+    """
+    global _snapshot_ram
+    with _snapshot_lock:
+        ram = _snapshot_ram
+    if force:
+        snapshot = _build_library_snapshot(config)
+        _store_snapshot(config, snapshot)
+        return snapshot
+    if _snapshot_fresh(config, ram):
+        return ram
+    disk = _load_snapshot_disk(config)
+    if _snapshot_fresh(config, disk):
+        with _snapshot_lock:
+            _snapshot_ram = disk
+        return disk
+    stale = ram or disk
+    if stale is not None:
+        _kick_snapshot_rebuild(config)
+        return stale
+    snapshot = _build_library_snapshot(config)
+    _store_snapshot(config, snapshot)
+    return snapshot
+
+
+def warm_library_snapshot(config: Config) -> None:
+    """Boot-time pre-build: kick a background rebuild when no fresh
+    snapshot exists, so the backend's first feed fetch is already warm."""
+    try:
+        with _snapshot_lock:
+            ram = _snapshot_ram
+        if _snapshot_fresh(config, ram):
+            return
+        if _snapshot_fresh(config, _load_snapshot_disk(config)):
+            return
+        _kick_snapshot_rebuild(config)
+    except Exception as exc:  # noqa: BLE001 - warming must never break boot
+        logger.warning("library snapshot warm-up failed: %s", type(exc).__name__)
 
 
 def _open_drime_with_key(config: Config, api_key: str, file_id: str,

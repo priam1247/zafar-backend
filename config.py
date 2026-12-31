@@ -106,6 +106,10 @@ class Settings(BaseSettings):
     export_signing_secret: str = ""
     export_link_ttl_seconds: int = 300
     library_cache_ttl_seconds: int = 21600  # 6 hours
+    # Panel library feed: when set, shelf listings are mapped from the
+    # panel downloader's snapshot (scanned on the panel's hardware)
+    # instead of walking Drime from this host. Empty = direct walks.
+    panel_library_feed_url: str = ""
 
     smtp_host: str = "smtp.gmail.com"
     smtp_port: int = 587

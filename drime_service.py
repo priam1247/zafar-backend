@@ -7,6 +7,8 @@ browser clients.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import itertools
 import logging
 import mimetypes
@@ -275,9 +277,12 @@ def _walk(folder_id: str, folder_name: str, path: tuple[str, ...], depth: int, o
                 output.append(normalized)
 
 
-def _build_section_files(root_id: str, section: str, account: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-    """Walk only the Drime root folders belonging to the requested section."""
-    api_key = (account or {}).get("api_key")
+def _section_candidate_names(section: str, account: dict[str, Any] | None) -> set[str]:
+    """Top-level folder names that belong to a section, for one account.
+
+    Shared by the direct Drime walk and the panel-snapshot mapping so
+    both paths slice shelves identically.
+    """
     section_names = {
         name: _folder_names(name, account)
         for name in ("papers", "primary", "books", "notes", "marking-keys")
@@ -290,10 +295,16 @@ def _build_section_files(root_id: str, section: str, account: dict[str, Any] | N
         # Marking folders may be nested below a Past Papers folder, or directly
         # below the Drime root. Inspect only those known paper roots plus any
         # directly named marking-key roots, not Books, Notes, or Primary.
-        candidate_names = set(section_names["marking-keys"])
-        candidate_names.update(section_names["papers"])
-    else:
-        candidate_names = section_names[section]
+        candidates = set(section_names["marking-keys"])
+        candidates.update(section_names["papers"])
+        return candidates
+    return section_names[section]
+
+
+def _build_section_files(root_id: str, section: str, account: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Walk only the Drime root folders belonging to the requested section."""
+    api_key = (account or {}).get("api_key")
+    candidate_names = _section_candidate_names(section, account)
 
     results: list[dict[str, Any]] = []
     seen_hashes: set[str] = set()
@@ -355,6 +366,139 @@ def _list_account_section_files(account: dict[str, Any], section: str,
         return list(files)
 
 
+# --- panel library feed -------------------------------------------------------
+# When PANEL_LIBRARY_FEED_URL is set, listings come from the panel
+# downloader's snapshot (scanned on the panel's hardware) instead of
+# walking Drime from this host. The backend only maps snapshot entries
+# to shelves -- cheap dict work, no network -- and any feed failure
+# falls back to the direct walk below, so the feed can only ever make
+# listings faster, never emptier.
+
+FEED_POLL_SECONDS = 300  # how often this host re-polls the panel snapshot
+_feed_lock = threading.Lock()
+_feed_cache: tuple[float, dict[str, Any]] | None = None
+
+
+class _FeedUnavailable(RuntimeError):
+    """The panel feed cannot serve a usable snapshot right now; the
+    caller falls back to walking Drime directly."""
+
+
+def _panel_feed_token() -> str:
+    """Bearer token for the panel's /library.json, derived from the shared
+    signing secret exactly as the panel derives it (see
+    panel_downloader.service.library_feed_token)."""
+    return hmac.new(
+        settings.download_signing_secret.encode(),
+        b"panel-library-feed-v1",
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _fetch_library_feed(force_refresh: bool = False) -> dict[str, Any]:
+    """The panel's library snapshot, poll-limited by a short RAM cache.
+
+    Raises _FeedUnavailable on any transport/HTTP/shape problem, and on
+    a snapshot that does not cover every configured account -- a
+    partial snapshot must fall back loudly, not masquerade as an empty
+    shelf.
+    """
+    global _feed_cache
+    now = time.monotonic()
+    with _feed_lock:
+        hit = _feed_cache
+    if not force_refresh and hit and now - hit[0] < FEED_POLL_SECONDS:
+        return hit[1]
+
+    base = settings.panel_library_feed_url.rstrip("/")
+    url = f"{base}/library.json" + ("?refresh=1" if force_refresh else "")
+    try:
+        response = requests.get(
+            url,
+            headers={
+                "Authorization": f"Bearer {_panel_feed_token()}",
+                "Accept": "application/json",
+            },
+            timeout=180,
+        )
+    except requests.RequestException as exc:
+        raise _FeedUnavailable("panel feed unreachable") from exc
+    if response.status_code == 403:
+        raise _FeedUnavailable("panel feed rejected our token (signing secret mismatch?)")
+    if response.status_code != 200:
+        raise _FeedUnavailable(f"panel feed answered HTTP {response.status_code}")
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise _FeedUnavailable("panel feed returned invalid JSON") from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("entries"), list):
+        raise _FeedUnavailable("panel feed payload has no entries list")
+    failed = payload.get("accounts_failed") or []
+    if failed:
+        raise _FeedUnavailable(f"panel scan failed for account(s): {', '.join(failed)}")
+    configured = {a["id"] for a in _accounts() if a["api_key"]}
+    ok = set(payload.get("accounts_ok") or [])
+    if not configured.issubset(ok):
+        missing = ", ".join(sorted(configured - ok)) or "-"
+        raise _FeedUnavailable(f"panel snapshot missing configured account(s): {missing}")
+    with _feed_lock:
+        _feed_cache = (time.monotonic(), payload)
+    return payload
+
+
+def _section_files_from_feed_entries(
+    entries: list[dict[str, Any]], account: dict[str, Any], section: str
+) -> list[dict[str, Any]]:
+    """Map one account's snapshot entries to a section's files, mirroring
+    _build_section_files' filtering so feed and direct-walk listings
+    agree: the top folder must be a candidate for the section,
+    marking-keys keeps only marking-looking paths, hashes are
+    de-duplicated within the account."""
+    candidates = _section_candidate_names(section, account)
+    results: list[dict[str, Any]] = []
+    seen_hashes: set[str] = set()
+    for item in entries:
+        path = item.get("path") or []
+        if not path or str(path[0]).strip().casefold() not in candidates:
+            continue
+        # Same category rule as _walk: the immediate parent folder when
+        # nested below the section folder, else None.
+        category = path[-1] if len(path) > 1 else None
+        normalised = _normalise_file(item.get("entry") or {}, category)
+        if not normalised:
+            continue
+        if section == "marking-keys" and not _MARKING_PATH.search(" / ".join(str(p) for p in path)):
+            continue
+        normalised["drime_path"] = tuple(path)
+        normalised["drime_account"] = account["id"]
+        if normalised["drime_hash"] not in seen_hashes:
+            seen_hashes.add(normalised["drime_hash"])
+            results.append(normalised)
+    return results
+
+
+def _section_files_from_feed(section: str, force_refresh: bool = False) -> list[dict[str, Any]]:
+    """One section mapped from the panel snapshot, merged across accounts
+    exactly like list_section_files' direct path."""
+    snapshot = _fetch_library_feed(force_refresh)
+    by_account: dict[str, list[dict[str, Any]]] = {}
+    for item in snapshot["entries"]:
+        if isinstance(item, dict):
+            by_account.setdefault(str(item.get("account_id")), []).append(item)
+    merged: list[dict[str, Any]] = []
+    seen_hashes: set[str] = set()
+    for account in _accounts():
+        if not account["api_key"]:
+            continue
+        for item in _section_files_from_feed_entries(
+            by_account.get(account["id"], []), account, section
+        ):
+            if item["drime_hash"] not in seen_hashes:
+                seen_hashes.add(item["drime_hash"])
+                merged.append(item)
+    return merged
+
+
 def list_section_files(section: str, force_refresh: bool = False) -> list[dict[str, Any]]:
     """Return Drime files for one section, merged across configured accounts.
 
@@ -363,6 +507,10 @@ def list_section_files(section: str, force_refresh: bool = False) -> list[dict[s
     uploaded twice) appears once -- the first account's copy wins. Any
     account failing to list raises, exactly as the single-account version
     did: a half-empty shelf must be loud, not silent.
+
+    When a panel library feed is configured, listings are mapped from
+    the panel's snapshot instead of walking Drime from here; any feed
+    failure falls back to the direct walk below.
     """
     if section not in {"papers", "primary", "books", "notes", "marking-keys"}:
         return []
@@ -370,6 +518,14 @@ def list_section_files(section: str, force_refresh: bool = False) -> list[dict[s
     accounts = [a for a in _accounts() if a["api_key"]]
     if not accounts:
         return []
+
+    if settings.panel_library_feed_url:
+        try:
+            return _section_files_from_feed(section, force_refresh)
+        except _FeedUnavailable as exc:
+            logger.warning(
+                "panel library feed unavailable (%s); listing Drime directly", exc
+            )
 
     merged: list[dict[str, Any]] = []
     seen_hashes: set[str] = set()
@@ -382,5 +538,8 @@ def list_section_files(section: str, force_refresh: bool = False) -> list[dict[s
     return merged
 
 def clear_cache() -> None:
+    global _feed_cache
     with _cache_lock:
         _cache.clear()
+    with _feed_lock:
+        _feed_cache = None

@@ -31,11 +31,14 @@ from panel_downloader.service import (
     content_disposition,
     cors_headers,
     expected_signature,
+    get_library_snapshot,
     handle_download,
     is_expired,
+    library_feed_token,
     load_env_file,
     open_drime,
     parse_range,
+    verify_library_token,
     verify_signature,
 )
 
@@ -555,6 +558,117 @@ def test_startup_drime_check_names_missing_key_and_failed_root(monkeypatch, capl
     assert "account 2 (troy website) NOT CONFIGURED" in caplog.text
     assert "account 1 (secondary school BOOKS) FAILED -- HTTP 403 Forbidden" in caplog.text
     assert "<html" not in caplog.text
+
+
+def test_library_feed_token_derivation_and_verify():
+    """The feed token is a deterministic derivation of the signing secret:
+    stable for the same secret, different for any other, and verifiable
+    in constant time."""
+    token = library_feed_token(SECRET)
+    assert token == library_feed_token(SECRET)
+    assert token != library_feed_token("other-secret")
+    assert verify_library_token(SECRET, token)
+    assert not verify_library_token(SECRET, "0" * 64)
+    assert not verify_library_token("", token)
+    assert not verify_library_token(SECRET, "")
+
+
+def test_library_snapshot_scans_both_accounts_under_backend_ids(tmp_path, monkeypatch):
+    """The snapshot walk tags entries with the *backend's* account ids
+    (panel slot 1 BOOKS is backend drime2), keeps only the fields the
+    backend normaliser needs, and persists to disk for later loads."""
+    import json
+    import urllib.parse
+
+    monkeypatch.setattr("panel_downloader.service._snapshot_ram", None)
+    monkeypatch.setattr("panel_downloader.service._snapshot_building", False)
+
+    troy = {
+        "1476647325": [{"id": "2", "name": "Past Papers", "type": "folder"}],
+        "2": [{"id": "21", "name": "MSCE Maneb", "type": "folder"}],
+        "21": [{"id": "99", "name": "Paper.pdf", "hash": "h1", "file_size": 10,
+                "mime": "application/pdf", "secret_blob": "x"}],
+    }
+    books = {
+        "1016158780": [{"id": "30", "name": "Mock", "type": "folder"}],
+        "30": [{"id": "31", "name": "Mock Paper.pdf", "hash": "h2", "file_size": 5}],
+    }
+
+    class FakeResponse:
+        status = 200
+        headers = {"Content-Type": "application/json"}
+
+        def __init__(self, payload):
+            self._payload = payload
+
+        def read(self, *a):
+            return self._payload
+
+        def close(self):
+            pass
+
+    def fake_urlopen(request, timeout=None):
+        auth = request.get_header("Authorization")
+        tree = books if auth == "Bearer drime-key" else troy
+        params = urllib.parse.parse_qs(urllib.parse.urlparse(request.full_url).query)
+        assert params["page"] == ["1"]
+        return FakeResponse(json.dumps({"data": tree.get(params["folderId"][0], [])}).encode())
+
+    monkeypatch.setattr("panel_downloader.service.open_upstream", fake_urlopen)
+    cfg = config(drime2_api_key="key-two", cache_dir=str(tmp_path))
+    snapshot = get_library_snapshot(cfg, force=True)
+
+    by_hash = {i["entry"]["hash"]: i for i in snapshot["entries"]}
+    assert by_hash["h1"]["account_id"] == "drime"
+    assert by_hash["h1"]["path"] == ["Past Papers", "MSCE Maneb"]
+    assert by_hash["h2"]["account_id"] == "drime2"
+    assert by_hash["h2"]["path"] == ["Mock"]
+    assert "secret_blob" not in by_hash["h1"]["entry"]
+    assert snapshot["accounts_failed"] == []
+    assert set(snapshot["accounts_ok"]) == {"drime", "drime2"}
+
+    # Second load comes from the disk copy: RAM cleared and any further
+    # network fetch would explode.
+    monkeypatch.setattr("panel_downloader.service._snapshot_ram", None)
+
+    def boom(request, timeout=None):
+        raise AssertionError("should not fetch")
+
+    monkeypatch.setattr("panel_downloader.service.open_upstream", boom)
+    assert get_library_snapshot(cfg)["entries"] == snapshot["entries"]
+
+
+def test_library_snapshot_records_failed_account_and_keeps_the_other(tmp_path, monkeypatch):
+    """One account refusing to list is recorded in accounts_failed while
+    the other account still scans -- partial, but labelled."""
+    import io
+
+    monkeypatch.setattr("panel_downloader.service._snapshot_ram", None)
+    monkeypatch.setattr("panel_downloader.service._snapshot_building", False)
+
+    class FakeResponse:
+        status = 200
+        headers = {"Content-Type": "application/json"}
+
+        def read(self, *a):
+            return b'{"data": []}'
+
+        def close(self):
+            pass
+
+    def fake_urlopen(request, timeout=None):
+        if request.get_header("Authorization") == "Bearer drime-key":
+            raise urllib.error.HTTPError(
+                request.full_url, 403, "Forbidden", {},
+                io.BytesIO(b"<title>Forbidden</title>"))
+        return FakeResponse()
+
+    monkeypatch.setattr("panel_downloader.service.open_upstream", fake_urlopen)
+    cfg = config(drime2_api_key="key-two", cache_dir=str(tmp_path))
+    snapshot = get_library_snapshot(cfg, force=True)
+    assert snapshot["accounts_failed"] == ["drime2"]
+    assert snapshot["accounts_ok"] == ["drime"]
+    assert snapshot["entries"] == []
 
 
 def test_the_request_looks_like_the_one_that_already_works(monkeypatch):

@@ -8,6 +8,7 @@ plumbing.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sys
@@ -34,7 +35,10 @@ try:
         check_drime_accounts,
         config_from,
         cors_headers,
+        get_library_snapshot,
         handle_download,
+        verify_library_token,
+        warm_library_snapshot,
     )
 except ModuleNotFoundError:
     sys.path.insert(0, _HERE)
@@ -44,7 +48,10 @@ except ModuleNotFoundError:
         check_drime_accounts,
         config_from,
         cors_headers,
+        get_library_snapshot,
         handle_download,
+        verify_library_token,
+        warm_library_snapshot,
     )
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
@@ -64,6 +71,34 @@ try:
     check_drime_accounts(_config())
 except Exception as exc:  # noqa: BLE001 - reporting must never block boot
     logger.warning("Drime startup check failed: %s", type(exc).__name__)
+try:
+    warm_library_snapshot(_config())
+except Exception as exc:  # noqa: BLE001 - warming must never block boot
+    logger.warning("library snapshot warm-up failed: %s", type(exc).__name__)
+
+
+def _library_feed_response(request, config):
+    """GET /library.json -- the panel's Drime snapshot for the backend.
+
+    Authenticated with a token derived from STREAM_DL_SECRET (see
+    service.library_feed_token), so the endpoint is useless to anyone
+    who does not already hold the signing secret, and rotating that
+    secret rotates this too. `?refresh=1` forces a synchronous rebuild
+    (admin refresh); plain calls serve fresh-or-stale snapshots.
+    """
+    provided = request.headers.get("Authorization") or ""
+    token = provided[7:] if provided[:7].lower() == "bearer " else ""
+    if not verify_library_token(config.secret, token):
+        return Response('{"detail":"Forbidden"}', status=403, mimetype="application/json")
+    force = (request.args.get("refresh") or "") == "1"
+    try:
+        snapshot = get_library_snapshot(config, force=force)
+    except Exception as exc:  # noqa: BLE001 - reported, never leaked to the client
+        logger.warning("library feed unavailable: %s", type(exc).__name__)
+        return Response(
+            '{"detail":"Library snapshot unavailable"}', status=502, mimetype="application/json"
+        )
+    return Response(json.dumps(snapshot), status=200, mimetype="application/json")
 
 
 def application(environ, start_response):
@@ -101,6 +136,9 @@ def application(environ, start_response):
         return Response(body, status=200 if ready else 503, mimetype="application/json")(
             environ, start_response
         )
+
+    if request.method == "GET" and path == "/library.json":
+        return _library_feed_response(request, config)(environ, start_response)
 
     parts = path.split("/")
     # /dl/drime/{file_id} -- the only download source left.
