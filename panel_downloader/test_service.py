@@ -857,7 +857,7 @@ def test_library_scan_diagnostics_count_shelf_exclusions(tmp_path, monkeypatch, 
         "2": [
             {"id": "20", "name": "Paper.pdf", "hash": "dup-hash", "file_size": 1},
             {"id": "21", "name": "Paper Copy.pdf", "hash": "dup-hash", "file_size": 1},
-            {"id": "22", "name": "Hashless.pdf", "file_size": 1},
+            {"id": "22", "name": "Hashless.pdf", "mimeType": "image/png", "file_size": 1},
             {"id": "23", "hash": "nameless-hash", "file_size": 1},
         ],
     }
@@ -894,8 +894,12 @@ def test_library_scan_diagnostics_count_shelf_exclusions(tmp_path, monkeypatch, 
 
     assert (
         "account drime scan diagnostics: 5 entries "
-        "(no-hash=1 no-name=1 root-level=1 duplicate-hash=1)"
+        "(no-hash=1 no-name=1 root-level=1 duplicate-hash=1 non-pdf=2)"
     ) in caplog.text
+    # Per-top-folder counts partition the rest of the panel-vs-website
+    # gap: every non-root entry here sits under Past Papers.
+    assert "account drime folder 'Past Papers': 4 entries" in caplog.text
+    assert "account drime folder '(root)': 1 entries" in caplog.text
 
 
 def test_the_request_looks_like_the_one_that_already_works(monkeypatch):
