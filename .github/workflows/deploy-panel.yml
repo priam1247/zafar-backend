@@ -1,33 +1,11 @@
 name: deploy panel downloader
 
 # Auto-deploy panel_downloader/ to the X Systems hosting server (Hydrodactyl /
-# Pterodactyl-style panel) over SFTP on every push to main that touches it,
-# then restart the server through the panel API so the new code takes effect.
+# Pterodactyl-style panel) through the panel API on every push to main that touches it,
+# then restart the server so the new code takes effect.
 #
-# One-time setup (GitHub repo -> Settings -> Secrets and variables -> Actions):
-#
-#   Secret  PANEL_SFTP_PASSWORD   panel account password (never commit it,
-#                                 never paste it anywhere else)
-#   Secret  PANEL_SSH_PRIVATE_KEY optional alternative to the password:
-#                                 private key whose PUBLIC half is registered
-#                                 on the panel's SSH Keys page. Tried first.
-#   Secret  PANEL_API_KEY         optional; enables the automatic restart.
-#                                 Panel -> API Keys -> create a client key.
-#   Var     PANEL_SERVER_UUID     optional; your server's UUID (shown in the
-#                                 panel's server "Debug Information").
-#   Var     PANEL_REMOTE_DIR      optional; upload target on the server.
-#                                 Default "." — the flat layout, which is how
-#                                 the studymalawi server is actually laid out
-#                                 (service.py/wsgi.py/run.py in the server
-#                                 root). Set to "panel_downloader" only if the
-#                                 server is moved to the folder layout.
-#
-# SFTP host/port/user default to the studymalawi server on CA-Node-3 and can be
-# overridden with repo variables PANEL_SFTP_HOST / PANEL_SFTP_PORT /
-# PANEL_SFTP_USER. Full walkthrough: docs/PANEL_GITHUB_DEPLOY.md.
-#
-# Until PANEL_SFTP_PASSWORD is set the job exits green with a warning instead
-# of failing — the first run after this lands has nothing to deploy with yet.
+# Needs secret PANEL_API_KEY and variable or secret PANEL_SERVER_UUID.
+# Optional variables: PANEL_BASE_URL, PANEL_REMOTE_DIR (default ".").
 
 on:
   push:
@@ -35,6 +13,7 @@ on:
     paths:
       - "panel_downloader/**"
       - "scripts/deploy_panel.py"
+      - "scripts/deploy_panel_api.py"
       - ".github/workflows/deploy-panel.yml"
   workflow_dispatch: {}
 
@@ -49,128 +28,26 @@ concurrency:
 
 jobs:
   deploy:
-    name: SFTP panel_downloader to X Systems panel
+    name: panel_downloader to X Systems panel
     runs-on: ubuntu-latest
+    timeout-minutes: 8
     env:
-      PANEL_SFTP_HOST: ${{ vars.PANEL_SFTP_HOST || 'ca2.xsystemshosting.com' }}
-      PANEL_SFTP_PORT: ${{ vars.PANEL_SFTP_PORT || '2022' }}
-      PANEL_SFTP_USER: ${{ vars.PANEL_SFTP_USER || 'kunsa_155073.7036c7ed' }}
       PANEL_REMOTE_DIR: ${{ vars.PANEL_REMOTE_DIR || '.' }}
-      PANEL_SFTP_PASSWORD: ${{ secrets.PANEL_SFTP_PASSWORD }}
       PANEL_API_KEY: ${{ secrets.PANEL_API_KEY }}
-      PANEL_SSH_PRIVATE_KEY: ${{ secrets.PANEL_SSH_PRIVATE_KEY }}
       PANEL_SERVER_UUID: ${{ vars.PANEL_SERVER_UUID || secrets.PANEL_SERVER_UUID }}
       PANEL_BASE_URL: ${{ vars.PANEL_BASE_URL || 'https://panel.xsystemshosting.com' }}
     steps:
       - uses: actions/checkout@v5
 
-      - name: Skip until the SFTP secret exists
-        if: env.PANEL_SFTP_PASSWORD == '' && env.PANEL_SSH_PRIVATE_KEY == ''
-        run: |
-          echo "::warning::PANEL_SFTP_PASSWORD secret is not set — skipping panel deploy. See docs/PANEL_GITHUB_DEPLOY.md."
-          exit 0
-
-      - name: Upload panel_downloader over SFTP
-        if: env.PANEL_SFTP_PASSWORD != '' || env.PANEL_SSH_PRIVATE_KEY != ''
-        # OpenSSH sftp (batch mode), not paramiko: paramiko's SFTP put hangs
-        # against this server's SFTP stack (observed live: auth succeeds,
-        # first file truncated to 0 bytes on the server, transfer stalls).
-        # The file list (with .env excluded at any depth) comes from
-        # scripts/deploy_panel.py:iter_upload_files — the tested logic stays,
-        # only the transport changes. `timeout 180` bounds the whole step.
-        run: |
-          python3 - <<'PYEOF' > "$RUNNER_TEMP/batch.txt"
-          import os, posixpath, sys
-          sys.path.insert(0, os.getcwd())
-          from scripts.deploy_panel import iter_upload_files, remote_root
-          base = remote_root(os.environ.get("PANEL_REMOTE_DIR", "."))
-          if base != "/":
-              print(f"-mkdir {base.strip('/')}")
-          for local, rel in iter_upload_files():
-              remote = posixpath.join(base, rel.replace(os.sep, "/"))
-              print(f"put {local} {remote}")
-          PYEOF
-          cat "$RUNNER_TEMP/batch.txt"
-          mkdir -p ~/.ssh && chmod 700 ~/.ssh
-          sftp_opts=(-o ConnectTimeout=30 -o StrictHostKeyChecking=no
-                     -o UserKnownHostsFile=/dev/null
-                     -o ServerAliveInterval=15 -o ServerAliveCountMax=3)
-          prefix=()
-          if [ -n "${PANEL_SSH_PRIVATE_KEY:-}" ]; then
-            # Strip CR: a secret pasted from Windows Notepad arrives with
-            # CRLF endings, which can break OpenSSH's key parser.
-            printf '%s' "$PANEL_SSH_PRIVATE_KEY" | tr -d '\r' > ~/.ssh/panel_deploy
-            printf '\n' >> ~/.ssh/panel_deploy
-            chmod 600 ~/.ssh/panel_deploy
-            sftp_opts+=(-i ~/.ssh/panel_deploy -o IdentitiesOnly=yes -o BatchMode=yes)
-          else
-            sudo apt-get install -y -qq sshpass
-            export SSHPASS="$PANEL_SFTP_PASSWORD"
-            prefix=(sshpass -e)
-            sftp_opts+=(-o PreferredAuthentications=password -o PubkeyAuthentication=no)
-          fi
-          rc=0
-          timeout 180 "${prefix[@]}" sftp "${sftp_opts[@]}" -P "$PANEL_SFTP_PORT" -b "$RUNNER_TEMP/batch.txt" "$PANEL_SFTP_USER@$PANEL_SFTP_HOST" > "$RUNNER_TEMP/sftp.log" 2>&1 || rc=$?
-          cat "$RUNNER_TEMP/sftp.log"
-          if [ "$rc" -ne 0 ]; then
-            grep -iE "denied|error|fail|timeout|timed out|connection|warning|uploading|sign_and_send_pubkey|Offering|Authentications" "$RUNNER_TEMP/sftp.log" | head -30 | while IFS= read -r line; do echo "::error::sftp: $line"; done
-            echo "::error::SFTP upload failed (exit $rc)"
-            exit 1
-          fi
-          echo "Upload complete."
+      # Uploads over HTTPS: SFTP data transfers to this node stall from Actions.
+      - name: Upload panel_downloader through the panel API
+        run: python3 scripts/deploy_panel_api.py
 
       - name: Restart the server via the panel API
-        if: (env.PANEL_SFTP_PASSWORD != '' || env.PANEL_SSH_PRIVATE_KEY != '') && env.PANEL_API_KEY != '' && env.PANEL_SERVER_UUID != ''
-        continue-on-error: true
         run: |
-          # Trim whitespace/CRLF that can creep into pasted secret values.
-          PANEL_API_KEY="$(printf '%s' "$PANEL_API_KEY" | tr -d '[:space:]')"
-          PANEL_SERVER_UUID="$(printf '%s' "$PANEL_SERVER_UUID" | tr -d '[:space:]')"
-          # Sanity-check the key + UUID first: a GET on the server resource.
-          # 404 here (but auth accepted) means the UUID in the secret does not
-          # match a server owned by the key's account.
-          lookup_file="$RUNNER_TEMP/server-lookup.txt"
-          lookup_code="$(curl -sS -o "$lookup_file" -w '%{http_code}' \
-            "$PANEL_BASE_URL/api/client/servers/$PANEL_SERVER_UUID" \
-            -H "Authorization: Bearer $PANEL_API_KEY" \
-            -H "Accept: application/json")" || lookup_code="curl-failed"
-          echo "Server lookup HTTP $lookup_code"
-          case "$lookup_code" in
-            2*) ;;
-            *)
-              lookup_snippet=""
-              [ -s "$lookup_file" ] && lookup_snippet="$(head -c 300 "$lookup_file" | tr '\n\r' '  ')"
-              echo "::error::Panel server lookup failed (HTTP $lookup_code): $lookup_snippet"
-              echo "::error::Hint: check that PANEL_SERVER_UUID is the full server UUID from the panel's Debug Information, with no spaces, and that PANEL_API_KEY is a client API key (ptlc_...) belonging to the panel account that owns the server."
-              exit 1
-              ;;
-          esac
-          echo "Asking the panel to restart server $PANEL_SERVER_UUID ..."
-          body_file="$RUNNER_TEMP/power-response.txt"
-          http_code="$(curl -sS -o "$body_file" -w '%{http_code}' -X POST \
+          curl -fsS --max-time 60 -X POST \
             "$PANEL_BASE_URL/api/client/servers/$PANEL_SERVER_UUID/power" \
             -H "Authorization: Bearer $PANEL_API_KEY" \
             -H "Content-Type: application/json" \
             -H "Accept: application/json" \
-            -d '{"signal":"restart"}')" || http_code="curl-failed"
-          echo "Panel replied HTTP $http_code"
-          snippet=""
-          if [ -s "$body_file" ]; then
-            snippet="$(head -c 300 "$body_file" | tr '\n\r' '  ')"
-            echo "Panel response: $snippet"
-          fi
-          case "$http_code" in
-            2*)
-              echo "::notice::Panel accepted the restart (HTTP $http_code)."
-              ;;
-            *)
-              echo "::error::Panel restart rejected (HTTP $http_code): $snippet"
-              echo "::error::Hint: /power needs a client API key (ptlc_...) from the panel account's API credentials, plus the full server UUID in PANEL_SERVER_UUID. An application/admin key (ptla_...) is rejected here."
-              exit 1
-              ;;
-          esac
-
-      - name: Note when no restart was requested
-        if: (env.PANEL_SFTP_PASSWORD != '' || env.PANEL_SSH_PRIVATE_KEY != '') && (env.PANEL_API_KEY == '' || env.PANEL_SERVER_UUID == '')
-        run: |
-          echo "::notice::Files uploaded, but no automatic restart: set the PANEL_API_KEY secret and PANEL_SERVER_UUID variable to enable it (docs/PANEL_GITHUB_DEPLOY.md), or press Restart on the server in the panel."
+            -d '{"signal":"restart"}'
