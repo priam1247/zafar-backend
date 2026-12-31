@@ -459,8 +459,12 @@ async def security_headers(request: Request, call_next):
 # enforcement did, so for a while "maintenance" was a banner students could
 # walk straight past with a direct API call. Enforced here, in the app, so
 # it covers every endpoint at once and cannot be forgotten in a new router.
-# The refusal contract (503 + X-Error-Code: maintenance_mode + Retry-After)
-# follows the frontend handover doc (zafar-frontend PR #90, §3).
+# The refusal contract (503 + X-Error-Code: maintenance + Retry-After)
+# follows the reconciled frontend handover (zafar-frontend PR #91, §3/§6):
+# the code is deliberately "maintenance" on both sides — the frontend
+# reads X-Error-Code generically and never branches on the string. (PR #116
+# briefly renamed it to maintenance_mode from the pre-reconciliation doc;
+# #91 had already adjudicated against that, so it was reverted unchanged.)
 #
 # Exemptions, by design -- the frontend gate is a UX layer over the same
 # contract, not the boundary itself:
@@ -525,7 +529,7 @@ async def maintenance_mode(request: Request, call_next):
         # operations view can tell a maintenance wave from an outage.
         try:
             with SessionLocal() as db:
-                db.add(ApiErrorEvent(route=f"{path} [maintenance_mode]"[:160], status=503))
+                db.add(ApiErrorEvent(route=f"{path} [maintenance]"[:160], status=503))
                 db.commit()
         except Exception:  # noqa: BLE001 - recording must never mask the refusal
             logging.getLogger(__name__).exception("Could not record maintenance refusal")
@@ -537,7 +541,7 @@ async def maintenance_mode(request: Request, call_next):
             },
             headers={
                 "Retry-After": "300",
-                "X-Error-Code": "maintenance_mode",
+                "X-Error-Code": "maintenance",
                 "Cache-Control": "no-store",
                 "X-Content-Type-Options": "nosniff",
                 "X-Frame-Options": "DENY",
@@ -576,7 +580,7 @@ async def http_error_handler(request: Request, exc: HTTPException):
     if exc.status_code == 429:
         headers.setdefault("Retry-After", "60")
     content: dict = {"detail": exc.detail}
-    if code == "maintenance_mode":
+    if code == "maintenance":
         # Same body shape the maintenance middleware sends, so clients see
         # one closure contract wherever a refusal is raised.
         content["maintenance"] = True

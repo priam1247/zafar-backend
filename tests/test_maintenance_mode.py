@@ -44,7 +44,7 @@ def test_a_student_request_is_refused_while_closed(client, closed):
     response = client.get("/drive/papers?section=books")
     assert response.status_code == 503
     assert response.json()["maintenance"] is True
-    assert response.headers["x-error-code"] == "maintenance_mode"
+    assert response.headers["x-error-code"] == "maintenance"
     # Tells a pinger and a search engine "later", not "gone".
     assert response.headers["retry-after"] == "300"
     assert response.headers["cache-control"] == "no-store"
@@ -101,7 +101,7 @@ def test_settings_refuse_non_owners_while_closed(client, closed):
     # test_patch_flips_immediately_and_audits_the_transition).
     response = client.get("/admin/settings")
     assert response.status_code == 503
-    assert response.headers["x-error-code"] == "maintenance_mode"
+    assert response.headers["x-error-code"] == "maintenance"
 
 
 def test_maintenance_503_carries_cors_headers_so_the_browser_can_read_it(client, closed):
@@ -170,7 +170,7 @@ def test_editor_and_viewer_are_blocked_like_students(client, closed, db_session)
         for url in ("/drive/papers?section=books", "/admin/overview", "/admin/settings"):
             blocked = client.get(url, headers=headers)
             assert blocked.status_code == 503, (role, url, blocked.text)
-            assert blocked.headers["x-error-code"] == "maintenance_mode"
+            assert blocked.headers["x-error-code"] == "maintenance"
 
 
 def test_whoami_stays_reachable_while_closed(client, closed, db_session, admin_token):
@@ -294,7 +294,7 @@ def test_student_login_succeeds_while_closed_but_the_library_stays_shut(client, 
         "/drive/papers?section=books", headers={"Authorization": f"Bearer {token}"}
     )
     assert blocked.status_code == 503
-    assert blocked.headers["x-error-code"] == "maintenance_mode"
+    assert blocked.headers["x-error-code"] == "maintenance"
     assert blocked.json()["maintenance"] is True
 
 
@@ -331,7 +331,7 @@ def test_token_refresh_works_while_closed_but_opens_nothing(client, closed, db_s
         "Authorization": f"Bearer {refreshed.json()['access_token']}",
     })
     assert blocked.status_code == 503
-    assert blocked.headers["x-error-code"] == "maintenance_mode"
+    assert blocked.headers["x-error-code"] == "maintenance"
 
 
 def test_google_sign_in_while_closed_succeeds(client, closed, db_session, monkeypatch):
@@ -447,7 +447,7 @@ def test_a_demoted_owner_loses_the_bypass_role_comes_from_the_row(client, closed
 
     blocked = client.get("/drive/papers?section=books", headers=headers)
     assert blocked.status_code == 503
-    assert blocked.headers["x-error-code"] == "maintenance_mode"
+    assert blocked.headers["x-error-code"] == "maintenance"
 
 
 def test_no_settings_row_means_the_site_is_open(client):
