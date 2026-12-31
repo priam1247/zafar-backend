@@ -1048,6 +1048,17 @@ def _scan_account(
     items: list[dict] = []
     stack: list[tuple[str, tuple[str, ...]]] = [(root_id, ())]
     visited: set[str] = set()
+    # Shelf-exclusion diagnostics: the website drops entries with no
+    # download hash or no name (its normaliser requires both), files
+    # sitting directly in the root belong to no shelf, and duplicate
+    # hashes collapse to one listing. Counting them here puts the
+    # panel-total vs website-total gap on the console in numbers
+    # instead of leaving it to be guessed at.
+    no_hash = 0
+    no_name = 0
+    root_level = 0
+    duplicate_hash = 0
+    seen_hashes: set[str] = set()
     while stack:
         folder_id, path = stack.pop()
         if folder_id in visited:
@@ -1062,11 +1073,28 @@ def _scan_account(
                 continue
             if len(items) >= _LIBRARY_MAX_ENTRIES:
                 raise LibrarySnapshotError("library scan exceeded the entry cap")
+            file_hash = entry.get("hash") or entry.get("file_hash") or entry.get("download_hash")
+            if not file_hash:
+                no_hash += 1
+            elif file_hash in seen_hashes:
+                duplicate_hash += 1
+            else:
+                seen_hashes.add(file_hash)
+            if not any(str(entry.get(f) or "").strip()
+                       for f in ("display_name", "original_name", "name", "file_name")):
+                no_name += 1
+            if not path:
+                root_level += 1
             items.append({
                 "account_id": backend_account_id,
                 "path": list(path),
                 "entry": {field: entry[field] for field in _SNAPSHOT_FIELDS if field in entry},
             })
+    logger.info(
+        "library snapshot: account %s scan diagnostics: %d entries "
+        "(no-hash=%d no-name=%d root-level=%d duplicate-hash=%d)",
+        backend_account_id, len(items), no_hash, no_name, root_level, duplicate_hash,
+    )
     return items
 
 
