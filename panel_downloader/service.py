@@ -35,6 +35,7 @@ import hmac
 import logging
 import mimetypes
 import os
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -362,7 +363,7 @@ def claim(claim_url: str, ticket: str, timeout: float = CLAIM_TIMEOUT) -> tuple[
             retry_after = (exc.headers or {}).get("Retry-After", "")
         except (urllib.error.URLError, OSError):
             if attempt + 1 < attempts:
-                logger.warning(
+                logger.info(
                     "claim request failed (attempt %s of %s); retrying",
                     attempt + 1, attempts,
                 )
@@ -383,7 +384,7 @@ def claim(claim_url: str, ticket: str, timeout: float = CLAIM_TIMEOUT) -> tuple[
         if status == 403:
             return 403, ""
         if status in _CLAIM_RETRYABLE_STATUSES and attempt + 1 < attempts:
-            logger.warning(
+            logger.info(
                 "claim returned %s (attempt %s of %s); retrying",
                 status, attempt + 1, attempts,
             )
@@ -439,6 +440,24 @@ def _redact(text: str, secret: str) -> str:
     if secret and secret in text:
         text = text.replace(secret, "[redacted]")
     return text
+
+
+def _summarise_detail(text: str) -> str:
+    """One clean line for logs: an HTML error page's <title>, or its text
+    with markup and line breaks removed, truncated.
+
+    Drime answers a wrong-account download with a full HTML error page.
+    Logging the raw body turned every expected account probe into a
+    multi-line WARNING that looked like a server failure -- and the same
+    blob rode along in the exception detail into the failure log. The
+    title ("Forbidden", "Not Found", ...) says everything the log needs.
+    """
+    title = re.search(r"<title[^>]*>(.*?)</title>", text, re.IGNORECASE | re.DOTALL)
+    if title:
+        text = title.group(1)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = " ".join(text.split())
+    return text[:160]
 
 
 class _DropAuthOnRedirect(urllib.request.HTTPRedirectHandler):
@@ -561,7 +580,17 @@ def _open_drime_with_key(config: Config, api_key: str, file_id: str,
             exc.close()
         for key in config.drime_api_keys():
             detail = _redact(detail, key)
-        logger.warning("Drime answered %s for %s: %s", exc.code, file_id, detail or "(no body)")
+        detail = _summarise_detail(detail)
+        if exc.code in (401, 403, 404):
+            # Expected while probing accounts: this key does not hold the
+            # file and open_drime tries the next one. Debug, not warning --
+            # a warning here made every successful cross-account download
+            # look like a server failure in the console. When the *last*
+            # account also fails, handle_download's failure line is the
+            # single WARNING an operator sees.
+            logger.debug("Drime answered %s for %s: %s", exc.code, file_id, detail or "(no body)")
+        else:
+            logger.warning("Drime answered %s for %s: %s", exc.code, file_id, detail or "(no body)")
         if exc.code == 416:
             raise UpstreamError("Range not satisfiable", 416, exc.code, detail) from exc
         if exc.code in (401, 403):
@@ -572,8 +601,9 @@ def _open_drime_with_key(config: Config, api_key: str, file_id: str,
             raise UpstreamError("Drime is rate limiting this server", 502, exc.code, detail) from exc
         raise UpstreamError("Could not fetch the file from Drime", 502, exc.code, detail) from exc
     except (urllib.error.URLError, OSError, ValueError) as exc:
-        logger.warning("Drime unreachable for %s: %s", file_id, exc)
-        raise UpstreamError("Could not reach Drime", 502, None, str(exc)[:200]) from exc
+        summary = _summarise_detail(str(exc))
+        logger.warning("Drime unreachable for %s: %s", file_id, summary)
+        raise UpstreamError("Could not reach Drime", 502, None, summary) from exc
 
     content_type = (raw.headers.get("Content-Type") or "").split(";")[0].strip().lower()
     # An HTML body here is an error page, not a PDF. Passing it through is how a

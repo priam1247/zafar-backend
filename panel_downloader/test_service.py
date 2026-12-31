@@ -419,6 +419,84 @@ def test_open_drime_logs_which_account_serves_the_file(monkeypatch, caplog):
     assert "serving f1 via Drime account 2 (troy website)" in caplog.text
 
 
+def test_account_probes_stay_out_of_the_warning_log(monkeypatch, caplog):
+    """A 403 HTML page from the wrong account is expected probing, not a
+    failure: no WARNING, no raw markup in the log -- one clean INFO line
+    per outcome."""
+    import io
+    import logging
+
+    html = (b"<!DOCTYPE html>\n<html><head><title>Forbidden</title></head>"
+            b"<body><h1>403</h1></body></html>")
+
+    class FakeResponse:
+        status = 200
+        headers = {"Content-Type": "application/pdf"}
+
+        def read(self, *a):
+            return b""
+
+        def close(self):
+            pass
+
+    def fake_urlopen(request, timeout=None):
+        if request.get_header("Authorization") == "Bearer drime-key":
+            raise urllib.error.HTTPError(
+                request.full_url, 403, "Forbidden", {}, io.BytesIO(html))
+        return FakeResponse()
+
+    monkeypatch.setattr("panel_downloader.service.open_upstream", fake_urlopen)
+    with caplog.at_level(logging.DEBUG, logger="panel_downloader"):
+        upstream = open_drime(config(drime2_api_key="key-two"), "f1", None)
+    assert upstream.status_code == 200
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+    assert "<!DOCTYPE" not in caplog.text and "<html" not in caplog.text
+    assert "Drime answered 403 for f1: Forbidden" in caplog.text
+    assert "serving f1 via Drime account 2 (troy website)" in caplog.text
+
+
+def test_final_failure_detail_is_the_error_title_on_one_line(monkeypatch):
+    """When every account fails, the surfaced detail is one clean line --
+    no markup, no newlines -- so the failure log stays readable."""
+    import io
+
+    html = (b"<!DOCTYPE html>\n<html><head><title>Not Found</title></head>"
+            b"<body>missing</body></html>")
+
+    def fake_urlopen(request, timeout=None):
+        raise urllib.error.HTTPError(
+            request.full_url, 404, "Not Found", {}, io.BytesIO(html))
+
+    monkeypatch.setattr("panel_downloader.service.open_upstream", fake_urlopen)
+    from panel_downloader.service import UpstreamError
+
+    with pytest.raises(UpstreamError) as caught:
+        open_drime(config(drime2_api_key="key-two"), "f1", None)
+    assert caught.value.status == 404
+    assert caught.value.upstream_detail == "Not Found"
+
+
+def test_non_retryable_answers_still_warn_once_cleanly(monkeypatch, caplog):
+    """429 is a real problem, not a probe: it warns -- but on one line,
+    with the body collapsed, never as a markup dump."""
+    import io
+    import logging
+
+    def fake_urlopen(request, timeout=None):
+        raise urllib.error.HTTPError(
+            request.full_url, 429, "Too Many Requests", {},
+            io.BytesIO(b"slow down\nplease"))
+
+    monkeypatch.setattr("panel_downloader.service.open_upstream", fake_urlopen)
+    from panel_downloader.service import UpstreamError
+
+    with caplog.at_level(logging.WARNING, logger="panel_downloader"):
+        with pytest.raises(UpstreamError):
+            open_drime(config(drime2_api_key="key-two"), "f1", None)
+    assert "Drime answered 429 for f1: slow down please" in caplog.text
+    assert all("\n" not in r.getMessage() for r in caplog.records)
+
+
 def test_the_request_looks_like_the_one_that_already_works(monkeypatch):
     """The uploader that works against Drime sends a browser User-Agent and a
     workspaceId. Python's default agent is the difference, and this is what
