@@ -419,3 +419,34 @@ def test_drime_url_without_panel_base_fails_loudly(monkeypatch):
         make_signed_download_url("hash-1", "Paper.pdf", ticket="tok")
     assert excinfo.value.status_code == 503
     assert excinfo.value.headers.get("X-Error-Code") == "drime_proxy_unconfigured"
+
+
+def test_shelves_carry_documents_not_only_pdfs(client, fake_drive_tree, verified_user_token, monkeypatch):
+    """Word/PowerPoint files in Drime are study material too: shelves list
+    documents (pdf/docx/...), drop non-documents (images), minting keeps
+    the real extension, and non-documents refuse like missing files."""
+    import drime_service
+
+    docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    files = [
+        {"id": "d1", "name": "Notes.docx", "mimeType": docx, "size": "10", "category": "Notes"},
+        {"id": "p1", "name": "Paper.pdf", "mimeType": "application/pdf", "size": "10", "category": "MSCE"},
+        {"id": "i1", "name": "Photo.png", "mimeType": "image/png", "size": "10", "category": "MSCE"},
+    ]
+    monkeypatch.setattr(
+        drime_service, "list_section_files",
+        lambda section, force_refresh=False: list(files),
+    )
+    headers = auth_headers(verified_user_token)
+
+    resp = client.get("/drive/papers?section=papers", headers=headers)
+    assert resp.status_code == 200, resp.text
+    assert {item["name"] for item in resp.json()} == {"Notes.docx", "Paper.pdf"}
+
+    mint = client.post("/drive/download/d1?section=papers", headers=headers)
+    assert mint.status_code == 200, mint.text
+    url = mint.json()["url"]
+    assert ".docx" in url and ".docx.pdf" not in url
+
+    refused = client.post("/drive/download/i1?section=papers", headers=headers)
+    assert refused.status_code == 404

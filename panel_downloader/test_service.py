@@ -859,6 +859,8 @@ def test_library_scan_diagnostics_count_shelf_exclusions(tmp_path, monkeypatch, 
             {"id": "21", "name": "Paper Copy.pdf", "hash": "dup-hash", "file_size": 1},
             {"id": "22", "name": "Hashless.pdf", "mimeType": "image/png", "file_size": 1},
             {"id": "23", "hash": "nameless-hash", "file_size": 1},
+            {"id": "24", "name": "Notes.docx", "hash": "docx-hash",
+             "mimeType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "file_size": 1},
         ],
     }
 
@@ -893,12 +895,13 @@ def test_library_scan_diagnostics_count_shelf_exclusions(tmp_path, monkeypatch, 
         get_library_snapshot(cfg, force=True)
 
     assert (
-        "account drime scan diagnostics: 5 entries "
-        "(no-hash=1 no-name=1 root-level=1 duplicate-hash=1 non-pdf=2)"
+        "account drime scan diagnostics: 6 entries "
+        "(no-hash=1 no-name=1 root-level=1 duplicate-hash=1 non-document=2)"
     ) in caplog.text
     # Per-top-folder counts partition the rest of the panel-vs-website
-    # gap: every non-root entry here sits under Past Papers.
-    assert "account drime folder 'Past Papers': 4 entries" in caplog.text
+    # gap: every non-root entry here sits under Past Papers (the .docx
+    # counts as a document alongside the PDFs).
+    assert "account drime folder 'Past Papers': 5 entries" in caplog.text
     assert "account drime folder '(root)': 1 entries" in caplog.text
 
 

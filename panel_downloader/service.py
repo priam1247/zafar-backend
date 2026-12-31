@@ -58,7 +58,7 @@ CHUNK = 64 * 1024
 CLAIM_TIMEOUT = 10.0
 # Bump on every panel code change: /healthz reports it, which is the only way
 # to confirm from a browser that a manual upload actually landed.
-PANEL_CODE_VERSION = 6
+PANEL_CODE_VERSION = 7
 # Pauses before claim retries (total attempts = 1 + len(...)). The backend
 # sleeps on its free tier, so the first claim after a wake-up often fails
 # while it boots; the claim is idempotent, so repeating it is safe.
@@ -1054,23 +1054,53 @@ def _list_children(config: Config, api_key: str, folder_id: str) -> list[dict]:
     return entries
 
 
-def _entry_is_pdf(entry: dict, name: str) -> bool:
-    """Would the backend's normaliser call this entry a PDF?
+# Document types the website shelves carry (PDF/Word/PowerPoint/Excel/
+# text). Mirrors drime_service.DOCUMENT_MIME_TYPES on the backend --
+# keep the two in sync; this counter predicts shelf drops.
+_DOCUMENT_MIME_TYPES = frozenset({
+    "application/pdf",
+    "application/msword",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.ms-powerpoint",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.ms-excel",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.oasis.opendocument.text",
+    "application/vnd.oasis.opendocument.spreadsheet",
+    "application/vnd.oasis.opendocument.presentation",
+    "application/rtf",
+    "text/plain",
+})
 
-    Mirrors drime_service's resolution (mime fields, then filename
-    guess, then a .pdf extension) because the website shelves filter
-    on exactly that: entries resolving to anything else are counted
-    by the panel but never shelved.
+_DOCUMENT_EXTENSIONS = frozenset({
+    "pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx",
+    "odt", "ods", "odp", "rtf", "txt",
+})
+
+
+def _entry_is_document(entry: dict, name: str) -> bool:
+    """Would the backend shelve this entry?
+
+    Mirrors the backend normaliser + shelf filter: mime fields first
+    (generic octet-stream falls through to the filename guess), the
+    guess second, then a document extension.
     """
     mime = entry.get("mime") or entry.get("mimeType") or entry.get("mime_type")
-    if not mime and name:
-        mime = mimetypes.guess_type(name)[0]
+    if not mime or mime == "application/octet-stream":
+        mime = mimetypes.guess_type(name)[0] if name else None
     if not mime:
         ext = str(entry.get("extension") or "").lower().lstrip(".")
         if not ext and "." in name:
             ext = name.rsplit(".", 1)[-1].lower()
         mime = "application/pdf" if ext == "pdf" else None
-    return mime == "application/pdf"
+    if mime:
+        return mime.split(";")[0].strip().lower() in _DOCUMENT_MIME_TYPES
+    # Unresolved mime: the extension decides (backend parity -- a
+    # resolved non-document mime above wins over a misleading name).
+    ext = str(entry.get("extension") or "").lower().lstrip(".")
+    if not ext and "." in name:
+        ext = name.rsplit(".", 1)[-1].lower()
+    return ext in _DOCUMENT_EXTENSIONS
 
 
 def _scan_account(
@@ -1098,7 +1128,7 @@ def _scan_account(
     no_name = 0
     root_level = 0
     duplicate_hash = 0
-    non_pdf = 0
+    non_document = 0
     folder_counts: dict[str, int] = {}
     seen_hashes: set[str] = set()
     visited: set[str] = set()
@@ -1110,7 +1140,7 @@ def _scan_account(
     )
 
     def _process(path: tuple[str, ...], entries: list[dict]) -> list[tuple[str, tuple[str, ...]]]:
-        nonlocal no_hash, no_name, root_level, duplicate_hash, non_pdf, folders_done
+        nonlocal no_hash, no_name, root_level, duplicate_hash, non_document, folders_done
         subfolders: list[tuple[str, tuple[str, ...]]] = []
         for entry in entries:
             name = str(entry.get("name") or entry.get("file_name") or "").strip()
@@ -1133,8 +1163,8 @@ def _scan_account(
                 no_name += 1
             if not path:
                 root_level += 1
-            if not _entry_is_pdf(entry, name):
-                non_pdf += 1
+            if not _entry_is_document(entry, name):
+                non_document += 1
             top_folder = path[0] if path else "(root)"
             folder_counts[top_folder] = folder_counts.get(top_folder, 0) + 1
             items.append({
@@ -1178,9 +1208,9 @@ def _scan_account(
             raise
     logger.info(
         "library snapshot: account %s scan diagnostics: %d entries "
-        "(no-hash=%d no-name=%d root-level=%d duplicate-hash=%d non-pdf=%d) in %.1fs",
+        "(no-hash=%d no-name=%d root-level=%d duplicate-hash=%d non-document=%d) in %.1fs",
         backend_account_id, len(items), no_hash, no_name, root_level, duplicate_hash,
-        non_pdf, time.monotonic() - started,
+        non_document, time.monotonic() - started,
     )
     # Per-top-folder counts partition the panel-vs-website gap folder by
     # folder: the website shelves are exactly these folders, filtered to
