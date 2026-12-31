@@ -391,17 +391,19 @@ def resend(request: Request, payload: ResendCode, db: Session = Depends(get_db))
 @router.post("/login", response_model=Token)
 def login(
     request: Request,
-    email: str = Form(...),
+    email: str = Form(default=""),
+    username: str = Form(default=""),
     password: str = Form(...),
     totp_code: str = Form(default=""),
     db: Session = Depends(get_db),
 ):
     """
-    Looks up by email, falling back to the old `username` column so
-    accounts created before the email migration can still log in with
-    their old username in this same field.
+    The frontend sends both `username` and `email` set to the identifier
+    (OAuth2 form convention + explicit field); accept either. Looks up by
+    email, falling back to the old `username` column so accounts created
+    before the email migration can still log in with their old username.
     """
-    raw_identifier = email.strip().lower()
+    raw_identifier = (email or username).strip().lower()
     # Accounts are keyed on the *canonical* Gmail identity (dots and +tags
     # stripped, googlemail.com folded to gmail.com — see email_identity.py), so
     # the typed address must be canonicalized before the lookup. Without this,

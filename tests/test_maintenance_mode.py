@@ -92,6 +92,7 @@ def test_health_and_site_config_stay_up_while_closed(client, closed):
     config = client.get("/site-config")
     assert config.status_code == 200
     assert config.json()["maintenance"] is True
+    assert config.headers["cache-control"] == "no-store"
 
 
 def test_settings_refuse_non_owners_while_closed(client, closed):
@@ -253,6 +254,9 @@ def test_owner_can_log_in_fresh_while_closed_and_reopen_the_site(client, closed,
         "totp_code": owner_factory["totp_for_step"](owner_factory["current_step"]()),
     })
     assert signed_in.status_code == 200, signed_in.text
+    from jose import jwt as _jwt
+
+    assert _jwt.get_unverified_claims(signed_in.json()["access_token"])["role"] == "owner"
     headers = {"Authorization": f"Bearer {signed_in.json()['access_token']}"}
 
     reopened = client.patch("/admin/settings", json={"maintenance": False}, headers=headers)
@@ -384,8 +388,8 @@ def test_registration_stays_open_while_closed(client, closed):
 
 
 def test_patch_flips_immediately_and_audits_the_transition(client, db_session, admin_token):
-    """Handover §4.2/§4.3: PATCH commits, busts the cache in the same request,
-    and writes a maintenance_on/off audit row (actor, from -> to, note)."""
+    """Frozen MUSTs #7/#37: PATCH commits, busts the cache in the same request,
+    and writes exactly one settings.update audit row per flip."""
     import json as _json
 
     from models import AdminAuditLog, User
@@ -408,23 +412,23 @@ def test_patch_flips_immediately_and_audits_the_transition(client, db_session, a
     assert client.get("/site-config").json()["maintenance"] is False
 
     db = db_session()
-    transitions = (
+    updates = (
         db.query(AdminAuditLog)
-        .filter(AdminAuditLog.action.in_(["maintenance_on", "maintenance_off"]))
+        .filter(AdminAuditLog.action == "settings.update",
+                AdminAuditLog.actor_email == owner_email)
         .order_by(AdminAuditLog.id)
         .all()
     )
+    # The frozen contract (MUST #37) is exactly one settings.update row per
+    # flip — changed fields, actor, same transaction — and no separate
+    # maintenance_on/off actions.
+    assert db.query(AdminAuditLog).filter(
+        AdminAuditLog.action.in_(["maintenance_on", "maintenance_off"])
+    ).count() == 0
     db.close()
-    assert [row.action for row in transitions] == ["maintenance_on", "maintenance_off"]
-    on_row, off_row = transitions
-    assert on_row.target == "site_settings"
-    assert on_row.actor_email == owner_email
-    assert _json.loads(on_row.detail) == {
-        "announcement": "Adding MSCE 2025 papers", "from": False, "to": True,
-    }
-    assert _json.loads(off_row.detail) == {
-        "announcement": "Adding MSCE 2025 papers", "from": True, "to": False,
-    }
+    assert [row.target for row in updates] == ["site", "site"]
+    assert _json.loads(updates[0].detail) == {"fields": ["announcement", "maintenance"]}
+    assert _json.loads(updates[1].detail) == {"fields": ["maintenance"]}
 
 
 def test_a_demoted_owner_loses_the_bypass_role_comes_from_the_row(client, closed, db_session):

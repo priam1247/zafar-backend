@@ -452,6 +452,26 @@ def test_refresh_is_only_allowed_late_in_a_tokens_life(client, db_session):
     assert renewed["uid"] == user.id
     # The new token starts its own (short) life rather than inheriting the old exp.
     assert renewed["iat"] > old_iat.timestamp()
+    # Frozen handover MUST #24: the role claim rides every token the
+    # frontend's first-paint fallback reads — login and refresh alike —
+    # always the server's effective role for the row.
+    assert jwt.get_unverified_claims(token)["role"] == "student"
+    assert renewed["role"] == "student"
+
+
+def test_login_accepts_the_username_form_field(client):
+    """Frozen handover MUST #27: the frontend posts the identifier as both
+    `username` and `email`; a username-only form must work too."""
+    from jose import jwt
+
+    client.post("/auth/register", json={"name": "T", "email": "usernameform@gmail.com", "password": "hunter22"})
+    client.post("/auth/verify", json={"email": "usernameform@gmail.com", "code": delivered_code("usernameform@gmail.com")})
+
+    signed_in = client.post("/auth/login", data={
+        "username": "usernameform@gmail.com", "password": "hunter22",
+    })
+    assert signed_in.status_code == 200, signed_in.text
+    assert jwt.get_unverified_claims(signed_in.json()["access_token"])["role"] == "student" 
 
 
 def test_password_reset_is_not_brute_forceable_after_removing_the_attempt_ceiling(client, db_session):
