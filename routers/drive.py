@@ -2,6 +2,7 @@ import logging
 import re
 import threading
 import time
+import unicodedata
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -310,6 +311,16 @@ def _paper_sort_key(item: dict) -> tuple:
     return (bucket, _title_parts(title), str(item.get("id") or ""))
 
 
+def _normalise_for_search(text: str) -> str:
+    """Case/diacritic-insensitive search key: NFKD-fold accents away and
+    collapse whitespace, so "biológia" finds "Biologia" and a mistyped
+    dash or extra space doesn't hide an obvious match. Applied to both
+    the query and the file name."""
+    decomposed = unicodedata.normalize("NFKD", (text or "").casefold())
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return " ".join(stripped.split())
+
+
 def _sorted_papers(files: list[dict], sort: str) -> list[dict]:
     letters = [f for f in files if _paper_sort_key(f)[0] == 0]
     others = [f for f in files if _paper_sort_key(f)[0] != 0]
@@ -376,8 +387,8 @@ def list_papers(
         cl = category.strip().lower()
         files = [f for f in files if (f.get("category") or "").strip().lower() == cl]
     if q:
-        ql = q.strip().lower()
-        files = [f for f in files if ql in f["name"].lower()]
+        ql = _normalise_for_search(q)
+        files = [f for f in files if ql in _normalise_for_search(f["name"])]
     pdf_files = [f for f in files if f.get("mimeType") == "application/pdf"]
     # Sort *before* slicing: offset/limit is meaningless on an unordered list,
     # and page boundaries would otherwise differ between requests as the

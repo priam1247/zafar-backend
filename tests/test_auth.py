@@ -667,3 +667,90 @@ def test_requesting_a_new_reset_code_does_not_refill_the_wrong_code_budget(clien
         "email": "budgetrefill@gmail.com", "code": second_code, "new_password": "correct-horse",
     })
     assert fixed.status_code == 200, fixed.text
+
+
+def test_login_response_carries_server_token_timing(client, db_session):
+    """AU09: clients schedule refresh from the server's own values, not a
+    guessed fraction of token lifetime that diverges when config moves."""
+    import config
+
+    client.post("/auth/register", json={"name": "Timing", "email": "timing@gmail.com", "password": "hunter22"})
+    from models import User
+
+    db = db_session()
+    user = db.query(User).filter(User.email == "timing@gmail.com").first()
+    user.is_verified = True
+    db.commit()
+    db.close()
+
+    resp = client.post("/auth/login", data={"email": "timing@gmail.com", "password": "hunter22"})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["expires_in"] == config.settings.jwt_expire_minutes * 60
+    assert resp.json()["refresh_after_seconds"] == config.settings.jwt_refresh_after_minutes * 60
+
+
+def test_self_service_deletion_lifecycle(client, db_session, verified_user_token):
+    """DELETE /auth/me: 202 + completes_at; tokens refused everywhere else;
+    repeat requests 409 deletion_pending; signing back in cancels it."""
+    from datetime import datetime, timedelta, timezone
+
+    from conftest import auth_headers
+
+    headers = auth_headers(verified_user_token)
+    resp = client.delete("/auth/me", headers=headers)
+    assert resp.status_code == 202, resp.text
+    body = resp.json()
+    assert body["status"] == "pending_deletion"
+    delta = datetime.fromisoformat(body["completes_at"]) - datetime.now(timezone.utc)
+    assert timedelta(days=6, hours=23) < delta <= timedelta(days=7)
+
+    # Repeat while pending: the documented 409, not a bare 401...
+    again = client.delete("/auth/me", headers=headers)
+    assert again.status_code == 409
+    assert again.headers["x-error-code"] == "deletion_pending"
+    # ...but every other route refuses the token now.
+    assert client.get("/auth/me", headers=headers).status_code == 401
+
+    # Signing in again (password proof) cancels the deletion.
+    login = client.post("/auth/login", data={"email": "student@gmail.com", "password": "hunter22"})
+    assert login.status_code == 200, login.text
+    assert client.get("/auth/me", headers=headers).status_code == 200
+
+    from models import User
+
+    db = db_session()
+    assert db.query(User).filter(User.email == "student@gmail.com").first().deletion_requested_at is None
+    db.close()
+
+
+def test_last_owner_cannot_self_delete(client, db_session):
+    from auth import create_access_token
+    from conftest import auth_headers
+    from models import User
+
+    db = db_session()
+    owner = User(
+        email="solo-owner@gmail.com", username="solo-owner", name="Owner",
+        hashed_password="x", is_verified=True, role="owner",
+        admin_totp_enabled=False,
+    )
+    db.add(owner)
+    db.commit()
+    token = create_access_token(owner)
+    db.close()
+
+    # Owner tokens without MFA are refused by get_current_user before the
+    # handler runs; either 403 (MFA gate) is acceptable here -- what must
+    # not happen is a 202 that strands the site without an owner. Give the
+    # token MFA so the deletion handler itself is what refuses.
+    db = db_session()
+    owner = db.query(User).filter(User.email == "solo-owner@gmail.com").first()
+    owner.admin_totp_enabled = True
+    owner.admin_totp_secret = "x"
+    db.commit()
+    token = create_access_token(owner, mfa_verified=True)
+    db.close()
+
+    resp = client.delete("/auth/me", headers=auth_headers(token))
+    assert resp.status_code == 409, resp.text
+    assert resp.headers["x-error-code"] == "last_owner"

@@ -245,6 +245,7 @@ def test_migration_copies_sqlite_data_into_d1(tmp_path, fake):
         "search_log": 0,
         "api_error_events": 0,
         "broadcast_images": 0,
+        "broadcast_idempotency_keys": 0,
     }
 
     with target.connect() as conn:
@@ -678,12 +679,14 @@ def test_second_boot_does_not_re_run_migrations(monkeypatch, d1_engine, fake):
     main._run_migrations()
     second_boot_cost = fake.post_count - after_first
     # One marker read, the inspector's reflection for the three tables the
-    # required-column guard checks, and the two retention DELETEs -- versus
+    # required-column guard checks, the two retention DELETEs, the
+    # broadcast-key prune (has_table + DELETE) and the deletion-purge
+    # SELECT -- versus
     # ~20 DDL/DML statements on every previous boot. The guard and the
     # pruning are deliberate (a stale marker must not skip missing columns,
     # and retention must not depend on a migration running), so the bound
-    # is one marker read + reflection + 2 deletes, not the old <=4.
-    assert second_boot_cost <= 8, f"second boot cost {second_boot_cost} D1 calls"
+    # counts all of those calls, not the old <=4.
+    assert second_boot_cost <= 11, f"second boot cost {second_boot_cost} D1 calls"
 
 
 def test_migration_marker_records_the_current_version(monkeypatch, d1_engine):

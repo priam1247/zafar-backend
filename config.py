@@ -23,6 +23,9 @@ class Settings(BaseSettings):
     # A token may be renewed only during its last third of its life, so a leaked
     # token cannot be refreshed into a permanently fresh one.
     jwt_refresh_after_minutes: int = 480
+    # Self-service account deletion (DELETE /auth/me) completes this many
+    # days after the request; signing in during the window cancels it.
+    deletion_grace_days: int = 7
 
     # "d1" = Cloudflare D1, sqlite:///path/to/file.db = local SQLite, or Postgres.
     database_url: str = "sqlite:///./zafar.db"

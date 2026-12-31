@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import relationship
 
 from database import Base
@@ -50,6 +50,11 @@ class User(Base):
     # independent of how many digits a code has, so it neither fails a student
     # who mistypes once nor becomes weaker if the code length ever changes.
     reset_attempts_at = Column(DateTime(timezone=True), nullable=True)
+    # Set when the account owner requests deletion (DELETE /auth/me).
+    # Non-null = deletion pending: sessions are revoked immediately, a
+    # password/Google sign-in cancels it, and the boot purge removes the
+    # row (and its download history) once the grace window has passed.
+    deletion_requested_at = Column(DateTime(timezone=True), nullable=True)
 
     # lazy="noload": downloads are never accessed via this relationship in
     # request code (quota uses a COUNT query) — don't let the ORM
@@ -187,4 +192,26 @@ class BroadcastImage(Base):
     size_bytes = Column(Integer, nullable=False)
     data_b64 = Column(Text, nullable=False)
     uploaded_by = Column(Integer, nullable=True, index=True)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
+class BroadcastIdempotencyKey(Base):
+    """One row per Idempotency-Key a broadcast was sent under.
+
+    Retrying a broadcast with the same key (and the same payload hash)
+    returns the stored counts instead of emailing everyone a second
+    time; the same key with a different payload is a 409. Rows are
+    pruned after a week at boot (see main._prune_history).
+    """
+
+    __tablename__ = "broadcast_idempotency_keys"
+    __table_args__ = (
+        UniqueConstraint("actor_user_id", "key", name="uq_broadcast_idem_actor_key"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    actor_user_id = Column(Integer, nullable=False, index=True)
+    key = Column(String(128), nullable=False)
+    payload_hash = Column(String(64), nullable=False)
+    result_json = Column(Text, nullable=False)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)

@@ -7,7 +7,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
-from fastapi import Depends, status
+from fastapi import Depends, Request, status
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
 from passlib.context import CryptContext
@@ -102,6 +102,7 @@ def token_age_seconds(token: str) -> int | None:
 
 
 def get_current_user(
+    request: Request = None,
     token: str = Depends(oauth2_scheme),
     db: Session = Depends(get_db),
 ) -> User:
@@ -122,6 +123,23 @@ def get_current_user(
             detail="This account is suspended",
             code="user_suspended",
         )
+    if user.deletion_requested_at is not None:
+        # Deletion pending (DELETE /auth/me): the account is signed out
+        # everywhere except the deletion endpoint itself, whose repeat
+        # call answers 409 deletion_pending instead of a misleading 401.
+        # Signing in again cancels the pending deletion, after which the
+        # pre-request tokens work as before (no cutoff was stamped).
+        is_deletion_request = (
+            request is not None
+            and request.method == "DELETE"
+            and request.url.path.rstrip("/") == "/auth/me"
+        )
+        if not is_deletion_request:
+            raise APIError(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="This account is pending deletion; sign in to cancel it",
+                code="account_pending_deletion",
+            )
     if user.role == "owner" and (not user.admin_totp_enabled or payload.get("mfa") is not True):
         raise APIError(
             status_code=status.HTTP_403_FORBIDDEN,

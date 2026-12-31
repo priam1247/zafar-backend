@@ -823,3 +823,54 @@ def test_broadcast_announces_library_file_with_thumbnail(client, db_session, mon
     )
     assert missing.status_code == 404
     assert missing.headers["x-error-code"] == "broadcast_file_missing"
+
+
+def test_broadcast_idempotency_key_prevents_double_send(client, db_session, monkeypatch):
+    """A retry with the same Idempotency-Key returns the stored counts
+    instead of emailing everyone again; the same key with a different
+    payload is a 409."""
+    import routers.admin as admin_router
+
+    owner_id, _ = _make_user(db_session, email="owner-idem@gmail.com", role="owner", totp=True)
+    _make_user(db_session, email="student-idem@gmail.com")
+    headers = {**auth_headers(_token(owner_id, db_session, mfa=True)), "Idempotency-Key": "broadcast-1"}
+
+    sends = []
+
+    def fake_broadcast(db, recipients, subject, body, image=None):
+        sends.append(subject)
+        return (len(recipients), 0, 0)
+
+    monkeypatch.setattr(admin_router, "send_broadcast", fake_broadcast)
+    payload = {"subject": "Library news", "body": "Hello."}
+
+    first = client.post("/admin/email-broadcast", json=payload, headers=headers)
+    assert first.status_code == 200, first.text
+    assert first.json()["sent"] == 1
+
+    retry = client.post("/admin/email-broadcast", json=payload, headers=headers)
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["deduplicated"] is True
+    assert retry.json()["sent"] == 1
+    assert sends == ["Library news"], "the retry must not send again"
+
+    conflict = client.post(
+        "/admin/email-broadcast",
+        json={"subject": "Different", "body": "Hello."},
+        headers=headers,
+    )
+    assert conflict.status_code == 409
+    assert conflict.headers["x-error-code"] == "idempotency_conflict"
+    assert sends == ["Library news"]
+
+
+def test_search_ignores_accents_and_extra_whitespace(client, db_session, fake_drive_tree, verified_user_token):
+    """Search normalization: an accented, messily-spaced query matches the
+    plain file name ("Paper One.pdf") instead of returning nothing."""
+    for q in ("páper", "PAPER  ONE", "paper one"):
+        response = client.get(
+            f"/drive/papers?section=papers&q={q.replace(' ', '%20')}",
+            headers=auth_headers(verified_user_token),
+        )
+        assert response.status_code == 200, (q, response.text)
+        assert response.json(), f"expected a match for {q!r}"
