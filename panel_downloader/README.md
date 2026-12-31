@@ -53,6 +53,8 @@ cp panel_downloader/env.example panel_downloader/.env
 | `CLAIM_URL` | the API base, e.g. `https://bloody-brigitta-ahzafar-de9b1709.koyeb.app` |
 | `DRIME_API_KEY` | Drime key for the "secondary school BOOKS" account (Priam Chioko) |
 | `DRIME2_API_KEY` | Drime key for the "troy website" account (Priam Zafar); optional, needed for files that live only there |
+| `DRIME_BOOKS_ROOT_ID` | Optional: root folder of the BOOKS account, used only by the startup check (default `1016158780`) |
+| `DRIME_TROY_ROOT_ID` | Optional: root folder of the troy website account, used only by the startup check (default `1476647325`) |
 
 `.env` is git-ignored, so these never reach GitHub. Values are read literally —
 `$` and backticks are **not** expanded, because a mangled secret would show up as
@@ -85,6 +87,12 @@ it decided:
 curl https://study.xsystemsdomains.xyz/healthz
 # {"status":"ok","source":"drime"}
 ```
+
+On every (re)start the panel also logs a `Drime check:` line per account in
+its console — `OK -- root ... lists N folders: ...`, or a WARNING naming a
+missing key or a refused root. That console is the reliable place to
+confirm both accounts are configured, since some hosts hide the backend's
+own logs.
 
 Then, with a real download:
 
