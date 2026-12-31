@@ -133,7 +133,95 @@ def _api_base_url() -> str:
     return settings.drime_api_url.rstrip("/")
 
 
+def _entry_key(entry: dict[str, Any]) -> str | None:
+    """Stable identity for dedupe across listing pages and passes."""
+    for field in ("id", "hash", "file_hash", "download_hash"):
+        value = entry.get(field)
+        if value is not None and str(value) != "":
+            return f"{field}={value}"
+    return None
+
+
+def _fetch_listing_page(
+    url: str, headers: dict[str, str], folder_id: str, page: int, order_dir: str | None
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    params: dict[str, Any] = {
+        "folderId": folder_id,
+        "workspaceId": settings.drime_workspace_id,
+        "perPage": _PAGE_SIZE,
+        "page": page,
+    }
+    if order_dir is not None:
+        params["orderBy"] = "name"
+        params["orderDir"] = order_dir
+    try:
+        response = requests.get(url, headers=headers, params=params, timeout=(10, 45))
+    except requests.RequestException as exc:
+        raise RuntimeError("Drime API could not be reached") from exc
+    if response.status_code in (401, 403):
+        raise RuntimeError("Drime API credentials were rejected")
+    if response.status_code == 429:
+        raise RuntimeError("Drime API rate limit reached")
+    if response.status_code != 200:
+        raise RuntimeError(f"Drime API returned HTTP {response.status_code}")
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise RuntimeError("Drime API returned invalid JSON") from exc
+    return _entry_list(payload)
+
+
+def _list_children_direction(
+    url: str, headers: dict[str, str], folder_id: str, order_dir: str | None
+) -> tuple[list[dict[str, Any]], bool]:
+    """One ordered pass over a folder: (unique entries, hit_wall).
+
+    Drime's paging has a hard per-folder wall, verified against the raw
+    API: perPage is clamped to 100 server-side and only the first 25
+    pages return distinct entries -- page 26 onward repeats earlier
+    entries, while last_page/total start fabricating values past the
+    wall (last_page becomes page + 1). Trusting meta alone would loop
+    forever appending repeats, so a pass also stops at the first page
+    that yields no new entry ids and reports the wall. A short page --
+    the honest end of a folder that fits the wall -- stops the pass
+    immediately, exactly as the listing behaved before.
+    """
+    entries: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for page in itertools.count(1):
+        if page > 10_000:
+            raise RuntimeError("Drime listing did not terminate while paging one folder")
+        page_entries, meta = _fetch_listing_page(url, headers, folder_id, page, order_dir)
+        fresh: list[dict[str, Any]] = []
+        for entry in page_entries:
+            key = _entry_key(entry)
+            if key is None or key not in seen:
+                if key is not None:
+                    seen.add(key)
+                fresh.append(entry)
+        entries.extend(fresh)
+        if page_entries and not fresh:
+            return entries, True  # repeat page: Drime's paging wall
+        if len(page_entries) < _PAGE_SIZE:
+            return entries, False  # short page: honest end of the folder
+        last_page = meta.get("last_page") or meta.get("lastPage")
+        if last_page is not None and page >= int(last_page):
+            return entries, False
+    raise RuntimeError("unreachable: itertools.count(1) never exhausts")
+
+
 def _list_children(folder_id: str, api_key: str | None = None) -> list[dict[str, Any]]:
+    """Every child of one folder.
+
+    The ascending pass runs first, exactly as before. Only if it hits
+    Drime's 2,500-entry paging wall does a second pass run, ordered by
+    name descending (the undocumented orderBy/orderDir parameters,
+    verified against the raw API to serve the folder from the other
+    end), unioned by entry id -- raising the effective ceiling to
+    5,000 per folder. If the descending pass is unavailable, the
+    ascending result stands; a folder still truncated at the wall is
+    reported loudly instead of passing as complete.
+    """
     api_key = settings.drime_api_key if api_key is None else api_key
     if not api_key:
         return []
@@ -143,53 +231,37 @@ def _list_children(folder_id: str, api_key: str | None = None) -> list[dict[str,
         "Authorization": f"Bearer {api_key}",
         "Accept": "application/json",
     }
-    entries: list[dict[str, Any]] = []
-    for page in itertools.count(1):
-        try:
-            response = requests.get(
-                url,
-                headers=headers,
-                params={
-                    "folderId": folder_id,
-                    "workspaceId": settings.drime_workspace_id,
-                    "perPage": _PAGE_SIZE,
-                    "page": page,
-                },
-                timeout=(10, 45),
-            )
-        except requests.RequestException as exc:
-            raise RuntimeError("Drime API could not be reached") from exc
+    entries, hit_wall = _list_children_direction(url, headers, folder_id, None)
+    if not hit_wall:
+        return entries
 
-        if response.status_code in (401, 403):
-            raise RuntimeError("Drime API credentials were rejected")
-        if response.status_code == 429:
-            raise RuntimeError("Drime API rate limit reached")
-        if response.status_code != 200:
-            raise RuntimeError(f"Drime API returned HTTP {response.status_code}")
-        try:
-            payload = response.json()
-        except ValueError as exc:
-            raise RuntimeError("Drime API returned invalid JSON") from exc
-
-        page_entries, meta = _entry_list(payload)
-        entries.extend(page_entries)
-        last_page = meta.get("last_page") or meta.get("lastPage")
-        if last_page is not None:
-            if page >= int(last_page):
-                return entries
-        elif not page_entries or len(page_entries) < _PAGE_SIZE:
-            # A short (or empty) page means there is nothing after it. A *full*
-            # page keeps going, so a shelf larger than one page is never
-            # truncated -- only a server that keeps answering with the same
-            # non-empty page can loop, and that is what the guard below is for.
-            return entries
-        if not page_entries:
-            return entries
-
-    # No page limit on the number of pages: a big shelf must be fully listed.
-    # Reaching here means the API kept returning full pages, which cannot
-    # terminate, so fail loudly rather than silently returning partial data.
-    raise RuntimeError("Drime listing did not terminate after an unbounded number of pages")
+    known = {key for entry in entries if (key := _entry_key(entry)) is not None}
+    recovered = 0
+    desc_wall = False
+    try:
+        desc_entries, desc_wall = _list_children_direction(url, headers, folder_id, "desc")
+    except Exception as exc:  # noqa: BLE001 -- undocumented params; ascending result stands
+        logger.warning(
+            "Drime descending listing pass unavailable for folder %s (%s); "
+            "keeping the ascending entries",
+            folder_id, type(exc).__name__,
+        )
+    else:
+        for entry in desc_entries:
+            key = _entry_key(entry)
+            if key is None or key not in known:
+                if key is not None:
+                    known.add(key)
+                entries.append(entry)
+                recovered += 1
+    if desc_wall or recovered == 0:
+        logger.warning(
+            "Drime listing for folder %s may be incomplete: paging wall reached "
+            "at %d unique entries (Drime serves at most 2,500 per ordering); "
+            "subdivide the folder in Drime to list it fully",
+            folder_id, len(entries),
+        )
+    return entries
 
 
 def _is_folder(entry: dict[str, Any]) -> bool:

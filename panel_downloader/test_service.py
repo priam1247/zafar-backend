@@ -671,6 +671,70 @@ def test_library_snapshot_records_failed_account_and_keeps_the_other(tmp_path, m
     assert snapshot["entries"] == []
 
 
+def test_library_snapshot_paging_wall_recovers_via_descending_pass(tmp_path, monkeypatch):
+    """A folder deeper than Drime's 2,500-entry paging wall: ascending
+    pages repeat from page 26 while last_page fabricates page+1, so the
+    scan must stop on the repeat page (not loop, not trust meta, not
+    fail the account) and recover the rest from the descending pass --
+    3,000 unique files in the snapshot."""
+    import json
+    import urllib.parse
+
+    monkeypatch.setattr("panel_downloader.service._snapshot_ram", None)
+    monkeypatch.setattr("panel_downloader.service._snapshot_building", False)
+
+    total = 3000
+    seen_desc: list[int] = []
+
+    def entry(i):
+        return {"id": str(i), "name": f"f{i}.pdf", "hash": f"h{i}",
+                "file_size": 1, "mime": "application/pdf"}
+
+    class FakeResponse:
+        status = 200
+        headers = {"Content-Type": "application/json"}
+
+        def __init__(self, payload):
+            self._payload = payload
+
+        def read(self, *a):
+            return self._payload
+
+        def close(self):
+            pass
+
+    def fake_urlopen(request, timeout=None):
+        params = urllib.parse.parse_qs(urllib.parse.urlparse(request.full_url).query)
+        folder = params["folderId"][0]
+        page = int(params["page"][0])
+        if request.get_header("Authorization") == "Bearer drime-key":
+            return FakeResponse(b'{"data": []}')
+        if folder == "1476647325":
+            payload = {"data": [{"id": "2", "name": "Big", "type": "folder"}]}
+            return FakeResponse(json.dumps(payload).encode())
+        descending = params.get("orderDir") == ["desc"]
+        if descending:
+            seen_desc.append(page)
+        window = list(range(total - 2500, total)) if descending else list(range(2500))
+        lo = (page - 1) * 100
+        chunk = window[lo:lo + 100] or window[:100]
+        payload = {
+            "data": [entry(i) for i in chunk],
+            "meta": {"current_page": page, "last_page": page + 1},
+        }
+        return FakeResponse(json.dumps(payload).encode())
+
+    monkeypatch.setattr("panel_downloader.service.open_upstream", fake_urlopen)
+    cfg = config(drime2_api_key="key-two", cache_dir=str(tmp_path))
+    snapshot = get_library_snapshot(cfg, force=True)
+
+    hashes = [i["entry"]["hash"] for i in snapshot["entries"]]
+    assert snapshot["accounts_failed"] == []
+    assert len(hashes) == total
+    assert set(hashes) == {f"h{i}" for i in range(total)}
+    assert seen_desc  # the descending pass actually ran
+
+
 def test_the_request_looks_like_the_one_that_already_works(monkeypatch):
     """The uploader that works against Drime sends a browser User-Agent and a
     workspaceId. Python's default agent is the difference, and this is what
