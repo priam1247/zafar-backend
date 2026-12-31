@@ -216,13 +216,24 @@ class D1HTTPTransport(_Transport):
         # write, which is exactly why the retry recreates it.
         attempts = 5
         last_error: Exception | None = None
+        # A retry is only safe when the request provably did not apply. This
+        # transport used to replay everything five times: a write whose
+        # reply was lost in transit (timeout, reset, a 5xx from Cloudflare's
+        # edge after the origin committed) was sent again, duplicating
+        # INSERTs — download logs, audit rows, counters — with no error
+        # anywhere. Reads replay freely; writes replay only on a 429
+        # (rejected before execution) or when the failure happened before
+        # the request ever left the socket.
+        read_only = _body_is_read_only(body)
         for attempt in range(attempts):
+            sent = False
             try:
                 with self._lock:
                     if self._connection is None:
                         self._connection = self._connect()
                     connection = self._connection
                     try:
+                        sent = True
                         connection.request("POST", path, body=data, headers=headers)
                         response = connection.getresponse()
                         raw = response.read()
@@ -231,7 +242,11 @@ class D1HTTPTransport(_Transport):
                         # Never reuse a socket that failed mid-request.
                         self._drop_connection()
                         raise
-                if status in (429, 500, 502, 503, 504) and attempt + 1 < attempts:
+                if status == 429 and attempt + 1 < attempts:
+                    last_error = OperationalError(f"D1 returned HTTP {status}")
+                    self._backoff(attempt)
+                    continue
+                if status in (500, 502, 503, 504) and read_only and attempt + 1 < attempts:
                     last_error = OperationalError(f"D1 returned HTTP {status}")
                     self._backoff(attempt)
                     continue
@@ -242,7 +257,7 @@ class D1HTTPTransport(_Transport):
                         raise OperationalError(f"D1 returned HTTP {status}") from parse_exc
             except (OSError, http.client.HTTPException) as exc:  # socket errors, resets, timeouts
                 last_error = exc
-                if attempt + 1 < attempts:
+                if attempt + 1 < attempts and (not sent or read_only):
                     self._backoff(attempt)
                     continue
                 raise OperationalError(f"D1 unreachable: {exc}") from exc
@@ -290,13 +305,37 @@ def _is_transaction_control(sql: str) -> bool:
     return bool(parts) and parts[0].rstrip(";").upper() in _TXN_WORDS
 
 
+def _is_read_only_statement(sql: str) -> bool:
+    """True only for a plain SELECT. WITH/PRAGMA/anything else is treated as
+    a write: guessing wrong must fail toward not retrying, never toward
+    replaying a mutation whose first attempt may have landed."""
+    text = (sql or "").lstrip(" (")
+    return text[:6].upper() == "SELECT" and (len(text) == 6 or text[6] in " \t\r\n")
+
+
+def _body_is_read_only(body: dict) -> bool:
+    if isinstance(body.get("sql"), str):
+        return _is_read_only_statement(body["sql"])
+    batch = body.get("batch")
+    if isinstance(batch, list) and batch:
+        return all(
+            _is_read_only_statement(str(stmt.get("sql", ""))) for stmt in batch
+            if isinstance(stmt, dict)
+        )
+    return False
+
+
 def _convert_param(value):
     if isinstance(value, bool):  # bool is a subclass of int; keep it explicit
         return int(value)
     if value is None or isinstance(value, (str, int, float)):
         return value
-    if isinstance(value, (_dt.datetime, _dt.date)):
+    if isinstance(value, _dt.datetime):
         return value.isoformat(sep=" ")
+    if isinstance(value, _dt.date):
+        # date.isoformat() takes no `sep` — only datetime's does. Passing it
+        # raised TypeError for every date-only parameter.
+        return value.isoformat()
     raise ProgrammingError(f"unsupported parameter type for D1: {type(value).__name__}")
 
 

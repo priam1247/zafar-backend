@@ -385,8 +385,10 @@ def list_papers(
     pdf_files = _sorted_papers(pdf_files, sort)
     total_count = len(pdf_files)
     # Keep real, server-side zero-result search terms for the admin upload
-    # queue. Store no account identity or token; the query is bounded.
-    if q and q.strip():
+    # queue. Store no account identity or token; the query is bounded. Only
+    # zero-result terms: the privacy notice promises exactly that, and a
+    # successful search teaches the upload queue nothing anyway.
+    if q and q.strip() and total_count == 0:
         # One *insert* per request is fine; the write amplification was that the
         # same query was stored again on every poll. Search boxes fire per
         # keystroke (debounced 300ms client-side), so "bio" -> "biol" -> ... put
@@ -403,8 +405,19 @@ def list_papers(
             .first()
         )
         if existing is not None:
-            existing.count = (existing.count or 1) + 1
-            existing.at = datetime.now(timezone.utc)
+            now = datetime.now(timezone.utc)
+            seen_at = existing.at
+            if seen_at is not None and seen_at.tzinfo is None:
+                seen_at = seen_at.replace(tzinfo=timezone.utc)
+            if seen_at is not None and seen_at < now - timedelta(days=14):
+                # The admin ranking sums `count` over a 14-day window keyed on
+                # last-seen, so a lifetime counter bumped once today would
+                # report a year's repeats as this fortnight's demand. A term
+                # unseen longer than the window starts its count over.
+                existing.count = 1
+            else:
+                existing.count = (existing.count or 1) + 1
+            existing.at = now
         else:
             db.add(SearchLog(q=query, results=total_count, section=section, count=1))
         db.commit()
@@ -670,8 +683,28 @@ def get_download_url(
     # A ticket is free: it only proves the file exists and the caller may ask
     # for it. The allowance is spent when bytes are actually requested
     # (claim_download_ticket), which is what makes retries and resumed transfers
-    # cost a student nothing.
+    # cost a student nothing. But when the allowance is *already* spent the
+    # claim can only refuse, so minting a link the browser then navigates to
+    # blind just shows the student a raw JSON error page: refuse here, at
+    # click time, with the same 429 the claim would have returned.
     user_id = current_user.id
+    quota = _quota_out(db, user_id)
+    left = {
+        "paper": quota.papers_left,
+        "book": quota.books_left,
+        "notes": quota.notes_left,
+        "marking_keys": quota.marking_keys_left,
+    }[quota_category]
+    if left <= 0:
+        now = datetime.now(timezone.utc)
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        retry_after = max(1, int((midnight + timedelta(days=1) - now).total_seconds()))
+        raise APIError(
+            status_code=429,
+            detail="Daily download limit reached",
+            code="limit_reached",
+            headers={"Retry-After": str(retry_after)},
+        )
     download = DownloadLog(
         user_id=user_id,
         file_id=file_id,
@@ -694,7 +727,7 @@ def get_download_url(
         # Seconds until this link stops working. It is the resume window, so it
         # is intentionally long; the client uses it only as a timeout hint.
         expires_in=settings.download_link_ttl_seconds,
-        quota=_quota_out(db, user_id),
+        quota=quota,
     )
 
 

@@ -1445,6 +1445,13 @@ def _serve_cached(path, config, name, origin, range_header, ticket):
     if status == 416:
         handle.close()
         return _error(416, "Range not satisfiable", config, origin)
+    # Same rule as the upstream path: no readable byte, no claim. An empty
+    # read here means a corrupt/truncated cache entry, so fall through to
+    # Drime instead of charging for a file that cannot be served.
+    handle.seek(byte_range.start if byte_range else 0)
+    if not handle.read(1):
+        handle.close()
+        return None
     claim_status, retry_after = claim(config.claim_url, ticket)
     if claim_status != 200:
         handle.close()
@@ -1591,6 +1598,27 @@ def handle_download(query: dict[str, list[str]], headers: dict[str, str], range_
                        file_id, exc.status, exc.upstream_status, exc.upstream_detail or "-")
         return _error(exc.status, str(exc), config, origin)
 
+    # Read the first body byte BEFORE claiming. Claiming on headers alone
+    # spent the student's allowance even when the very first read failed
+    # (upstream reset, empty body): nothing was delivered, so nothing may be
+    # charged (docs/LIMITS.md). The buffered chunk is replayed into the body
+    # stream below, and a refused claim still closes the upstream unread
+    # beyond this one chunk.
+    iterator = upstream.iter_bytes()
+    first_chunk = b""
+    try:
+        for chunk in iterator:
+            if chunk:
+                first_chunk = chunk
+                break
+    except Exception:  # noqa: BLE001 - any first-read failure is unclaimed
+        logger.warning("download %s produced no body bytes (first read failed)", file_id, exc_info=True)
+        upstream.close()
+        return _error(502, "The download could not be started. Please try again.", config, origin)
+    if not first_chunk:
+        upstream.close()
+        return _error(502, "The download could not be started. Please try again.", config, origin)
+
     status, retry_after = claim(config.claim_url, ticket)
     if status != 200:
         upstream.close()
@@ -1633,7 +1661,11 @@ def handle_download(query: dict[str, list[str]], headers: dict[str, str], range_
         nonlocal store, tmp_path, written
         completed = False
         try:
-            for chunk in upstream.iter_bytes():
+            def _stream():
+                yield first_chunk
+                yield from iterator
+
+            for chunk in _stream():
                 if store is not None:
                     written += len(chunk)
                     if written > config.cache_max_bytes:

@@ -48,6 +48,21 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 logger = logging.getLogger(__name__)
 
 CODE_TTL_MINUTES = 10
+VERIFY_MAX_ATTEMPTS = 10
+
+
+def _code_send_cooldowns(request: Request, email: str) -> None:
+    """Per-recipient ceilings on verification-code sends, keyed by account.
+
+    Unthrottled resend/register/forgot endpoints were an email-bombing
+    vector: anyone could flood a victim's inbox (or burn the shared Gmail
+    daily budget) with unauthenticated requests. These buckets are
+    identifier-keyed with ip_limit=0 (shared school NATs stay unaffected;
+    see tests/test_shared_ip_auth_limits.py): one code per minute, five
+    per hour, per address.
+    """
+    limit_request(request, "auth-resend-burst", email, limit=1, window=60, ip_limit=0)
+    limit_request(request, "auth-resend-hourly", email, limit=5, window=3600, ip_limit=0)
 
 
 # Maintenance closure does not apply to /auth (see the exemptions in
@@ -262,15 +277,15 @@ def register(request: Request, payload: UserRegister, db: Session = Depends(get_
         # Instead, quietly re-arm the row and resend, so the caller learns
         # nothing and the legitimate owner still gets a code. The stored name
         # and password are left alone: re-registering is not password reset.
+        _code_send_cooldowns(request, email)
         code = _new_code()
+        # Deliver first, commit after: on SMTP failure the 503 propagates
+        # (never a false "code sent") and the previous code stays valid.
+        deliver_verification_code(db, existing.email, code)
         existing.verification_code = _hash_code(code)
         existing.code_expires_at = datetime.now(timezone.utc) + timedelta(minutes=CODE_TTL_MINUTES)
         existing.verification_attempts = 0
         db.commit()
-        try:
-            deliver_verification_code(db, existing.email, code)
-        except APIError as exc:
-            logger.warning("Verification email could not be sent (%s)", exc.code)
         return RegisterOut(**sent)
 
     code = _new_code()
@@ -309,15 +324,13 @@ def register(request: Request, payload: UserRegister, db: Session = Depends(get_
                     detail="An account with this email already exists",
                     code="verified",
                 )
+            _code_send_cooldowns(request, email)
             code = _new_code()
+            deliver_verification_code(db, existing.email, code)
             existing.verification_code = _hash_code(code)
             existing.code_expires_at = datetime.now(timezone.utc) + timedelta(minutes=CODE_TTL_MINUTES)
             existing.verification_attempts = 0
             db.commit()
-            try:
-                deliver_verification_code(db, existing.email, code)
-            except APIError as exc:
-                logger.warning("Verification email could not be sent (%s)", exc.code)
             return RegisterOut(message="Code sent to your Gmail", email=email)
         raise APIError(
             status_code=409,
@@ -331,19 +344,25 @@ def register(request: Request, payload: UserRegister, db: Session = Depends(get_
 @router.post("/verify")
 def verify(request: Request, payload: VerifyCode, db: Session = Depends(get_db)):
     email = canonical_email(str(payload.email))
+    # Per-address guess budget (identifier-keyed): bounds brute force
+    # without punishing a classroom behind one NAT.
+    limit_request(request, "auth-verify", email, limit=10, window=60, ip_limit=0)
     user = db.query(User).filter(User.email == email).first()
-    if not user:
-        raise APIError(status_code=404, detail="Account not found", code="account_missing")
-    if user.is_verified:
-        return {"message": "Already verified"}
-    # No attempt ceiling. Mistyping a six-digit code a few times is normal and
-    # used to lock a student out until they requested a new code -- which itself
-    # consumed another email slot. The code's own 10-minute TTL is what ends it,
-    # and a correct code is required to proceed regardless.
-    #
+    # Uniform failure: missing account, already-verified account and wrong
+    # code are indistinguishable — /auth/verify must not double as an
+    # account-existence/status oracle for unauthenticated callers.
+    if not user or user.is_verified:
+        raise APIError(status_code=400, detail="Incorrect code", code="code_invalid")
     # Constant-time compare — no timing side-channel on the code.
     if not _code_matches(user.verification_code, payload.code):
-        user.verification_attempts += 1  # kept for support diagnostics only
+        user.verification_attempts += 1
+        if user.verification_attempts >= VERIFY_MAX_ATTEMPTS:
+            # Ceiling reached: this code is dead; a fresh one must be
+            # requested through the (cooldown-limited) resend flow, so
+            # resend cannot be used to multiply guesses cheaply.
+            user.verification_code = None
+            user.code_expires_at = None
+            user.verification_attempts = 0
         db.commit()
         raise APIError(
             status_code=400,
@@ -375,17 +394,21 @@ def verify(request: Request, payload: VerifyCode, db: Session = Depends(get_db))
 def resend(request: Request, payload: ResendCode, db: Session = Depends(get_db)):
     email = canonical_email(str(payload.email))
     user = db.query(User).filter(User.email == email).first()
+    # Uniform response: missing and already-verified addresses get the same
+    # 200 as a real resend (and no mail), so resend is not a status oracle.
     if not user or user.is_verified:
-        raise APIError(status_code=400, detail="Cannot resend a code for this account", code="resend_unavailable")
+        return {"message": "If that email has an unverified account, a new code has been sent"}
 
+    _code_send_cooldowns(request, email)
     code = _new_code()
+    # Deliver before replacing the stored code: on SMTP failure the 503
+    # propagates and the previously issued code stays valid.
+    deliver_verification_code(db, email, code)
     user.verification_code = _hash_code(code)
     user.code_expires_at = datetime.now(timezone.utc) + timedelta(minutes=CODE_TTL_MINUTES)
     user.verification_attempts = 0  # fresh code = a fresh set of attempts
     db.commit()
-
-    deliver_verification_code(db, email, code)
-    return {"message": "New code sent"}
+    return {"message": "If that email has an unverified account, a new code has been sent"}
 
 
 @router.post("/login", response_model=Token)
@@ -558,21 +581,27 @@ def login_with_google(
             code="user_suspended",
         )
     if user.signup_method != "google":
-        # Google has just proved control of this mailbox. If the account was
-        # created by email registration, its password was set by whoever
-        # completed that registration — which, in the pre-hijack case, is an
-        # attacker who registered the victim's address before the victim did.
-        # Replacing it with an unknown random value (exactly what a Google-
-        # created account gets) stops that password from working, and
-        # `password_changed_at` invalidates any JWT already issued. Pending
-        # reset codes are dropped for the same reason: the owner has just
-        # proven ownership, so an in-flight reset request is superseded.
-        user.hashed_password = hash_password(secrets.token_urlsafe(48))
-        user.password_changed_at = datetime.now(timezone.utc)
-        user.reset_code = None
-        user.reset_code_expires_at = None
-        user.reset_attempts = 0
-        user.reset_attempts_at = None
+        # First Google link for this account — happens exactly once (the
+        # signup_method flip below is what makes repeat logins skip this).
+        if not user.is_verified:
+            # Pre-hijack defence: an attacker may have pre-registered the
+            # victim's address with a password only they know (account
+            # unverified, code sent to the victim). Google has just proved
+            # mailbox control, so replace that password with an unknown
+            # random value — exactly what a Google-created account starts
+            # with — invalidating attacker sessions via password_changed_at
+            # and dropping any pending reset code.
+            user.hashed_password = hash_password(secrets.token_urlsafe(48))
+            user.password_changed_at = datetime.now(timezone.utc)
+            user.reset_code = None
+            user.reset_code_expires_at = None
+            user.reset_attempts = 0
+            user.reset_attempts_at = None
+        # A verified email/password account keeps its password and every
+        # existing session: Google is being linked, nothing is replaced.
+        # (Previously this rotated on EVERY login because signup_method was
+        # never updated, silently killing password sign-in after first use.)
+        user.signup_method = "google"
         db.commit()
     if not user.is_verified:
         # A verified Google email proves control of this address, including
@@ -700,30 +729,21 @@ def forgot_password(
     An email only actually goes out if the account exists and is verified.
     """
     email = canonical_email(str(payload.email))
+    # Per-address send ceiling (identifier-keyed): bounds inbox flooding /
+    # budget burn without punishing a shared school NAT.
+    limit_request(request, "auth-forgot", email, limit=3, window=3600, ip_limit=0)
     user = db.query(User).filter(User.email == email).first()
     if user and user.is_verified and not _reset_locked(db, user):
         code = _new_code()
-        user.reset_code = _hash_code(code)
-        user.reset_code_expires_at = datetime.now(timezone.utc) + timedelta(minutes=CODE_TTL_MINUTES)
-        # Deliberately NOT resetting `reset_attempts`: the rolling wrong-code
-        # budget in `docs/LIMITS.md` §3 is per account, not per code. Minting a
-        # fresh code here used to zero it, so the documented invariant ("asking
-        # for a new code does not reset the budget") was false — an attacker
-        # could spend up to 24 guesses per code, request a fresh code, and get
-        # a fresh budget every cycle. That would not have made guessing
-        # *infeasible* — each new code invalidates old guesses, but random
-        # guesses against successive codes still accumulate probability
-        # (~24 guesses per 6-digit code means roughly 28,000 reset requests
-        # for even odds). Slow and noisy, thanks to a real email per cycle —
-        # but the rolling budget, preserved across mints, is the actual bound.
-        # (`_reset_locked` above has already refilled the budget if its window
-        # elapsed, so a legitimately expired budget is not carried over.)
-        db.commit()
-        try:
-            deliver_reset_code(db, email, code)
-        except APIError as exc:
-            # Preserve the endpoint's account-enumeration-safe response.
-            logger.warning("Password reset email could not be sent (%s)", exc.code)
+        # Deliver before storing: a failed send leaves any previous code
+        # valid instead of replacing it with one nobody received.
+        if deliver_reset_code(db, email, code):
+            user.reset_code = _hash_code(code)
+            user.reset_code_expires_at = datetime.now(timezone.utc) + timedelta(minutes=CODE_TTL_MINUTES)
+            # Deliberately NOT resetting `reset_attempts`: the rolling
+            # wrong-code budget is per account, not per code (see
+            # docs/LIMITS.md §3). Minting must not hand back a fresh budget.
+            db.commit()
     return {"message": "If that email has an account, a reset code has been sent"}
 
 
@@ -731,49 +751,53 @@ def forgot_password(
 def reset_password(request: Request, payload: ResetPassword, db: Session = Depends(get_db)):
     email = canonical_email(str(payload.email))
     user = db.query(User).filter(User.email == email).first()
-    if user is not None and _reset_locked(db, user):
-        raise APIError(
-            status_code=429,
-            detail="Too many incorrect attempts. Please try again later.",
-            code="too_many_attempts",
-            headers={"Retry-After": str(int(RESET_LOCKOUT_WINDOW.total_seconds()))},
-        )
     # Same "Incorrect or expired code" message whether the account doesn't
     # exist, no reset was ever requested, the code's wrong, or it expired —
     # doesn't leak which case it is, same principle as the endpoint above.
     generic_error = APIError(status_code=400, detail="Incorrect or expired code", code="code_invalid")
 
-    if not user or not user.reset_code:
-        raise generic_error
-    # A wrong code is a plain 400 (no per-code attempt ceiling, for the same
-    # reason as /verify: a mistyped code must not lock a student out of their
-    # own account), but it spends one unit of the rolling per-account budget
-    # checked above, and that budget is not reset by minting a fresh code.
-    # The 10-minute TTL bounds each individual code; the budget bounds
-    # guessing across codes. (A fresh code replacing the old one would not
-    # bound it on its own — guesses against successive codes accumulate.)
-    if not _code_matches(user.reset_code, payload.code):
-        user.reset_attempts += 1
-        user.reset_attempts_at = datetime.now(timezone.utc)
-        db.commit()
-        raise APIError(status_code=400, detail="Incorrect or expired code", code="code_invalid")
-    if _expired(user.reset_code_expires_at):
-        # The right code, too late. Burn it: leaving it live meant a leaked but
-        # expired code stayed a valid guess target (and one that costs no
-        # attempt), so the TTL did not really end its life.
+    # A correct, unexpired code ALWAYS works: an attacker's wrong guesses
+    # must never lock the legitimate owner out of their own recovery (the
+    # previous order checked the lockout first, so 25 guesses denied even
+    # the genuine emailed code for 6 hours). The rolling budget and the
+    # rate limiter below bound *wrong* guesses only.
+    if user and user.reset_code and _code_matches(user.reset_code, payload.code):
+        if _expired(user.reset_code_expires_at):
+            # The right code, too late. Burn it so an expired code does not
+            # stay a cost-free guess target.
+            user.reset_code = None
+            user.reset_code_expires_at = None
+            db.commit()
+            raise generic_error
+        user.hashed_password = hash_password(payload.new_password)
+        user.password_changed_at = datetime.now(timezone.utc)
         user.reset_code = None
         user.reset_code_expires_at = None
+        user.reset_attempts = 0
+        user.reset_attempts_at = None
         db.commit()
-        raise APIError(status_code=400, detail="Incorrect or expired code", code="code_invalid")
+        return {"message": "Password updated — you can now sign in"}
 
-    user.hashed_password = hash_password(payload.new_password)
-    user.password_changed_at = datetime.now(timezone.utc)
-    user.reset_code = None
-    user.reset_code_expires_at = None
-    user.reset_attempts = 0
-    user.reset_attempts_at = None
+    # Wrong/missing code from here: throttle per address, then spend from
+    # the rolling per-account budget (not reset by minting a fresh code).
+    limit_request(request, "auth-reset", email, limit=10, window=60, ip_limit=0)
+    if not user or not user.reset_code:
+        raise generic_error
+    if _reset_locked(db, user):
+        last = user.reset_attempts_at
+        if last.tzinfo is None:  # SQLite hands back naive datetimes
+            last = last.replace(tzinfo=timezone.utc)
+        remaining = max(1, int((last + RESET_LOCKOUT_WINDOW - datetime.now(timezone.utc)).total_seconds()))
+        raise APIError(
+            status_code=429,
+            detail="Too many incorrect attempts. Please try again later.",
+            code="too_many_attempts",
+            headers={"Retry-After": str(remaining)},
+        )
+    user.reset_attempts += 1
+    user.reset_attempts_at = datetime.now(timezone.utc)
     db.commit()
-    return {"message": "Password updated — you can now sign in"}
+    raise generic_error
 
 
 @router.get("/quota", response_model=QuotaOut)

@@ -198,3 +198,45 @@ def test_google_sign_in_invalidates_pre_existing_password(client, db_session, mo
         "/auth/login", data={"email": "victim@gmail.com", "password": "attacker-pass"}
     )
     assert login.status_code == 401
+
+
+def test_google_sign_in_preserves_verified_password_and_sessions(client, db_session, monkeypatch):
+    """F-001 regression: a verified email/password user linking Google keeps
+    their password and their other sessions — on the first AND second Google
+    sign-in. (Previously every Google login rotated the password because
+    signup_method was never updated to "google".)"""
+    _enable_google(monkeypatch)
+    import routers.auth as auth_router
+    from conftest import delivered_code
+    from models import User
+
+    client.post("/auth/register", json={"name": "Vera", "email": "verifiedlink@gmail.com", "password": "my-password-1"})
+    client.post("/auth/verify", json={"email": "verifiedlink@gmail.com", "code": delivered_code("verifiedlink@gmail.com")})
+    first = client.post("/auth/login", data={"email": "verifiedlink@gmail.com", "password": "my-password-1"})
+    assert first.status_code == 200
+    first_token = first.json()["access_token"]
+    db = db_session()
+    original_hash = db.query(User).filter_by(email="verifiedlink@gmail.com").one().hashed_password
+    db.close()
+
+    monkeypatch.setattr(
+        auth_router.google_id_token,
+        "verify_oauth2_token",
+        lambda *args, **kwargs: {"sub": "subject", "email": "verifiedlink@gmail.com", "email_verified": True},
+    )
+
+    google_first = client.post("/auth/google", json={"credential": "verified-token"})
+    assert google_first.status_code == 200, google_first.text
+
+    db = db_session()
+    user = db.query(User).filter_by(email="verifiedlink@gmail.com").one()
+    assert user.hashed_password == original_hash
+    assert user.signup_method == "google"
+    db.close()
+    # Pre-Google session survives; password login still works.
+    assert client.get("/auth/me", headers={"Authorization": f"Bearer {first_token}"}).status_code == 200
+    assert client.post("/auth/login", data={"email": "verifiedlink@gmail.com", "password": "my-password-1"}).status_code == 200
+
+    # Second Google sign-in: still no rotation.
+    assert client.post("/auth/google", json={"credential": "verified-token"}).status_code == 200
+    assert client.post("/auth/login", data={"email": "verifiedlink@gmail.com", "password": "my-password-1"}).status_code == 200

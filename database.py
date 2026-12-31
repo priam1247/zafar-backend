@@ -55,6 +55,10 @@ if is_sqlite:
         cur.execute("PRAGMA cache_size=-8000")    # up to 8MB page cache
         cur.execute("PRAGMA temp_store=MEMORY")
         cur.execute("PRAGMA busy_timeout=15000")  # wait instead of "database is locked"
+        # Enforce foreign keys like D1 does. Without this, SQLite silently
+        # allowed deleting a parent row over live children — the exact
+        # delete-order bug that only ever surfaced in production.
+        cur.execute("PRAGMA foreign_keys=ON")
         cur.close()
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)

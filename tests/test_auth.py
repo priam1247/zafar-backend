@@ -206,7 +206,9 @@ def test_resend_issues_new_code(client, db_session):
     db.close()
 
 
-def test_resend_rejected_once_verified(client, db_session):
+def test_resend_answers_uniformly_for_verified_unknown_and_real(client, db_session):
+    """F-004: resend must not be a status oracle — a verified account, an
+    unknown address, and a genuine resend all answer the same 200."""
     client.post("/auth/register", json={"name": "Test Student", "email": "already@gmail.com", "password": "hunter22"})
     from models import User
     db = db_session()
@@ -215,8 +217,12 @@ def test_resend_rejected_once_verified(client, db_session):
     db.commit()
     db.close()
 
-    resp = client.post("/auth/resend", json={"email": "already@gmail.com"})
-    assert resp.status_code == 400
+    verified_resp = client.post("/auth/resend", json={"email": "already@gmail.com"})
+    assert verified_resp.status_code == 200
+
+    unknown_resp = client.post("/auth/resend", json={"email": "nobody-resend@gmail.com"})
+    assert unknown_resp.status_code == 200
+    assert unknown_resp.json() == verified_resp.json()
 
 
 def test_login_token_contains_stable_user_claims(client, db_session):
@@ -474,7 +480,77 @@ def test_login_accepts_the_username_form_field(client):
     assert jwt.get_unverified_claims(signed_in.json()["access_token"])["role"] == "student" 
 
 
-def test_password_reset_is_not_brute_forceable_after_removing_the_attempt_ceiling(client, db_session):
+def test_verify_failure_is_uniform_and_code_dies_at_attempt_ceiling(client, db_session, monkeypatch):
+    """F-003/F-004: /auth/verify must not be an enumeration oracle, and a
+    6-digit code must die after VERIFY_MAX_ATTEMPTS wrong guesses."""
+    import routers.auth as auth_router
+    from conftest import delivered_code
+
+    # The ceiling logic is under test here, not the 10/min limiter.
+    monkeypatch.setattr(auth_router, "limit_request", lambda *args, **kwargs: None)
+
+    client.post("/auth/register", json={"name": "Vera", "email": "verifyceil@gmail.com", "password": "pass1234"})
+    real_code = delivered_code("verifyceil@gmail.com")
+    wrong = "000000" if real_code != "000000" else "111111"
+
+    # Unknown address: identical response to a wrong code on a real account.
+    unknown = client.post("/auth/verify", json={"email": "nobody-ceil@gmail.com", "code": wrong})
+    assert unknown.status_code == 400
+    assert unknown.headers["x-error-code"] == "code_invalid"
+
+    for _ in range(auth_router.VERIFY_MAX_ATTEMPTS):
+        attempt = client.post("/auth/verify", json={"email": "verifyceil@gmail.com", "code": wrong})
+        assert attempt.status_code == 400
+        assert attempt.headers["x-error-code"] == "code_invalid"
+
+    # Ceiling reached: even the genuine code is dead now.
+    dead = client.post("/auth/verify", json={"email": "verifyceil@gmail.com", "code": real_code})
+    assert dead.status_code == 400
+    assert dead.headers["x-error-code"] == "code_invalid"
+
+    # A fresh code via resend works again; already-verified answers uniformly.
+    assert client.post("/auth/resend", json={"email": "verifyceil@gmail.com"}).status_code == 200
+    fresh = delivered_code("verifyceil@gmail.com")
+    assert client.post("/auth/verify", json={"email": "verifyceil@gmail.com", "code": fresh}).status_code == 200
+    again = client.post("/auth/verify", json={"email": "verifyceil@gmail.com", "code": fresh})
+    assert again.status_code == 400
+    assert again.headers["x-error-code"] == "code_invalid"
+
+
+def test_failed_code_send_never_kills_the_previous_code(client, monkeypatch):
+    """F-006: delivery happens before the stored code is replaced, and a
+    delivery failure is reported honestly (503), never as a false 201."""
+    import email_utils
+    import routers.auth as auth_router
+    from conftest import delivered_code
+
+    monkeypatch.setattr(auth_router, "limit_request", lambda *args, **kwargs: None)
+    client.post("/auth/register", json={"name": "Rex", "email": "keepcode@gmail.com", "password": "pass1234"})
+    original = delivered_code("keepcode@gmail.com")
+
+    def fail(_email, _code):
+        raise email_utils.EmailDeliveryError("smtp down")
+
+    monkeypatch.setattr(email_utils, "send_code", fail)
+    assert client.post("/auth/resend", json={"email": "keepcode@gmail.com"}).status_code == 503
+    again = client.post("/auth/register", json={"name": "Rex", "email": "keepcode@gmail.com", "password": "pass1234"})
+    assert again.status_code == 503
+    assert again.headers["x-error-code"] == "email_delivery_failed"
+    # The previously issued code still verifies.
+    assert client.post("/auth/verify", json={"email": "keepcode@gmail.com", "code": original}).status_code == 200
+
+
+def test_resend_is_cooldown_limited_per_recipient(client):
+    """F-002: resend is throttled per address — a second immediate resend
+    is a 429, not another email."""
+    client.post("/auth/register", json={"name": "Cool", "email": "cooldown@gmail.com", "password": "pass1234"})
+    assert client.post("/auth/resend", json={"email": "cooldown@gmail.com"}).status_code == 200
+    blocked = client.post("/auth/resend", json={"email": "cooldown@gmail.com"})
+    assert blocked.status_code == 429
+    assert blocked.headers["x-error-code"] == "rate_limited"
+
+
+def test_password_reset_is_not_brute_forceable_after_removing_the_attempt_ceiling(client, db_session, monkeypatch):
     """The old five-guesses-per-code limit is gone; this replaces it.
 
     Removing it outright would let a script guess a 6-digit reset code without
@@ -491,6 +567,10 @@ def test_password_reset_is_not_brute_forceable_after_removing_the_attempt_ceilin
     user.is_verified = True
     db.commit()
     db.close()
+
+    # The rolling budget is under test here, not the per-minute limiter
+    # (which would cap the guessing run before the budget ever trips).
+    monkeypatch.setattr(auth_router, "limit_request", lambda *args, **kwargs: None)
 
     client.post("/auth/forgot-password", json={"email": "brute@gmail.com"})
     real_code = delivered_code("brute@gmail.com")
@@ -511,27 +591,27 @@ def test_password_reset_is_not_brute_forceable_after_removing_the_attempt_ceilin
         }).status_code)
     assert 429 in statuses, "a sustained guessing run must be stopped"
 
-    # The genuine code is refused while locked, which is the cost of the bound.
-    locked = client.post("/auth/reset-password", json={
+    # Wrong guesses are refused 429 while the budget is spent, with
+    # Retry-After counting down the *remaining* window.
+    still_locked = client.post("/auth/reset-password", json={
+        "email": "brute@gmail.com", "code": wrong, "new_password": "another-pass",
+    })
+    assert still_locked.status_code == 429
+    assert still_locked.headers["x-error-code"] == "too_many_attempts"
+    assert 0 < int(still_locked.headers["retry-after"]) <= 6 * 3600
+
+    # The genuine code is NEVER refused because of someone else's guesses:
+    # an attacker must not be able to deny recovery to the account owner.
+    fixed = client.post("/auth/reset-password", json={
         "email": "brute@gmail.com", "code": real_code, "new_password": "correct-horse",
     })
-    assert locked.status_code == 429
-    assert locked.headers["x-error-code"] == "too_many_attempts"
-
-    # And the window expires on its own.
-    from datetime import datetime, timedelta, timezone
-
-    db = db_session()
-    user = db.query(User).filter_by(email="brute@gmail.com").one()
-    user.reset_attempts_at = datetime.now(timezone.utc) - timedelta(hours=7)
-    db.commit()
-    db.close()
-    assert client.post("/auth/reset-password", json={
-        "email": "brute@gmail.com", "code": real_code, "new_password": "correct-horse",
+    assert fixed.status_code == 200, fixed.text
+    assert client.post("/auth/login", data={
+        "email": "brute@gmail.com", "password": "correct-horse",
     }).status_code == 200
 
 
-def test_requesting_a_new_reset_code_does_not_refill_the_wrong_code_budget(client, db_session):
+def test_requesting_a_new_reset_code_does_not_refill_the_wrong_code_budget(client, db_session, monkeypatch):
     """A-5: the rolling budget is per account, not per code.
 
     `docs/LIMITS.md` §3 promises that requesting a fresh code does not reset
@@ -539,11 +619,13 @@ def test_requesting_a_new_reset_code_does_not_refill_the_wrong_code_budget(clien
     mint. A fresh code does make earlier guesses worthless — yet random
     guesses against successive codes still accumulate, so minting must not
     hand back a fresh budget either: spend 24 guesses, mint, and the next
-    wrong guess must lock the account (the genuine new code refused too).
+    wrong guess must lock the account (wrong guesses are then refused 429; the genuine new code still works).
     """
     import routers.auth as auth_router
     from conftest import delivered_code
     from models import User
+
+    monkeypatch.setattr(auth_router, "limit_request", lambda *args, **kwargs: None)
 
     client.post("/auth/register", json={"name": "Reset", "email": "budgetrefill@gmail.com", "password": "pass1234"})
     db = db_session()
@@ -574,9 +656,14 @@ def test_requesting_a_new_reset_code_does_not_refill_the_wrong_code_budget(clien
         "email": "budgetrefill@gmail.com", "code": second_wrong, "new_password": "another-pass",
     }).status_code == 400
 
-    # Budget exhausted across the mint: even the genuine new code is refused.
-    locked = client.post("/auth/reset-password", json={
+    # Budget exhausted across the mint: further wrong guesses are refused,
+    # but the genuine new code still resets the password.
+    over = client.post("/auth/reset-password", json={
+        "email": "budgetrefill@gmail.com", "code": second_wrong, "new_password": "another-pass",
+    })
+    assert over.status_code == 429
+    assert over.headers["x-error-code"] == "too_many_attempts"
+    fixed = client.post("/auth/reset-password", json={
         "email": "budgetrefill@gmail.com", "code": second_code, "new_password": "correct-horse",
     })
-    assert locked.status_code == 429
-    assert locked.headers["x-error-code"] == "too_many_attempts"
+    assert fixed.status_code == 200, fixed.text

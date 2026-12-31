@@ -46,7 +46,11 @@ python scripts/migrate_database.py --source "postgresql://...?sslmode=require" -
 ```
 
 The script refuses to write into a non-empty target, and it checks row counts on
-both sides afterwards. It only reads from the source.
+both sides afterwards. It only reads from the source. If a copy is interrupted
+halfway, rerun with `--reset-target` to drop and recreate the target tables —
+that flag is the only supported recovery, and it is also why the default
+refusal exists. A `postgresql://` source needs a driver the app itself does not
+install: `pip install psycopg2-binary` first.
 
 ## 5. Smoke test before cutting over
 

@@ -99,3 +99,41 @@ def test_the_required_column_check_catches_the_column_being_added_later(engine):
     _mark_current(engine)
     main._run_migrations()
     assert {"reset_attempts_at"} <= _columns(engine)
+
+
+def test_canonicalisation_never_deletes_without_a_verified_survivor(tmp_path):
+    """DB07: a startup migration must not delete accounts on its own
+    authority. Two unverified spellings of one inbox both survive; a
+    verified alias absorbs the unverified holder of the canonical spelling."""
+    from sqlalchemy.orm import Session
+
+    import models
+
+    eng = create_engine(f"sqlite:///{tmp_path / 'aliases.db'}")
+    models.Base.metadata.create_all(bind=eng)
+    with Session(eng) as setup:
+        setup.add_all([
+            models.User(email="pair@gmail.com", username="p1", name="P",
+                        hashed_password="x", is_verified=False),
+            models.User(email="p.a.i.r@gmail.com", username="p2", name="P",
+                        hashed_password="x", is_verified=False),
+            models.User(email="solo@gmail.com", username="s1", name="S",
+                        hashed_password="x", is_verified=False),
+            models.User(email="s.o.l.o@gmail.com", username="s2", name="S",
+                        hashed_password="x", is_verified=True),
+        ])
+        setup.commit()
+
+    with eng.connect() as conn:
+        main._canonicalise_existing_gmail_rows(conn)
+        conn.commit()
+
+    with Session(eng) as check:
+        remaining = {u.email: u.username for u in check.query(models.User).all()}
+    eng.dispose()
+
+    assert remaining == {
+        "pair@gmail.com": "p1",        # untouched: no verified survivor
+        "p.a.i.r@gmail.com": "p2",     # untouched
+        "solo@gmail.com": "s2",        # verified alias won the canonical name
+    }

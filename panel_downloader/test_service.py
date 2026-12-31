@@ -1414,6 +1414,37 @@ def test_a_refused_claim_closes_the_upstream_unread(monkeypatch):
     assert b"secret-bytes" not in reply.body
 
 
+def test_a_first_body_read_failure_is_502_and_never_claims(monkeypatch):
+    """LB07: headers alone must not spend the allowance. If the first body
+    read fails, nothing was delivered and the claim must never happen."""
+    class BrokenRead(FakeResponse):
+        def read(self, size=-1):
+            raise ConnectionResetError("reset by peer")
+
+    claimed = []
+    monkeypatch.setattr(
+        "panel_downloader.service.claim",
+        lambda *a, **k: claimed.append(True) or (200, ""),
+    )
+    patch_drime(monkeypatch, BrokenRead(b"", 200, {}))
+    reply = handle_download(query_for(), {}, None, "f1", config())
+    assert reply.status == 502
+    assert claimed == [], "no byte delivered, no allowance spent"
+
+
+def test_an_empty_body_is_502_and_never_claims(monkeypatch):
+    """LB07: a 200 with zero body bytes is a failed download, not a sale."""
+    claimed = []
+    monkeypatch.setattr(
+        "panel_downloader.service.claim",
+        lambda *a, **k: claimed.append(True) or (200, ""),
+    )
+    patch_drime(monkeypatch, FakeResponse(b"", 200, {"Content-Length": "0"}))
+    reply = handle_download(query_for(), {}, None, "f1", config())
+    assert reply.status == 502
+    assert claimed == []
+
+
 @pytest.mark.parametrize("header", ["bytes=abc", "bytes=5-2", "bytes=-0", "bytes=", "nonsense", "bytes=-"])
 def test_a_malformed_range_is_416_and_never_fetches_or_claims(monkeypatch, header):
     called = []

@@ -29,6 +29,7 @@ from admin_security import (
     totp_step,
 )
 from database import SessionLocal
+from email_identity import canonical_email
 from models import AdminAuditLog, User
 
 
@@ -55,7 +56,10 @@ def enroll(
     confirm_totp: bool = True,
     print_secret: bool = False,
 ) -> None:
-    normalized = email.strip().lower()
+    # Accounts are stored under their canonical identity (Gmail dots/+tags
+    # collapsed), so a dotted spelling must canonicalise before lookup or
+    # the operator is told a real account does not exist.
+    normalized = canonical_email(email)
     db = SessionLocal()
     try:
         user = db.query(User).filter(User.email == normalized).first()

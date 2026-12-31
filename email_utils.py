@@ -45,15 +45,14 @@ def reserve_daily_email_send(db: Session) -> int:
     reserved = result.rowcount > 0
     db.commit()
     if not reserved:
-        # The counter is exhausted. Do NOT fail the request: this counter only
-        # mirrors Gmail's own ceiling, and exhausting it used to lock every
-        # student out of signup and password reset for the rest of the day with
-        # a 429 they could do nothing about. Sending is still attempted -- if
-        # Gmail really is throttled, the SMTP call fails and the caller reports a
-        # delivery error, which is the honest answer. Returning -1 tells the
-        # caller it is past the warn threshold.
+        # The counter is exhausted. Callers must NOT send: the previous
+        # behaviour (log and send anyway) let real sends continue past the
+        # ceiling while the counter froze at the limit — Gmail throttling
+        # risk plus dishonest accounting. Returning -1 tells the caller to
+        # stop; deliver_* turn that into a delivery failure (503 / sent=False)
+        # instead of hammering Gmail past its ceiling.
         logger.error(
-            "Daily email counter is at its ceiling (%s); still attempting delivery",
+            "Daily email counter is at its ceiling (%s); refusing further sends today",
             settings.email_daily_limit,
         )
         return -1
@@ -218,7 +217,12 @@ def release_daily_email_send(db: Session) -> None:
 
 
 def deliver_verification_code(db: Session, email: str, code: str) -> None:
-    reserve_daily_email_send(db)
+    if reserve_daily_email_send(db) < 0:
+        raise APIError(
+            status_code=503,
+            detail="We could not send your verification email. Please try again shortly.",
+            code="email_delivery_failed",
+        )
     try:
         send_code(email, code)
     except EmailDeliveryError as exc:
@@ -232,7 +236,11 @@ def deliver_verification_code(db: Session, email: str, code: str) -> None:
 
 
 def deliver_reset_code(db: Session, email: str, code: str) -> bool:
-    reserve_daily_email_send(db)
+    if reserve_daily_email_send(db) < 0:
+        # Past the daily ceiling: do not send. Public callers stay generic;
+        # admin callers see sent=False and must not claim dispatch.
+        logger.warning("Daily email counter exhausted; reset email not attempted")
+        return False
     try:
         send_reset_code(email, code)
         return True
