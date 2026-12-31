@@ -81,6 +81,15 @@ it decided:
   download URL is a credential (the ticket alone claims for 24 h). Panel logs
   must never contain one. Error logging still goes to stderr.
 
+**Library feed (optional):** on (re)start the panel also scans both Drime
+accounts in the background and keeps a JSON snapshot on disk
+(`library-snapshot.json` in the cache dir), refreshed at most hourly and
+served at `GET /library.json` to a backend presenting the feed token
+derived from `STREAM_DL_SECRET`. Enable it backend-side with
+`PANEL_LIBRARY_FEED_URL` (see the backend's `.env.example`); without it the
+backend walks Drime itself, as before. The snapshot holds file metadata
+only — never keys — and stale copies are served while a rebuild runs.
+
 ## Proving it works
 
 ```bash

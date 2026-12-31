@@ -420,3 +420,149 @@ def test_listing_build_logs_each_account_with_its_file_count(monkeypatch, caplog
     assert {i["drime_hash"] for i in merged} == {"troy-hash", "mock-hash", "mock2-hash"}
     assert "account=drime (troy website) section=papers files=1" in caplog.text
     assert "account=drime2 (secondary school BOOKS) section=papers files=2" in caplog.text
+
+
+def test_feed_listing_matches_direct_walk_semantics(monkeypatch):
+    """Panel-feed listings must slice shelves exactly like direct walks:
+    same union, dedupe (first account wins), categories and account
+    tags -- and one feed fetch serves every section (poll cache)."""
+    import hashlib
+    import hmac
+
+    import drime_service
+    from config import settings
+
+    monkeypatch.setattr(settings, "drime_api_key", "key-troy")
+    monkeypatch.setattr(settings, "drime2_api_key", "key-secondary")
+    monkeypatch.setattr(settings, "download_signing_secret", "feed-secret")
+    monkeypatch.setattr(settings, "panel_library_feed_url", "https://panel.example.test")
+    drime_service.clear_cache()
+
+    def raw(name, file_hash):
+        return {"name": name, "hash": file_hash, "mime": "application/pdf", "file_size": 10}
+
+    entries = [
+        {"account_id": "drime", "path": ["Past Papers", "MSCE Maneb"], "entry": raw("Shared Paper.pdf", "shared-hash")},
+        {"account_id": "drime", "path": ["Past Papers", "MSCE Maneb"], "entry": raw("MSCE Paper.pdf", "troy-paper-hash")},
+        {"account_id": "drime", "path": ["Books"], "entry": raw("Troy Book.pdf", "troy-book-hash")},
+        {"account_id": "drime2", "path": ["Mock"], "entry": raw("Mock Paper.pdf", "mock-hash")},
+        {"account_id": "drime2", "path": ["Mock"], "entry": raw("Shared Paper.pdf", "shared-hash")},
+        {"account_id": "drime2", "path": ["MANEB"], "entry": raw("Maneb Paper.pdf", "maneb-hash")},
+        {"account_id": "drime2", "path": ["Books", "Form 1"], "entry": raw("Form 1 Book.pdf", "form1-hash")},
+        {"account_id": "drime2", "path": ["Primary"], "entry": raw("Primary Paper.pdf", "primary-hash")},
+        {"account_id": "drime2", "path": [], "entry": raw("Loose Root.pdf", "loose-hash")},
+    ]
+    payload = {
+        "generated_at": 1,
+        "accounts_ok": ["drime", "drime2"],
+        "accounts_failed": [],
+        "entries": entries,
+    }
+    calls: list[str] = []
+
+    class Resp:
+        status_code = 200
+
+        def __init__(self, body):
+            self._body = body
+
+        def json(self):
+            return self._body
+
+    def fake_get(url, headers=None, params=None, timeout=None):
+        calls.append(url)
+        expected = hmac.new(b"feed-secret", b"panel-library-feed-v1", hashlib.sha256).hexdigest()
+        assert (headers or {}).get("Authorization") == f"Bearer {expected}"
+        assert url.startswith("https://panel.example.test/library.json")
+        return Resp(payload)
+
+    monkeypatch.setattr(drime_service.requests, "get", fake_get)
+    try:
+        papers = {i["drime_hash"]: i for i in drime_service.list_section_files("papers")}
+        books = {i["drime_hash"]: i for i in drime_service.list_section_files("books")}
+        primary = {i["drime_hash"]: i for i in drime_service.list_section_files("primary")}
+        marking = drime_service.list_section_files("marking-keys")
+    finally:
+        drime_service.clear_cache()
+
+    assert set(papers) == {"shared-hash", "troy-paper-hash", "mock-hash", "maneb-hash"}
+    assert papers["shared-hash"]["drime_account"] == "drime"
+    assert papers["mock-hash"]["drime_account"] == "drime2"
+    assert papers["troy-paper-hash"]["category"] == "MSCE Maneb"
+    assert set(books) == {"troy-book-hash", "form1-hash"}
+    assert books["form1-hash"]["category"] == "Form 1"
+    assert set(primary) == {"primary-hash"}
+    assert marking == []
+    assert all("loose-hash" not in s for s in (papers, books, primary))
+    assert len(calls) == 1
+
+
+def test_feed_failure_falls_back_to_direct_walk(monkeypatch):
+    """Any feed failure -- unreachable panel, or a partial snapshot --
+    degrades to the direct Drime walk: the feed can only ever make
+    listings faster, never emptier."""
+    import drime_service
+    from config import settings
+
+    monkeypatch.setattr(settings, "drime_api_key", "key-troy")
+    monkeypatch.setattr(settings, "drime2_api_key", "key-secondary")
+    monkeypatch.setattr(settings, "download_signing_secret", "feed-secret")
+    monkeypatch.setattr(settings, "panel_library_feed_url", "https://panel.example.test")
+    drime_service.clear_cache()
+
+    def folder(fid, name):
+        return {"id": str(fid), "name": name, "type": "folder"}
+
+    def file(name, file_hash):
+        return {"name": name, "type": "file", "mime": "application/pdf",
+                "file_size": 10, "hash": file_hash}
+
+    troy = {
+        "1476647325": [folder(2, "Past Papers")],
+        "2": [file("P.pdf", "troy-hash")],
+    }
+    secondary = {
+        "1016158780": [folder(30, "Mock")],
+        "30": [file("M.pdf", "mock-hash")],
+    }
+
+    class Resp:
+        status_code = 200
+
+        def __init__(self, body):
+            self._body = body
+
+        def json(self):
+            return self._body
+
+    state = {"mode": "down"}
+
+    def fake_get(url, headers=None, params=None, timeout=None):
+        if "panel.example.test" in url:
+            if state["mode"] == "down":
+                raise drime_service.requests.ConnectionError("panel down")
+            return Resp({
+                "generated_at": 1,
+                "accounts_ok": ["drime"],
+                "accounts_failed": ["drime2"],
+                "entries": [],
+            })
+        auth = (headers or {}).get("Authorization", "")
+        book = troy if auth == "Bearer key-troy" else secondary
+        return SimpleNamespace(
+            status_code=200,
+            json=lambda: {"data": book.get(str(params["folderId"]), [])},
+        )
+
+    monkeypatch.setattr(drime_service.requests, "get", fake_get)
+    try:
+        # Phase 1: panel unreachable -> direct walk.
+        papers = {i["drime_hash"] for i in drime_service.list_section_files("papers")}
+        assert papers == {"troy-hash", "mock-hash"}
+        # Phase 2: partial snapshot (one account failed) -> direct walk.
+        drime_service.clear_cache()
+        state["mode"] = "partial"
+        papers = {i["drime_hash"] for i in drime_service.list_section_files("papers")}
+        assert papers == {"troy-hash", "mock-hash"}
+    finally:
+        drime_service.clear_cache()
