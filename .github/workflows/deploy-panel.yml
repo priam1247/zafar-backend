@@ -5,7 +5,9 @@ name: deploy panel downloader
 # then restart the server so the new code takes effect.
 #
 # Needs secret PANEL_API_KEY and variable or secret PANEL_SERVER_UUID.
-# Optional variables: PANEL_BASE_URL, PANEL_REMOTE_DIR (default ".").
+# Optional variables: PANEL_BASE_URL, PANEL_REMOTE_DIR (default "."),
+# PANEL_DAEMON_TYPE (wings|elytra|calagopus; auto-detected from the server
+# when unset -- Hydrodactyl serves files/power under /servers/{type}/{uuid}/).
 
 on:
   push:
@@ -36,6 +38,7 @@ jobs:
       PANEL_API_KEY: ${{ secrets.PANEL_API_KEY }}
       PANEL_SERVER_UUID: ${{ vars.PANEL_SERVER_UUID || secrets.PANEL_SERVER_UUID }}
       PANEL_BASE_URL: ${{ vars.PANEL_BASE_URL || 'https://panel.xsystemshosting.com' }}
+      PANEL_DAEMON_TYPE: "${{ vars.PANEL_DAEMON_TYPE }}"
     steps:
       - uses: actions/checkout@v5
 
@@ -46,7 +49,7 @@ jobs:
       - name: Restart the server via the panel API
         run: |
           curl -fsS --max-time 60 -X POST \
-            "$PANEL_BASE_URL/api/client/servers/$PANEL_SERVER_UUID/power" \
+            "$PANEL_BASE_URL/api/client/servers/${PANEL_DAEMON_TYPE:-wings}/$PANEL_SERVER_UUID/power" \
             -H "Authorization: Bearer $PANEL_API_KEY" \
             -H "Content-Type: application/json" \
             -H "Accept: application/json" \

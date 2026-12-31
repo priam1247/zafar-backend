@@ -1,11 +1,15 @@
 """Tests for scripts/deploy_panel_api.py transport negotiation.
 
-Regression context: the first live run died on the first file with
-``404 ... route api/client/servers/***/files/write could not be found`` --
-the X Systems Hydrodactyl panel does not implement raw ``files/write``.
-The script now leads with the signed-upload flow the panel web UI uses and
-falls back through the older transports, verifying every file by reading
-it back. These tests pin that order against a fake panel.
+Regression context (live runs, 2026-12-31): the X Systems Hydrodactyl panel
+answered 404 route-not-found for BOTH the untyped ``files/write`` and
+``files/upload`` paths. Hydrodactyl v6 serves daemon-backed routes under a
+typed prefix -- ``/api/client/servers/{wings|elytra|calagopus}/{uuid}/files/*``
+-- and exposes the server's type as ``meta.daemonType`` on the generic
+``GET /servers/{uuid}``. The script auto-detects the type (or honours
+``PANEL_DAEMON_TYPE``), probes ``files/list`` under the typed prefix, then
+negotiates signed-upload -> raw write -> legacy multipart per file, reading
+every file back to verify. These tests pin that behaviour against a fake
+panel, including single-line ::error::/::warning:: diagnostics.
 """
 import importlib.util
 import io
@@ -26,6 +30,7 @@ ENV = {
     "PANEL_REMOTE_DIR": ".",
 }
 FILE_BYTES = b"panel service bytes\nline two\n"
+MULTILINE_ERROR = b'{\n    "errors": [\n        {\n            "detail": "route not found"\n        }\n    ]\n}'
 
 
 def _load_module():
@@ -52,14 +57,30 @@ class FakeResponse:
         return False
 
 
-def _http_error(url, code):
-    return urllib.error.HTTPError(
-        url, code, "err", {}, io.BytesIO(b'{"errors":[{"detail":"nope"}]}')
-    )
+def _http_error(url, code, body=MULTILINE_ERROR):
+    return urllib.error.HTTPError(url, code, "err", {}, io.BytesIO(body))
 
 
 def _path(request):
     return urllib.parse.urlparse(request.full_url).path
+
+
+def _preamble(request, daemon_type="wings"):
+    """Answer the daemon-type probe and the files/list preflight."""
+    path = _path(request)
+    if path.endswith("/files/list"):
+        return FakeResponse(b"{}")
+    if request.get_method() == "GET" and path.rstrip("/").endswith("/servers/uuid-1234"):
+        return FakeResponse(json.dumps({
+            "data": {"id": "uuid-1234"},
+            "meta": {"daemonType": daemon_type},
+        }).encode())
+    return None
+
+
+SIGNED_URL_JSON = json.dumps({
+    "data": {"attributes": {"url": "https://wings.example.test/upload/file?token=tok1"}}
+}).encode()
 
 
 def _setup(monkeypatch, tmp_path, handler):
@@ -80,22 +101,25 @@ def _setup(monkeypatch, tmp_path, handler):
 
 
 def test_signed_upload_is_tried_first_and_verified(monkeypatch, tmp_path):
-    """Happy path: GET files/upload -> Wings POST -> read-back match."""
+    """Happy path under the typed prefix: probe -> signed upload -> match."""
     wings_seen = {}
 
     def handler(request):
+        pre = _preamble(request)
+        if pre is not None:
+            return pre
         path = _path(request)
         if path.endswith("/files/upload") and request.get_method() == "GET":
+            assert "/servers/wings/uuid-1234/files/upload" in path
             assert request.get_header("Authorization") == "Bearer ptlc_test"
-            return FakeResponse(json.dumps({
-                "data": {"attributes": {"url": "https://wings.example.test/upload/file?token=tok1"}}
-            }).encode())
+            return FakeResponse(SIGNED_URL_JSON)
         if "wings.example.test" in request.full_url:
             wings_seen["auth"] = request.get_header("Authorization")
             wings_seen["body"] = request.data
             wings_seen["url"] = request.full_url
             return FakeResponse(b"")
         if path.endswith("/files/contents"):
+            assert "/servers/wings/uuid-1234/files/contents" in path
             return FakeResponse(FILE_BYTES)
         raise AssertionError(f"unexpected request: {request.get_method()} {request.full_url}")
 
@@ -113,9 +137,12 @@ def test_signed_upload_is_tried_first_and_verified(monkeypatch, tmp_path):
 
 
 def test_falls_back_to_files_write_when_signed_upload_route_missing(monkeypatch, tmp_path):
-    """Hydrodactyl-style panel without files/upload: raw write carries it."""
+    """Panel without files/upload: raw write carries the deploy."""
 
     def handler(request):
+        pre = _preamble(request)
+        if pre is not None:
+            return pre
         path = _path(request)
         if path.endswith("/files/upload") and request.get_method() == "GET":
             raise _http_error(request.full_url, 404)
@@ -130,25 +157,38 @@ def test_falls_back_to_files_write_when_signed_upload_route_missing(monkeypatch,
     assert module.main(dict(ENV)) == 0
 
 
-def test_all_transports_failing_reports_each_attempt(monkeypatch, tmp_path, capsys):
+def test_all_transports_failing_reports_each_attempt_on_one_line(monkeypatch, tmp_path, capsys):
+    """Every transport 404s (the Hydrodactyl untyped-prefix failure mode):
+    the ::error:: annotation must carry all attempts on ONE line despite
+    the panel's multi-line JSON error bodies."""
+
     def handler(request):
+        pre = _preamble(request)
+        if pre is not None:
+            return pre
         raise _http_error(request.full_url, 404)
 
     module, _calls = _setup(monkeypatch, tmp_path, handler)
     assert module.main(dict(ENV)) == 2
     out = capsys.readouterr().out
-    assert "signed upload: HTTP 404" in out
-    assert "files/write: HTTP 404" in out
-    assert "legacy upload: HTTP 404" in out
+    error_lines = [l for l in out.splitlines() if l.startswith("::error::service.py:")]
+    assert len(error_lines) == 1
+    assert "signed upload: HTTP 404" in error_lines[0]
+    assert "files/write: HTTP 404" in error_lines[0]
+    assert "legacy upload: HTTP 404" in error_lines[0]
+    assert "route not found" in error_lines[0]
+    # Per-transport warnings are emitted as they happen, too.
+    assert out.count("::warning::/service.py:") == 3
 
 
 def test_read_back_mismatch_fails_the_deploy(monkeypatch, tmp_path, capsys):
     def handler(request):
+        pre = _preamble(request)
+        if pre is not None:
+            return pre
         path = _path(request)
         if path.endswith("/files/upload") and request.get_method() == "GET":
-            return FakeResponse(json.dumps({
-                "data": {"attributes": {"url": "https://wings.example.test/upload/file?token=t"}}
-            }).encode())
+            return FakeResponse(SIGNED_URL_JSON)
         if "wings.example.test" in request.full_url:
             return FakeResponse(b"")
         if path.endswith("/files/contents"):
@@ -158,6 +198,85 @@ def test_read_back_mismatch_fails_the_deploy(monkeypatch, tmp_path, capsys):
     module, _calls = _setup(monkeypatch, tmp_path, handler)
     assert module.main(dict(ENV)) == 2
     assert "differs from the repo copy" in capsys.readouterr().out
+
+
+def test_daemon_type_is_auto_detected_and_exported(monkeypatch, tmp_path):
+    """meta.daemonType drives the prefix; $GITHUB_ENV gets it for restart."""
+    github_env = tmp_path / "github_env"
+    github_env.write_text("")
+
+    def handler(request):
+        pre = _preamble(request, daemon_type="elytra")
+        if pre is not None:
+            return pre
+        path = _path(request)
+        if path.endswith("/files/upload") and request.get_method() == "GET":
+            assert "/servers/elytra/uuid-1234/files/upload" in path
+            return FakeResponse(SIGNED_URL_JSON)
+        if "wings.example.test" in request.full_url:
+            return FakeResponse(b"")
+        if path.endswith("/files/contents"):
+            assert "/servers/elytra/uuid-1234/files/contents" in path
+            return FakeResponse(FILE_BYTES)
+        raise AssertionError(f"unexpected request: {request.get_method()} {request.full_url}")
+
+    module, _calls = _setup(monkeypatch, tmp_path, handler)
+    env = {**ENV, "GITHUB_ENV": str(github_env)}
+    assert module.main(env) == 0
+    assert "PANEL_DAEMON_TYPE=elytra" in github_env.read_text()
+
+
+def test_configured_daemon_type_wins_without_probing(monkeypatch, tmp_path):
+    def handler(request):
+        path = _path(request)
+        if path.rstrip("/").endswith("/servers/uuid-1234") and "/files/" not in path:
+            raise AssertionError("generic probe must not run when PANEL_DAEMON_TYPE is set")
+        if path.endswith("/files/list"):
+            assert "/servers/calagopus/uuid-1234/files/list" in path
+            return FakeResponse(b"{}")
+        if path.endswith("/files/upload") and request.get_method() == "GET":
+            return FakeResponse(SIGNED_URL_JSON)
+        if "wings.example.test" in request.full_url:
+            return FakeResponse(b"")
+        if path.endswith("/files/contents"):
+            return FakeResponse(FILE_BYTES)
+        raise AssertionError(f"unexpected request: {request.get_method()} {request.full_url}")
+
+    module, _calls = _setup(monkeypatch, tmp_path, handler)
+    assert module.main({**ENV, "PANEL_DAEMON_TYPE": "calagopus"}) == 0
+
+
+def test_invalid_daemon_type_is_config_error(monkeypatch, tmp_path, capsys):
+    module = _load_module()
+    monkeypatch.setattr(
+        urllib.request, "urlopen",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not call network")),
+    )
+    assert module.main({**ENV, "PANEL_DAEMON_TYPE": "bogus"}) == 2
+    assert "PANEL_DAEMON_TYPE" in capsys.readouterr().out
+
+
+def test_probe_failure_is_warning_not_fatal(monkeypatch, tmp_path, capsys):
+    """files/list probe 401s but the signed transport works: deploy proceeds."""
+
+    def handler(request):
+        path = _path(request)
+        if path.endswith("/files/list"):
+            raise _http_error(request.full_url, 401)
+        pre = _preamble(request)
+        if pre is not None:
+            return pre
+        if path.endswith("/files/upload") and request.get_method() == "GET":
+            return FakeResponse(SIGNED_URL_JSON)
+        if "wings.example.test" in request.full_url:
+            return FakeResponse(b"")
+        if path.endswith("/files/contents"):
+            return FakeResponse(FILE_BYTES)
+        raise AssertionError(f"unexpected request: {request.get_method()} {request.full_url}")
+
+    module, _calls = _setup(monkeypatch, tmp_path, handler)
+    assert module.main(dict(ENV)) == 0
+    assert "Panel probe failed" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("missing", ["PANEL_BASE_URL", "PANEL_API_KEY", "PANEL_SERVER_UUID"])
