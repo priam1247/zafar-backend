@@ -4,36 +4,40 @@ The admin flag and the frontend's maintenance screen already existed, but the AP
 kept serving every request, so "maintenance" only drew a notice on a site that
 still worked. These tests pin the behaviour that makes the switch mean something.
 
-The two that matter most are the second and the third: an owner must never be
-locked out of the panel that turns it off, and a database problem must never be
-mistaken for "closed".
+The contract (aligned with the frontend's MaintenanceGate): /auth stays live
+while closed — students sign in and land on the maintenance screen, and an
+owner with an expired session can sign back in to reopen — while the
+library/data surface refuses everyone but the owner, server-side. A database
+problem must never be mistaken for "closed".
 """
+
+from datetime import datetime, timezone
 
 import pytest
 from sqlalchemy.exc import OperationalError
 
 import main
+import site_settings
 from models import AdminSiteSettings
 
 
 @pytest.fixture()
 def closed(db_session):
-    """Flip the admin flag, and clear the middleware's short cache.
+    """Flip the admin flag, and clear the flag cache in site_settings.
 
     The conftest fixture yields the session *factory*, so each use opens a
     session of its own.
     """
-    reopen = lambda: main._maintenance_state.update({"checked_at": 0.0, "closed": False})  # noqa: E731
     with db_session() as session:
         session.add(AdminSiteSettings(id=1, announcement="", maintenance=True,
                                       featured_json="[]", limits_json="{}"))
         session.commit()
-    reopen()
+    site_settings.bust_maintenance_cache()
     yield
     with db_session() as session:
         session.query(AdminSiteSettings).delete()
         session.commit()
-    reopen()
+    site_settings.bust_maintenance_cache()
 
 
 def test_a_student_request_is_refused_while_closed(client, closed):
@@ -69,10 +73,11 @@ def test_a_database_failure_does_not_close_the_site(client, monkeypatch):
     import database
 
     monkeypatch.setattr(database, "SessionLocal", explode)
-    main._maintenance_state.update({"checked_at": 0.0, "closed": True})
+    # Even a stale "closed" report must be re-checked, and the failure must
+    # read as "not closed", not as the last known state.
+    site_settings._maintenance_state.update({"checked_at": 0.0, "closed": True})
 
-    # Failure must read as "not closed", not as the last known state.
-    assert main._maintenance_closed() is False
+    assert site_settings.maintenance_closed_cached() is False
     assert client.get("/site-config").status_code == 200
 
 
@@ -108,20 +113,21 @@ def test_maintenance_503_carries_cors_headers_so_the_browser_can_read_it(client,
     explanation. A preflight passing (next test) is not enough: the actual
     refusal has to carry the headers too.
 
-    Uses /auth/register, which the middleware itself refuses. (Login and
-    Google sign-in are handler-enforced since the owner-lockout fix; their
-    503s carry CORS too — see the student-login test below.)
+    Uses /drive/papers, which the middleware itself refuses.
     """
     origin = "https://studymw.netlibrary.dpdns.org"
-    payload = {"name": "New", "email": "troy@gmail.com", "password": "whatever1"}
-    response = client.post("/auth/register", headers={"Origin": origin}, json=payload)
+    response = client.get(
+        "/drive/papers?section=books", headers={"Origin": origin}
+    )
     assert response.status_code == 503
     assert response.headers["access-control-allow-origin"] == origin
     exposed = {h.strip().lower() for h in response.headers["access-control-expose-headers"].split(",")}
     assert "x-error-code" in exposed
 
     # CORS wrapping must not become a blanket reflect-any-origin.
-    foreign = client.post("/auth/register", headers={"Origin": "https://evil.example"}, json=payload)
+    foreign = client.get(
+        "/drive/papers?section=books", headers={"Origin": "https://evil.example"}
+    )
     assert foreign.status_code == 503
     assert foreign.headers.get("access-control-allow-origin") != "https://evil.example"
 
@@ -129,10 +135,10 @@ def test_maintenance_503_carries_cors_headers_so_the_browser_can_read_it(client,
 def test_a_preflight_is_never_blocked(client, closed):
     """Blocking OPTIONS makes browsers report a CORS failure instead of maintenance."""
     response = client.options(
-        "/auth/login",
+        "/drive/papers?section=books",
         headers={
             "Origin": "https://studymw.netlibrary.dpdns.org",
-            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Method": "GET",
         },
     )
     assert response.status_code != 503
@@ -156,11 +162,11 @@ def test_an_editor_is_not_exempt_only_the_owner_is(client, closed, db_session):
     assert blocked.status_code == 503
 
 
-def test_opening_the_site_restores_service_within_the_cache_window(db_session, client, closed):
+def test_opening_the_site_restores_service(db_session, client, closed):
     with db_session() as session:
         session.query(AdminSiteSettings).filter(AdminSiteSettings.id == 1).delete()
         session.commit()
-    main._maintenance_state.update({"checked_at": 0.0, "closed": False})
+    site_settings.bust_maintenance_cache()
     assert client.get("/drive/papers?section=books").status_code != 503
 
 
@@ -190,7 +196,8 @@ def test_owner_can_log_in_fresh_while_closed_and_reopen_the_site(client, closed,
     refused — and no way to reach the panel that turns maintenance off,
     short of editing the flag directly in the database. Login must still
     work for the owner (TOTP included); the fresh token then reopens the
-    site through the ordinary admin settings call.
+    site through the ordinary admin settings call, and the flip takes
+    effect in that same request (no cache-TTL grace period).
     """
     # No Authorization header anywhere: this is a cold sign-in.
     challenged = client.post("/auth/login", data={
@@ -211,17 +218,19 @@ def test_owner_can_log_in_fresh_while_closed_and_reopen_the_site(client, closed,
     assert reopened.status_code == 200, reopened.text
     assert reopened.json()["maintenance"] is False
 
-    main._maintenance_state.update({"checked_at": 0.0, "closed": False})
+    # No manual cache poke: the PATCH busted the cache, so the very next
+    # student request already sees the site open.
     assert client.get("/drive/papers?section=books").status_code != 503
 
 
-def test_student_login_while_closed_is_503_only_after_the_correct_password(client, closed, db_session):
-    """Closure for students is enforced in the handler, after verification.
+def test_student_login_succeeds_while_closed_but_the_library_stays_shut(client, closed, db_session):
+    """Sign-in is live during closure; the library is not (frontend contract).
 
-    A wrong password must still answer the ordinary 401 (maintenance must
-    not become a password oracle), and a correct one gets no token — the
-    same maintenance 503 (code, body flag, Retry-After) the middleware
-    sends for every other student-facing route.
+    The frontend gate assumes auth routes stay reachable so a student can
+    sign in and then see the maintenance screen after landing on /home.
+    Refusing the login itself surfaced as a credential error on the login
+    page. A valid session still opens nothing while closed, and a wrong
+    password answers the ordinary 401.
     """
     _student(db_session)
 
@@ -231,26 +240,64 @@ def test_student_login_while_closed_is_503_only_after_the_correct_password(clien
     assert wrong.status_code == 401
     assert wrong.headers["x-error-code"] == "bad_credentials"
 
-    refused = client.post("/auth/login", headers={
+    signed_in = client.post("/auth/login", headers={
         "Origin": "https://studymw.netlibrary.dpdns.org",
     }, data={
         "email": "closedstudent@gmail.com", "password": "hunter22",
     })
-    assert refused.status_code == 503
-    assert refused.headers["x-error-code"] == "maintenance"
-    assert refused.headers["retry-after"] == "300"
-    assert refused.headers["access-control-allow-origin"] == "https://studymw.netlibrary.dpdns.org"
-    assert refused.json()["maintenance"] is True
-    assert "access_token" not in refused.json()
+    assert signed_in.status_code == 200, signed_in.text
+    token = signed_in.json()["access_token"]
+    assert token
+
+    blocked = client.get(
+        "/drive/papers?section=books", headers={"Authorization": f"Bearer {token}"}
+    )
+    assert blocked.status_code == 503
+    assert blocked.headers["x-error-code"] == "maintenance"
+    assert blocked.json()["maintenance"] is True
 
 
-def test_google_sign_in_while_closed_refuses_without_side_effects(client, closed, db_session, monkeypatch):
-    """Google login gets the same owner-only pass, before any account writes.
+def test_token_refresh_works_while_closed_but_opens_nothing(client, closed, db_session):
+    """A session that lapses during closure must refresh cleanly into the
+    maintenance screen, not bounce the student back to a dead login."""
+    from datetime import timedelta
+    from jose import jwt
 
-    An existing unverified student must not be promoted, a password account
-    must not have its password replaced, and a first-ever Google sign-in
-    must not create an account — all while closed.
-    """
+    import config
+    from models import User
+
+    user_id = _student(db_session)
+    db = db_session()
+    user = db.query(User).filter_by(id=user_id).one()
+    # Refresh is only due late in a token's life (see test_auth.py), so mint
+    # an aged-but-valid token directly.
+    aged_iat = datetime.now(timezone.utc) - timedelta(
+        minutes=config.settings.jwt_refresh_after_minutes + 5
+    )
+    aged = jwt.encode(
+        {"sub": user.username, "uid": user.id, "iat": aged_iat.timestamp(),
+         "exp": datetime.now(timezone.utc) + timedelta(minutes=60)},
+        config.settings.jwt_secret_key, algorithm=config.settings.jwt_algorithm,
+    )
+    db.close()
+
+    refreshed = client.post(
+        "/auth/refresh", headers={"Authorization": f"Bearer {aged}"}
+    )
+    assert refreshed.status_code == 200, refreshed.text
+
+    blocked = client.get("/drive/papers?section=books", headers={
+        "Authorization": f"Bearer {refreshed.json()['access_token']}",
+    })
+    assert blocked.status_code == 503
+    assert blocked.headers["x-error-code"] == "maintenance"
+
+
+def test_google_sign_in_while_closed_succeeds(client, closed, db_session, monkeypatch):
+    """Google sign-in follows the same rule as password sign-in: live while
+    closed. The usual account effects (verifying a pending account, replacing
+    its password, creating a first-ever account) happen normally; the
+    library stays shut behind the middleware."""
     import config
     import routers.auth as auth_router
     from models import User
@@ -265,38 +312,40 @@ def test_google_sign_in_while_closed_refuses_without_side_effects(client, closed
         auth_router.google_id_token, "verify_oauth2_token",
         lambda *a, **k: {"sub": "s", "email": "existingclosed@gmail.com", "email_verified": True},
     )
-    refused = client.post("/auth/google", json={"credential": "verified-token"})
-    assert refused.status_code == 503
-    assert refused.headers["x-error-code"] == "maintenance"
+    signed_in = client.post("/auth/google", json={"credential": "verified-token"})
+    assert signed_in.status_code == 200, signed_in.text
+    assert signed_in.json()["access_token"]
 
     db = db_session()
     user = db.query(User).filter_by(email="existingclosed@gmail.com").one()
-    assert user.is_verified is False
-    assert user.hashed_password == original_hash
+    assert user.is_verified is True
+    assert user.hashed_password != original_hash
     db.close()
 
     monkeypatch.setattr(
         auth_router.google_id_token, "verify_oauth2_token",
         lambda *a, **k: {"sub": "s2", "email": "brandnewclosed@gmail.com", "email_verified": True},
     )
-    refused_new = client.post("/auth/google", json={"credential": "verified-token"})
-    assert refused_new.status_code == 503
+    created = client.post("/auth/google", json={"credential": "verified-token"})
+    assert created.status_code == 200, created.text
     db = db_session()
-    assert db.query(User).filter_by(email="brandnewclosed@gmail.com").first() is None
+    assert db.query(User).filter_by(email="brandnewclosed@gmail.com").first() is not None
     db.close()
 
 
-def test_registration_stays_closed_while_closed(client, closed):
-    """Only the two sign-ins are handler-enforced; signup remains middleware-closed."""
+def test_registration_stays_open_while_closed(client, closed):
+    """Like sign-in, signup stays live; the new account still cannot reach
+    the library until maintenance ends (covered by the login test)."""
     response = client.post("/auth/register", json={
         "name": "New", "email": "newclosed@gmail.com", "password": "hunter22",
     })
-    assert response.status_code == 503
-    assert response.headers["x-error-code"] == "maintenance"
+    assert response.status_code == 201, response.text
 
 
 def test_no_settings_row_means_the_site_is_open(client):
     """Fresh install: nothing configured, nothing closed."""
-    main._maintenance_state.update({"checked_at": 0.0, "closed": False})
+    site_settings.bust_maintenance_cache()
     assert client.get("/health").status_code == 200
-    assert main._maintenance_closed() is False
+    assert site_settings.maintenance_closed_cached() is False
+    # main re-exports the cached check the middleware uses.
+    assert main.maintenance_closed_cached() is False

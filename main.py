@@ -1,6 +1,4 @@
 import logging
-import threading
-import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
@@ -19,12 +17,12 @@ import models  # noqa: F401 — must be imported so create_all sees the tables
 from config import settings
 from database import Base, SessionLocal, engine, get_db
 from email_identity import canonical_email
-from models import AdminSiteSettings, ApiErrorEvent, User
+from models import ApiErrorEvent, User
 from routers import admin as admin_router
 from routers import auth as auth_router
 from routers import drive as drive_router
 from routers import intake as intake_router
-from site_settings import public_settings
+from site_settings import maintenance_closed_cached, public_settings
 
 logger = logging.getLogger(__name__)
 
@@ -457,51 +455,29 @@ async def security_headers(request: Request, call_next):
 
 
 # --- maintenance mode ------------------------------------------------------
-# The admin setting already existed and the frontend already renders a
-# maintenance screen from /site-config, but the API kept serving every request,
-# so the switch was a banner rather than maintenance. Students could still
-# browse and download while an admin believed the site was closed.
+# The admin flag and the frontend's maintenance screen existed long before
+# enforcement did, so for a while "maintenance" was a banner students could
+# walk straight past with a direct API call. Enforced here, in the app, so
+# it covers every endpoint at once and cannot be forgotten in a new router.
 #
-# Enforced here, in the app, so it covers every endpoint at once and cannot be
-# forgotten in a new router.
-_MAINTENANCE_EXEMPT_PREFIXES = ("/admin",)
-# /auth/login and /auth/google are exempt only so an owner with an expired
-# session can still authenticate (with TOTP) and reopen the site from the
-# admin panel. Their handlers enforce the closure for everyone else,
-# after credential verification — see _refuse_while_maintenance_closed in
-# routers/auth.py. Every other auth flow (register, verify, refresh,
-# forgot/reset) stays closed here.
-_MAINTENANCE_EXEMPT_PATHS = {"/health", "/health/db", "/site-config", "/auth/login", "/auth/google"}
-
-# One short cache: this runs on every request, and the flag changes rarely.
-# Toggling it in the admin panel takes effect within this many seconds, and a
-# database hiccup must never take the API down, so failure means "not closed".
-_MAINTENANCE_TTL_SECONDS = 5
-_maintenance_state: dict[str, float | bool] = {"checked_at": 0.0, "closed": False}
-_maintenance_lock = threading.Lock()
-
-
-def _maintenance_closed() -> bool:
-    now = time.monotonic()
-    if now - float(_maintenance_state["checked_at"]) < _MAINTENANCE_TTL_SECONDS:
-        return bool(_maintenance_state["closed"])
-    with _maintenance_lock:
-        now = time.monotonic()
-        if now - float(_maintenance_state["checked_at"]) < _MAINTENANCE_TTL_SECONDS:
-            return bool(_maintenance_state["closed"])
-        closed = False
-        try:
-            with database.SessionLocal() as db:
-                row = db.query(AdminSiteSettings).filter(AdminSiteSettings.id == 1).first()
-                closed = bool(row.maintenance) if row is not None else False
-        except Exception:  # noqa: BLE001 - a DB problem must not close the site
-            logging.getLogger(__name__).warning(
-                "Could not read the maintenance flag; serving normally", exc_info=True
-            )
-            closed = False
-        _maintenance_state["closed"] = closed
-        _maintenance_state["checked_at"] = now
-        return closed
+# Exemptions, by design -- the frontend gate is a UX layer over the same
+# contract, not the boundary itself:
+# - health probes, the public /site-config the gate polls, and API docs;
+#   CORS preflights are handled by the method check in the middleware.
+# - ALL of /auth/: sign-in, register, verify, refresh and password reset
+#   stay live while closed. Students sign in and land on the frontend's
+#   maintenance screen; an owner with an expired session can sign back in
+#   (TOTP included) and reopen the site. The library/data surface below
+#   stays blocked server-side regardless of session state.
+# - ALL of /admin/: handlers there enforce roles themselves (owner-only
+#   settings, audited), and the off-switch must stay reachable.
+# Everything else -- the library, downloads, requests, reports -- refuses
+# non-owners with a maintenance 503 while the flag is on. The flag itself
+# is cached in site_settings (5s TTL, busted in-request by settings PATCH).
+_MAINTENANCE_EXEMPT_PREFIXES = ("/admin", "/auth/")
+_MAINTENANCE_EXEMPT_PATHS = {
+    "/health", "/health/db", "/site-config", "/docs", "/openapi.json", "/redoc",
+}
 
 
 def _is_owner(request: Request) -> bool:
@@ -532,7 +508,7 @@ async def maintenance_mode(request: Request, call_next):
         request.method != "OPTIONS"
         and path not in _MAINTENANCE_EXEMPT_PATHS
         and not path.startswith(_MAINTENANCE_EXEMPT_PREFIXES)
-        and _maintenance_closed()
+        and maintenance_closed_cached()
         and not _is_owner(request)
     ):
         # 503 with Retry-After: the honest answer for "temporarily closed", and
