@@ -44,7 +44,7 @@ def test_a_student_request_is_refused_while_closed(client, closed):
     response = client.get("/drive/papers?section=books")
     assert response.status_code == 503
     assert response.json()["maintenance"] is True
-    assert response.headers["x-error-code"] == "maintenance"
+    assert response.headers["x-error-code"] == "maintenance_mode"
     # Tells a pinger and a search engine "later", not "gone".
     assert response.headers["retry-after"] == "300"
     assert response.headers["cache-control"] == "no-store"
@@ -94,11 +94,14 @@ def test_health_and_site_config_stay_up_while_closed(client, closed):
     assert config.json()["maintenance"] is True
 
 
-def test_admin_endpoints_are_reachable_so_the_flag_can_be_cleared(client, closed):
-    # Unauthenticated, but the route answers rather than being swallowed by the
-    # middleware; authorization is a separate concern owned by the router.
+def test_settings_refuse_non_owners_while_closed(client, closed):
+    # /admin is not exempt: the middleware answers before auth, so even an
+    # unauthenticated settings read gets the maintenance 503, not a 401.
+    # The owner still reaches PATCH through the bypass (see
+    # test_patch_flips_immediately_and_audits_the_transition).
     response = client.get("/admin/settings")
-    assert response.status_code != 503
+    assert response.status_code == 503
+    assert response.headers["x-error-code"] == "maintenance_mode"
 
 
 def test_maintenance_503_carries_cors_headers_so_the_browser_can_read_it(client, closed):
@@ -150,16 +153,54 @@ def test_a_forged_or_expired_token_is_not_treated_as_the_owner(client, closed):
         assert client.get("/drive/papers?section=books", headers=headers).status_code == 503
 
 
-def test_an_editor_is_not_exempt_only_the_owner_is(client, closed, db_session):
-    """A student-facing closure is closed for staff too, except the person who
-    can reopen it."""
+def test_editor_and_viewer_are_blocked_like_students(client, closed, db_session):
+    """Only `owner` bypasses — editors/viewers are staff, but during closure
+    they are refused exactly like students, on /admin routes too (handover
+    §3.3 matrix). The check must be role == "owner" from the DB row, never
+    is_admin()."""
     from tests.conftest import _admin_token, make_admin_user
 
-    # make_admin_user takes the session factory and opens its own session.
-    user_id, _ = make_admin_user(db_session, email="editor@gmail.com", role="editor", totp=True)
-    token = _admin_token(user_id, db_session, mfa=True)
-    blocked = client.get("/drive/papers?section=books", headers={"Authorization": f"Bearer {token}"})
-    assert blocked.status_code == 503
+    for role in ("editor", "viewer"):
+        # make_admin_user takes the session factory and opens its own session.
+        user_id, _ = make_admin_user(
+            db_session, email=f"{role}closed@gmail.com", role=role, totp=True
+        )
+        token = _admin_token(user_id, db_session, mfa=True)
+        headers = {"Authorization": f"Bearer {token}"}
+        for url in ("/drive/papers?section=books", "/admin/overview", "/admin/settings"):
+            blocked = client.get(url, headers=headers)
+            assert blocked.status_code == 503, (role, url, blocked.text)
+            assert blocked.headers["x-error-code"] == "maintenance_mode"
+
+
+def test_whoami_stays_reachable_while_closed(client, closed, db_session, admin_token):
+    """The frontend gate reads /admin/whoami for its owner signal even while
+    closed — editor/viewer must still get their role, students still 403."""
+    from tests.conftest import _admin_token, make_admin_user
+
+    owner = client.get("/admin/whoami", headers={"Authorization": f"Bearer {admin_token}"})
+    assert owner.status_code == 200, owner.text
+    assert owner.json()["role"] == "owner"
+
+    editor_id, _ = make_admin_user(
+        db_session, email="editorwhoami@gmail.com", role="editor", totp=True
+    )
+    editor = client.get(
+        "/admin/whoami",
+        headers={"Authorization": f"Bearer {_admin_token(editor_id, db_session, mfa=True)}"},
+    )
+    assert editor.status_code == 200, editor.text
+    assert editor.json()["role"] == "editor"
+
+    _student(db_session, email="studentwhoami@gmail.com")
+    signed_in = client.post("/auth/login", data={
+        "email": "studentwhoami@gmail.com", "password": "hunter22",
+    })
+    student = client.get(
+        "/admin/whoami",
+        headers={"Authorization": f"Bearer {signed_in.json()['access_token']}"},
+    )
+    assert student.status_code == 403
 
 
 def test_opening_the_site_restores_service(db_session, client, closed):
@@ -253,7 +294,7 @@ def test_student_login_succeeds_while_closed_but_the_library_stays_shut(client, 
         "/drive/papers?section=books", headers={"Authorization": f"Bearer {token}"}
     )
     assert blocked.status_code == 503
-    assert blocked.headers["x-error-code"] == "maintenance"
+    assert blocked.headers["x-error-code"] == "maintenance_mode"
     assert blocked.json()["maintenance"] is True
 
 
@@ -290,7 +331,7 @@ def test_token_refresh_works_while_closed_but_opens_nothing(client, closed, db_s
         "Authorization": f"Bearer {refreshed.json()['access_token']}",
     })
     assert blocked.status_code == 503
-    assert blocked.headers["x-error-code"] == "maintenance"
+    assert blocked.headers["x-error-code"] == "maintenance_mode"
 
 
 def test_google_sign_in_while_closed_succeeds(client, closed, db_session, monkeypatch):
@@ -340,6 +381,73 @@ def test_registration_stays_open_while_closed(client, closed):
         "name": "New", "email": "newclosed@gmail.com", "password": "hunter22",
     })
     assert response.status_code == 201, response.text
+
+
+def test_patch_flips_immediately_and_audits_the_transition(client, db_session, admin_token):
+    """Handover §4.2/§4.3: PATCH commits, busts the cache in the same request,
+    and writes a maintenance_on/off audit row (actor, from -> to, note)."""
+    import json as _json
+
+    from models import AdminAuditLog, User
+
+    headers = {"Authorization": f"Bearer {admin_token}"}
+    db = db_session()
+    owner_email = db.query(User).filter_by(username="owner").one().email
+    db.close()
+
+    turned_on = client.patch("/admin/settings", json={
+        "announcement": "Adding MSCE 2025 papers", "maintenance": True,
+    }, headers=headers)
+    assert turned_on.status_code == 200, turned_on.text
+    # No cache-TTL grace: the very next public poll already reports closed.
+    assert client.get("/site-config").json()["maintenance"] is True
+    assert client.get("/drive/papers?section=books").status_code == 503
+
+    turned_off = client.patch("/admin/settings", json={"maintenance": False}, headers=headers)
+    assert turned_off.status_code == 200, turned_off.text
+    assert client.get("/site-config").json()["maintenance"] is False
+
+    db = db_session()
+    transitions = (
+        db.query(AdminAuditLog)
+        .filter(AdminAuditLog.action.in_(["maintenance_on", "maintenance_off"]))
+        .order_by(AdminAuditLog.id)
+        .all()
+    )
+    db.close()
+    assert [row.action for row in transitions] == ["maintenance_on", "maintenance_off"]
+    on_row, off_row = transitions
+    assert on_row.target == "site_settings"
+    assert on_row.actor_email == owner_email
+    assert _json.loads(on_row.detail) == {
+        "announcement": "Adding MSCE 2025 papers", "from": False, "to": True,
+    }
+    assert _json.loads(off_row.detail) == {
+        "announcement": "Adding MSCE 2025 papers", "from": True, "to": False,
+    }
+
+
+def test_a_demoted_owner_loses_the_bypass_role_comes_from_the_row(client, closed, db_session):
+    """A token minted while its user was owner must stop bypassing the moment
+    the DB row says editor — the claim in the token is never consulted."""
+    from models import User
+    from tests.conftest import _admin_token, make_admin_user
+
+    user_id, _ = make_admin_user(
+        db_session, email="demotedowner@gmail.com", role="owner", totp=True
+    )
+    token = _admin_token(user_id, db_session, mfa=True)
+    headers = {"Authorization": f"Bearer {token}"}
+    assert client.get("/drive/papers?section=books", headers=headers).status_code != 503
+
+    db = db_session()
+    db.query(User).filter_by(id=user_id).one().role = "editor"
+    db.commit()
+    db.close()
+
+    blocked = client.get("/drive/papers?section=books", headers=headers)
+    assert blocked.status_code == 503
+    assert blocked.headers["x-error-code"] == "maintenance_mode"
 
 
 def test_no_settings_row_means_the_site_is_open(client):
