@@ -731,16 +731,40 @@ def verify_library_token(secret: str, provided: str) -> bool:
     return bool(secret and provided) and hmac.compare_digest(library_feed_token(secret), provided)
 
 
-def _list_children(config: Config, api_key: str, folder_id: str) -> list[dict]:
-    """All children of one folder, paginated like the backend's listing."""
+def _entry_key(entry: dict) -> str | None:
+    """Stable identity for dedupe across listing pages and passes."""
+    for field in ("id", "hash", "file_hash", "download_hash"):
+        value = entry.get(field)
+        if value is not None and str(value) != "":
+            return f"{field}={value}"
+    return None
+
+
+def _list_children_direction(
+    config: Config, api_key: str, folder_id: str, order_dir: str | None
+) -> tuple[list[dict], bool]:
+    """One ordered pass over a folder: (unique entries, hit_wall).
+
+    Mirrors the backend's listing, including Drime's paging wall
+    (verified against the raw API): perPage is clamped to 100
+    server-side, only the first 25 pages return distinct entries, and
+    last_page/total fabricate values past the wall. A pass therefore
+    also stops at the first page yielding no new entry ids and
+    reports the wall; a short page is the honest end of a folder.
+    """
     entries: list[dict] = []
-    for page in range(1, 10_000):
-        query = urllib.parse.urlencode({
+    seen: set[str] = set()
+    for page in range(1, 10_001):
+        params = {
             "folderId": folder_id,
             "workspaceId": config.drime_workspace_id,
             "perPage": 100,
             "page": page,
-        })
+        }
+        if order_dir is not None:
+            params["orderBy"] = "name"
+            params["orderDir"] = order_dir
+        query = urllib.parse.urlencode(params)
         request = urllib.request.Request(
             f"{config.drime_api_base}/drive/file-entries?{query}",
             headers={
@@ -755,14 +779,65 @@ def _list_children(config: Config, api_key: str, folder_id: str) -> list[dict]:
         finally:
             raw.close()
         page_entries, meta = _listing_entries_meta(json.loads(body.decode("utf-8", "replace")))
-        entries.extend(page_entries)
+        fresh: list[dict] = []
+        for entry in page_entries:
+            key = _entry_key(entry)
+            if key is None or key not in seen:
+                if key is not None:
+                    seen.add(key)
+                fresh.append(entry)
+        entries.extend(fresh)
+        if page_entries and not fresh:
+            return entries, True  # repeat page: Drime's paging wall
+        if len(page_entries) < 100:
+            return entries, False  # short page: honest end of the folder
         last_page = meta.get("last_page") or meta.get("lastPage")
-        if last_page is not None:
-            if page >= int(last_page):
-                return entries
-        elif len(page_entries) < 100:
-            return entries
+        if last_page is not None and page >= int(last_page):
+            return entries, False
     raise LibrarySnapshotError("Drime listing did not terminate while paging one folder")
+
+
+def _list_children(config: Config, api_key: str, folder_id: str) -> list[dict]:
+    """All children of one folder, like the backend's listing.
+
+    The ascending pass runs first, exactly as before. Only if it hits
+    Drime's 2,500-entry paging wall does a descending pass (the
+    undocumented orderBy=name&orderDir=desc parameters, verified
+    against the raw API to serve the folder from the other end) run
+    and union by entry id, raising the ceiling to 5,000 per folder.
+    A folder still truncated at the wall is logged loudly here --
+    this console is where the operator will actually see it.
+    """
+    entries, hit_wall = _list_children_direction(config, api_key, folder_id, None)
+    if not hit_wall:
+        return entries
+
+    known = {key for entry in entries if (key := _entry_key(entry)) is not None}
+    recovered = 0
+    desc_wall = False
+    try:
+        desc_entries, desc_wall = _list_children_direction(config, api_key, folder_id, "desc")
+    except Exception as exc:  # noqa: BLE001 -- undocumented params; ascending result stands
+        logger.warning(
+            "library snapshot: descending listing pass unavailable for folder %s (%s); "
+            "keeping the ascending entries",
+            folder_id, type(exc).__name__,
+        )
+    else:
+        for entry in desc_entries:
+            key = _entry_key(entry)
+            if key is None or key not in known:
+                if key is not None:
+                    known.add(key)
+                entries.append(entry)
+                recovered += 1
+    if desc_wall or recovered == 0:
+        logger.warning(
+            "library snapshot: folder %s may be truncated at Drime's paging wall "
+            "(%d unique entries listed); subdivide the folder in Drime to list it fully",
+            folder_id, len(entries),
+        )
+    return entries
 
 
 def _scan_account(

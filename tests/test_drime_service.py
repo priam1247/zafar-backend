@@ -566,3 +566,97 @@ def test_feed_failure_falls_back_to_direct_walk(monkeypatch):
         assert papers == {"troy-hash", "mock-hash"}
     finally:
         drime_service.clear_cache()
+
+
+def _wall_transport(calls: list, total: int = 5000, desc_mode: str = "honored"):
+    """Fake Drime reproducing the paging wall verified against the raw
+    API: perPage clamped to 100, pages 1-25 distinct, page 26+ repeats
+    page 1, last_page fabricates page+1 while the folder exceeds the
+    2,500-entry window. desc_mode "honored" serves the other end for
+    orderDir=desc, "ignored" serves ascending anyway, "error" answers
+    HTTP 422 for descending requests."""
+
+    def entry(i):
+        return {"id": str(i), "name": f"f{i}.pdf", "type": "file",
+                "hash": f"h{i}", "mime": "application/pdf", "file_size": 1}
+
+    def fake_get(url, headers=None, params=None, timeout=None):
+        calls.append(dict(params or {}))
+        page = int(params["page"])
+        per_page = min(int(params.get("perPage", 100)), 100)
+        descending = (params or {}).get("orderDir") == "desc"
+        if descending and desc_mode == "error":
+            return SimpleNamespace(status_code=422, json=lambda: {})
+        window = (
+            list(range(max(total - 2500, 0), total))
+            if descending and desc_mode == "honored"
+            else list(range(min(total, 2500)))
+        )
+        lo = (page - 1) * per_page
+        chunk = window[lo:lo + per_page] or window[:per_page]
+        # Honest meta inside the window; fabricated (page + 1) beyond it,
+        # exactly as the raw API behaves past the wall.
+        last_page = page + 1 if len(window) >= 2500 else -(-len(window) // per_page)
+        return SimpleNamespace(
+            status_code=200,
+            json=lambda: {
+                "data": [entry(i) for i in chunk],
+                "meta": {"current_page": page, "last_page": last_page},
+            },
+        )
+
+    return fake_get
+
+
+def _patch_wall(monkeypatch, calls, total=5000, desc_mode="honored"):
+    import drime_service
+    from config import settings
+
+    monkeypatch.setattr(settings, "drime_api_key", "key-troy")
+    monkeypatch.setattr(drime_service.requests, "get", _wall_transport(calls, total, desc_mode))
+    return drime_service
+
+
+def test_list_children_honest_pagination_small_folder(monkeypatch):
+    """A folder inside the wall pages honestly to its short last page:
+    every entry exactly once, and no descending pass is needed."""
+    calls: list = []
+    svc = _patch_wall(monkeypatch, calls, total=250)
+    entries = svc._list_children("42")
+    assert {e["id"] for e in entries} == {str(i) for i in range(250)}
+    assert len(entries) == 250
+    assert not any(c.get("orderDir") == "desc" for c in calls)
+
+
+def test_list_children_wall_recovers_via_descending_pass(monkeypatch):
+    """A 5,000-entry folder: ascending repeats from page 26 with lying
+    meta, so the pass must stop on the repeat (not loop, not append
+    duplicates) and the descending pass must recover the other end."""
+    calls: list = []
+    svc = _patch_wall(monkeypatch, calls, total=5000, desc_mode="honored")
+    entries = svc._list_children("42")
+    assert {e["id"] for e in entries} == {str(i) for i in range(5000)}
+    assert len(entries) == 5000
+    assert any(c.get("orderDir") == "desc" for c in calls)
+
+
+def test_list_children_wall_descending_ignored_terminates(monkeypatch):
+    """If Drime ignores orderDir (serves ascending anyway), the union
+    is just the ascending window -- truncated, but terminating, with
+    no duplicates from the repeated pages."""
+    calls: list = []
+    svc = _patch_wall(monkeypatch, calls, total=5000, desc_mode="ignored")
+    entries = svc._list_children("42")
+    assert {e["id"] for e in entries} == {str(i) for i in range(2500)}
+    assert len(entries) == 2500
+    assert any(c.get("orderDir") == "desc" for c in calls)
+
+
+def test_list_children_wall_descending_error_keeps_ascending(monkeypatch):
+    """A descending pass that errors (e.g. Drime starts rejecting the
+    undocumented parameters) must not lose the ascending result."""
+    calls: list = []
+    svc = _patch_wall(monkeypatch, calls, total=5000, desc_mode="error")
+    entries = svc._list_children("42")
+    assert {e["id"] for e in entries} == {str(i) for i in range(2500)}
+    assert len(entries) == 2500
