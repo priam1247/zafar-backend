@@ -96,6 +96,11 @@ class GoogleCredential(BaseModel):
 class Token(BaseModel):
     access_token: str
     token_type: str = "bearer"
+    # Server-authoritative session timing (AU09): clients schedule their
+    # refresh from refresh_after_seconds instead of guessing a fraction
+    # of the token lifetime, which diverged from the server threshold.
+    expires_in: int = 0
+    refresh_after_seconds: int = 0
 
 
 class QuotaOut(BaseModel):

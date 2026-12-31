@@ -137,3 +137,44 @@ def test_canonicalisation_never_deletes_without_a_verified_survivor(tmp_path):
         "p.a.i.r@gmail.com": "p2",     # untouched
         "solo@gmail.com": "s2",        # verified alias won the canonical name
     }
+
+
+def test_boot_purge_removes_expired_deletions_and_anonymises_audit(engine):
+    """DELETE /auth/me grace expiry: the boot sweep deletes the account and
+    its download history, anonymises (not deletes) its audit rows, and
+    leaves accounts still inside the grace window untouched."""
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy.orm import Session
+
+    import models
+
+    expired_at = datetime.now(timezone.utc) - timedelta(days=8)
+    fresh_at = datetime.now(timezone.utc) - timedelta(days=1)
+    with Session(engine) as setup:
+        setup.add_all([
+            models.User(email="gone@gmail.com", username="gone", name="Gone",
+                        hashed_password="x", is_verified=True,
+                        deletion_requested_at=expired_at),
+            models.User(email="waiting@gmail.com", username="waiting", name="Waiting",
+                        hashed_password="x", is_verified=True,
+                        deletion_requested_at=fresh_at),
+        ])
+        setup.commit()
+        gone_id = setup.query(models.User).filter_by(email="gone@gmail.com").one().id
+        waiting_id = setup.query(models.User).filter_by(email="waiting@gmail.com").one().id
+        setup.add(models.DownloadLog(user_id=gone_id, file_id="f1", file_name="P.pdf",
+                                     category="paper", confirmed=True))
+        setup.add(models.AdminAuditLog(actor_user_id=gone_id, actor_email="gone@gmail.com",
+                                       action="settings.update", target="site"))
+        setup.commit()
+
+    main._purge_pending_deletions(engine)
+
+    with Session(engine) as check:
+        assert check.query(models.User).filter_by(id=gone_id).first() is None
+        assert check.query(models.User).filter_by(id=waiting_id).first() is not None
+        assert check.query(models.DownloadLog).filter_by(user_id=gone_id).count() == 0
+        audit = check.query(models.AdminAuditLog).filter_by(action="settings.update").one()
+        assert audit.actor_user_id == 0
+        assert audit.actor_email == ""

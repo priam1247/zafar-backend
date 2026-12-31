@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 # Bump this whenever a step is added below. Reusing a version string that an
 # earlier release already wrote makes the marker claim work is done that never
 # ran, and the schema silently ends up a mix of two releases.
-MIGRATION_VERSION = "2026-12-30"
+MIGRATION_VERSION = "2026-12-31"
 
 
 def _run_migrations():
@@ -75,6 +75,7 @@ def _run_migrations():
             "reset_code", "reset_code_expires_at", "reset_attempts", "reset_attempts_at",
             "role", "suspended", "signup_method", "last_active_at",
             "admin_totp_secret", "admin_totp_enabled", "admin_totp_last_step",
+            "deletion_requested_at",
         },
         "download_logs": {"confirmed"},
         "search_log": {"count"},
@@ -90,6 +91,7 @@ def _run_migrations():
         if not missing_required and _schema_is_current(engine):
             logger.info("Schema already at %s; skipping migrations", MIGRATION_VERSION)
             _prune_history(engine)
+            _purge_pending_deletions(engine)
             return
         if missing_required:
             logger.warning(
@@ -141,6 +143,10 @@ def _run_migrations():
             # Timestamp for the rolling lockout window that replaced the old
             # five-guesses-per-code ceiling.
             conn.execute(text("ALTER TABLE users ADD COLUMN reset_attempts_at TIMESTAMP"))
+        if "deletion_requested_at" not in cols:
+            # Self-service deletion (DELETE /auth/me): pending until the
+            # grace window passes, then purged by _purge_pending_deletions.
+            conn.execute(text("ALTER TABLE users ADD COLUMN deletion_requested_at TIMESTAMP"))
 
         if "confirmed" not in dl_cols:
             conn.execute(text(
@@ -206,6 +212,7 @@ def _run_migrations():
         )
         conn.commit()  # one commit for everything
     _prune_history(engine)
+    _purge_pending_deletions(engine)
 
 
 def _prune_history(engine) -> None:
@@ -225,7 +232,58 @@ def _prune_history(engine) -> None:
             text("DELETE FROM search_log WHERE at < :cutoff"),
             {"cutoff": datetime.now(timezone.utc) - timedelta(days=180)},
         )
+        if inspect(engine).has_table("broadcast_idempotency_keys"):
+            conn.execute(
+                text("DELETE FROM broadcast_idempotency_keys WHERE created_at < :cutoff"),
+                {"cutoff": datetime.now(timezone.utc) - timedelta(days=7)},
+            )
         conn.commit()
+
+
+def _purge_pending_deletions(engine) -> None:
+    """Remove accounts whose deletion grace window has expired.
+
+    Runs at boot next to history pruning. Download history goes with the
+    account; admin audit rows are anonymised (actor id zeroed, email
+    blanked) rather than deleted -- the audit trail of *actions* stays,
+    the person behind actor rows does not. Signing in during the grace
+    window cancels the request, so anything still pending here at purge
+    time is genuinely abandoned.
+    """
+    cutoff = datetime.now(timezone.utc) - timedelta(days=settings.deletion_grace_days)
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT id FROM users WHERE deletion_requested_at IS NOT NULL "
+                "AND deletion_requested_at <= :cutoff"
+            ),
+            {"cutoff": cutoff},
+        ).all()
+        for (user_id,) in rows:
+            conn.execute(
+                text("DELETE FROM download_logs WHERE user_id = :uid"), {"uid": user_id}
+            )
+            conn.execute(
+                text(
+                    "UPDATE admin_audit_log SET actor_user_id = 0, actor_email = '' "
+                    "WHERE actor_user_id = :uid"
+                ),
+                {"uid": user_id},
+            )
+            conn.execute(
+                text(
+                    "DELETE FROM users WHERE id = :uid "
+                    "AND deletion_requested_at IS NOT NULL "
+                    "AND deletion_requested_at <= :cutoff"
+                ),
+                {"uid": user_id, "cutoff": cutoff},
+            )
+        conn.commit()
+    if rows:
+        logger.warning(
+            "Purged %d account(s) whose deletion grace window had expired (ids %s)",
+            len(rows), [row[0] for row in rows],
+        )
 
 
 def _schema_is_current(engine) -> bool:

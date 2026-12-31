@@ -226,6 +226,30 @@ def _count_today_by_category(db: Session, user_id: int) -> dict[str, int]:
     }
 
 
+def _token_response(user: User, mfa_verified: bool = False) -> Token:
+    """Access token plus the server's own timing values.
+
+    The client used to guess when to refresh (two-thirds of lifetime),
+    which disagreed with the server's refresh threshold whenever the
+    latter moved. Both numbers now come from config on every issuance.
+    """
+    return Token(
+        access_token=create_access_token(user, mfa_verified=mfa_verified),
+        expires_in=settings.jwt_expire_minutes * 60,
+        refresh_after_seconds=settings.jwt_refresh_after_minutes * 60,
+    )
+
+
+def _cancel_pending_deletion(user: User, db: Session) -> None:
+    """A successful password/Google sign-in reasserts ownership, so it
+    cancels a pending self-service deletion (the grace-window pattern:
+    a stolen token can request deletion, but only the account holder
+    signing in again keeps the account -- and cancels it)."""
+    if user.deletion_requested_at is not None:
+        user.deletion_requested_at = None
+        db.commit()
+
+
 def _quota_out(db: Session, user_id: int) -> QuotaOut:
     used = _count_today_by_category(db, user_id)
     limits = effective_limits(db)
@@ -476,7 +500,8 @@ def login(
             code="email_not_verified",
         )
     mfa_verified = _verify_owner_totp(user, totp_code, db)
-    return Token(access_token=create_access_token(user, mfa_verified=mfa_verified))
+    _cancel_pending_deletion(user, db)
+    return _token_response(user, mfa_verified=mfa_verified)
 
 
 @router.post("/google", response_model=Token)
@@ -613,7 +638,8 @@ def login_with_google(
         db.commit()
 
     mfa_verified = _verify_owner_totp(user, payload.totp_code, db)
-    return Token(access_token=create_access_token(user, mfa_verified=mfa_verified))
+    _cancel_pending_deletion(user, db)
+    return _token_response(user, mfa_verified=mfa_verified)
 
 
 @router.post("/logout")
@@ -663,7 +689,44 @@ def refresh(
             current_user, mfa_verified=bool(claims.get("mfa"))
         ),
         "token_type": "bearer",
+        "expires_in": settings.jwt_expire_minutes * 60,
+        "refresh_after_seconds": settings.jwt_refresh_after_minutes * 60,
     }
+
+
+@router.delete("/me", status_code=status.HTTP_202_ACCEPTED)
+def request_account_deletion(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Begin self-service deletion of the caller's own account.
+
+    Every existing token is refused from now on (401
+    account_pending_deletion) except by this endpoint itself, whose
+    repeat answers 409 deletion_pending. The row is purged by the boot
+    sweep once deletion_grace_days have passed; signing in during the
+    window cancels the request. The last active owner cannot delete
+    the account the site depends on to reopen.
+    """
+    if current_user.deletion_requested_at is not None:
+        raise APIError(409, "Account deletion is already pending", "deletion_pending")
+    if current_user.role == "owner":
+        owners = (
+            db.query(func.count(User.id))
+            .filter(User.role == "owner", User.suspended.is_(False))
+            .scalar()
+        ) or 0
+        if owners <= 1:
+            raise APIError(
+                409,
+                "The last active owner cannot delete this account",
+                "last_owner",
+            )
+    now = datetime.now(timezone.utc)
+    current_user.deletion_requested_at = now
+    db.commit()
+    completes_at = now + timedelta(days=settings.deletion_grace_days)
+    return {"status": "pending_deletion", "completes_at": completes_at.isoformat()}
 
 
 @router.get("/me", response_model=UserOut)

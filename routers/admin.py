@@ -13,9 +13,10 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
-from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, Header, Query, Request, Response, UploadFile, status
 from pydantic import BaseModel, Field, StrictInt, field_validator
 from sqlalchemy import func, or_, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 import database
@@ -25,6 +26,7 @@ from email_utils import deliver_reset_code, send_broadcast
 from errors import APIError
 from models import (
     AdminAuditLog,
+    BroadcastIdempotencyKey,
     AdminReport,
     AdminRequest,
     AdminSiteSettings,
@@ -876,6 +878,7 @@ def get_broadcast_image(
 @router.post("/email-broadcast")
 def broadcast_email(
     payload: BroadcastBody,
+    idempotency_key: str = Header(default="", max_length=128),
     actor: User = Depends(admin_access("owner")),
     db: Session = Depends(database.get_db),
 ):
@@ -885,7 +888,38 @@ def broadcast_email(
     the sender. Sending stops at the shared daily Gmail ceiling; the counts
     in the response (and the audit log) make partial delivery visible
     instead of silent.
+
+    With an Idempotency-Key header, a retry of the same request returns
+    the stored counts (plus "deduplicated": true) instead of emailing
+    everyone twice; the same key with a different payload is a 409.
+    Keys are kept for a week. Sending itself stays synchronous -- the
+    counts in the 200 response are final, there is no job to poll.
     """
+    payload_hash = hashlib.sha256(
+        json.dumps(
+            {
+                "subject": payload.subject,
+                "body": payload.body,
+                "image_id": payload.image_id,
+                "file_id": payload.file_id,
+            },
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()
+    if idempotency_key:
+        seen = (
+            db.query(BroadcastIdempotencyKey)
+            .filter_by(actor_user_id=actor.id, key=idempotency_key)
+            .first()
+        )
+        if seen is not None:
+            if seen.payload_hash != payload_hash:
+                raise APIError(
+                    409,
+                    "This Idempotency-Key was already used for a different broadcast",
+                    "idempotency_conflict",
+                )
+            return {**json.loads(seen.result_json), "deduplicated": True}
     recipients = [
         row[0]
         for row in db.query(User.email)
@@ -938,13 +972,36 @@ def broadcast_email(
             "deferred": deferred,
         },
     )
-    db.commit()
-    return {
+    result = {
         "recipients": len(recipients),
         "sent": sent,
         "failed": failed,
         "deferred": deferred,
     }
+    if idempotency_key:
+        db.add(
+            BroadcastIdempotencyKey(
+                actor_user_id=actor.id,
+                key=idempotency_key,
+                payload_hash=payload_hash,
+                result_json=json.dumps(result),
+            )
+        )
+    try:
+        db.commit()
+    except IntegrityError:
+        # A concurrent retry with the same key won the race; its counts
+        # stand and this double-send's audit rolls back with the insert.
+        db.rollback()
+        seen = (
+            db.query(BroadcastIdempotencyKey)
+            .filter_by(actor_user_id=actor.id, key=idempotency_key)
+            .first()
+        )
+        if seen is not None and seen.payload_hash == payload_hash:
+            return {**json.loads(seen.result_json), "deduplicated": True}
+        raise
+    return result
 
 
 @router.get("/audit")
