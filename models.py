@@ -83,6 +83,11 @@ class DownloadLog(Base):
     # after that it silently stops counting, so a failed/abandoned
     # download doesn't permanently burn the user's daily allowance.
     confirmed = Column(Boolean, default=False, nullable=False)
+    # True when a claim attempt was refused because the daily allowance
+    # was already spent (429 limit_reached). Kept distinct from a merely
+    # unclaimed ticket so the admin overview doesn't report quota
+    # refusals as failed downloads.
+    quota_refused = Column(Boolean, default=False, nullable=False)
 
     user = relationship("User", back_populates="downloads")
 

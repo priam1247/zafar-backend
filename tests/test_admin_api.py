@@ -874,3 +874,37 @@ def test_search_ignores_accents_and_extra_whitespace(client, db_session, fake_dr
         )
         assert response.status_code == 200, (q, response.text)
         assert response.json(), f"expected a match for {q!r}"
+
+
+def test_overview_separates_quota_refused_from_failed(client, db_session):
+    """failed_today counts unclaimed tickets only; quota-refused claims
+    (allowance spent at claim time) report under quota_refused_today."""
+    from datetime import datetime, timezone
+
+    from models import DownloadLog
+
+    owner_id, _ = _make_user(db_session, email="owner-ov@gmail.com", role="owner", totp=True)
+    student_id, _ = _make_user(db_session, email="student-ov@gmail.com")
+    now = datetime.now(timezone.utc)
+    db = db_session()
+    db.add_all([
+        DownloadLog(user_id=student_id, file_id="f1", file_name="A.pdf", category="paper",
+                    confirmed=True, downloaded_at=now),
+        DownloadLog(user_id=student_id, file_id="f2", file_name="B.pdf", category="paper",
+                    confirmed=False, downloaded_at=now),
+        DownloadLog(user_id=student_id, file_id="f3", file_name="C.pdf", category="paper",
+                    confirmed=False, quota_refused=True, downloaded_at=now),
+    ])
+    db.commit()
+    db.close()
+
+    body = client.get(
+        "/admin/overview", headers=auth_headers(_token(owner_id, db_session, mfa=True))
+    ).json()
+    assert body["downloads"]["today"] == 1
+    assert body["downloads"]["failed_today"] == 1
+    assert body["downloads"]["unclaimed_today"] == 1
+    assert body["downloads"]["quota_refused_today"] == 1
+    today_row = body["daily"][-1]
+    assert today_row["quota_refused"] == 1
+    assert today_row["failed"] == 1

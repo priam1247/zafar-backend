@@ -450,3 +450,24 @@ def test_shelves_carry_documents_not_only_pdfs(client, fake_drive_tree, verified
 
     refused = client.post("/drive/download/i1?section=papers", headers=headers)
     assert refused.status_code == 404
+
+
+def test_quota_refused_claim_is_marked_separately_from_failure(client, fake_drive_tree, verified_user_token, db_session):
+    """A claim refused because the allowance is spent marks its row
+    quota_refused, so the admin overview never reports it as a failed
+    download (the frontend's new-tab symptom made flesh)."""
+    from models import DownloadLog
+
+    headers = auth_headers(verified_user_token)
+    tickets = [
+        client.post("/drive/download/file-1?section=papers", headers=headers).json()
+        for _ in range(4)  # DAILY_PAPER_LIMIT=3; unconfirmed mints are free
+    ]
+    statuses = [claim_ticket(client, t, headers).status_code for t in tickets]
+    assert statuses == [200, 200, 200, 429]
+
+    db = db_session()
+    rows = db.query(DownloadLog).order_by(DownloadLog.id).all()
+    assert [r.confirmed for r in rows] == [True, True, True, False]
+    assert [r.quota_refused for r in rows] == [False, False, False, True]
+    db.close()

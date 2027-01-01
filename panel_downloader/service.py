@@ -58,7 +58,7 @@ CHUNK = 64 * 1024
 CLAIM_TIMEOUT = 10.0
 # Bump on every panel code change: /healthz reports it, which is the only way
 # to confirm from a browser that a manual upload actually landed.
-PANEL_CODE_VERSION = 7
+PANEL_CODE_VERSION = 8
 # Pauses before claim retries (total attempts = 1 + len(...)). The backend
 # sleeps on its free tier, so the first claim after a wake-up often fails
 # while it boots; the claim is idempotent, so repeating it is safe.
@@ -1669,6 +1669,11 @@ def _error(status: int, message: str, config: Config, origin: str | None,
 
     headers = base_headers(origin, config)
     headers["Content-Type"] = "application/json"
+    # Non-navigable by construction: a browser landing here via a blind
+    # navigation (window.open / a.click) saves a small error file instead
+    # of rendering JSON in a new tab. Fetch-based clients ignore the
+    # disposition and read the same JSON body.
+    headers["Content-Disposition"] = 'attachment; filename="download-error.json"'
     headers.update(extra or {})
     return Reply(status, headers, json.dumps({"detail": message}).encode())
 

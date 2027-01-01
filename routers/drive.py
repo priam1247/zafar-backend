@@ -832,6 +832,12 @@ def claim_download_ticket(
         fresh = db.query(DownloadLog).filter(DownloadLog.id == download_id).first()
         if fresh is not None and fresh.confirmed:
             return ClaimOut(download_id=download_id, charged=False, quota=None)
+        if fresh is not None:
+            # Classify honestly: this transfer was refused by the quota,
+            # not lost. The overview counts it under quota_refused, never
+            # under failed (see routers/admin.py overview).
+            fresh.quota_refused = True
+            db.commit()
         tomorrow = midnight + timedelta(days=1)
         retry_after = max(1, int((tomorrow - now).total_seconds()))
         raise APIError(

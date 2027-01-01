@@ -1417,6 +1417,8 @@ def test_a_refused_claim_closes_the_upstream_unread(monkeypatch):
     patch_drime(monkeypatch, TrackingResponse(b"secret-bytes", 200))
     reply = handle_download(query_for(), {}, None, "f1", config())
     assert reply.status == 429
+    # Non-navigable: a blind browser navigation must save, not render a tab.
+    assert reply.headers.get("Content-Disposition") == 'attachment; filename="download-error.json"'
     assert closed == [True], "a refused claim must close the upstream, not stream it"
     assert b"secret-bytes" not in reply.body
 
