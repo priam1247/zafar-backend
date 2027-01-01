@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 # Bump this whenever a step is added below. Reusing a version string that an
 # earlier release already wrote makes the marker claim work is done that never
 # ran, and the schema silently ends up a mix of two releases.
-MIGRATION_VERSION = "2026-12-31"
+MIGRATION_VERSION = "2026-12-31.1"
 
 
 def _run_migrations():
@@ -77,7 +77,7 @@ def _run_migrations():
             "admin_totp_secret", "admin_totp_enabled", "admin_totp_last_step",
             "deletion_requested_at",
         },
-        "download_logs": {"confirmed"},
+        "download_logs": {"confirmed", "quota_refused"},
         "search_log": {"count"},
     }
     present_columns = {"users": cols, "download_logs": dl_cols, "search_log": search_cols}
@@ -148,6 +148,10 @@ def _run_migrations():
             # grace window passes, then purged by _purge_pending_deletions.
             conn.execute(text("ALTER TABLE users ADD COLUMN deletion_requested_at TIMESTAMP"))
 
+        if "quota_refused" not in dl_cols:
+            conn.execute(text(
+                "ALTER TABLE download_logs ADD COLUMN quota_refused BOOLEAN DEFAULT false"
+            ))
         if "confirmed" not in dl_cols:
             conn.execute(text(
                 "ALTER TABLE download_logs ADD COLUMN confirmed BOOLEAN DEFAULT false"

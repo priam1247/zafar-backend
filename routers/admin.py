@@ -302,8 +302,16 @@ def overview(
     # A ticket that was never claimed: the student asked for the file but no byte
     # range was ever requested. This is the number to watch for the download
     # funnel -- it is what a 90-second client timeout used to produce in bulk.
+    # Quota refusals (claim attempted, allowance already spent, row marked
+    # at claim time) are NOT failures and are counted separately below.
     failed_by_day = _daily_counts(
         DownloadLog.downloaded_at, DownloadLog.confirmed.is_(False),
+        DownloadLog.quota_refused.is_(False),
+        DownloadLog.downloaded_at >= start, DownloadLog.downloaded_at < end,
+    )
+    quota_refused_by_day = _daily_counts(
+        DownloadLog.downloaded_at, DownloadLog.confirmed.is_(False),
+        DownloadLog.quota_refused.is_(True),
         DownloadLog.downloaded_at >= start, DownloadLog.downloaded_at < end,
     )
     daily = {}
@@ -317,6 +325,7 @@ def overview(
             # Honest name for the same number: unclaimed tickets, not proven
             # failures. "failed" stays for existing consumers.
             "unclaimed": failed_by_day.get(day, 0),
+            "quota_refused": quota_refused_by_day.get(day, 0),
         }
 
     total_users = db.query(func.count(User.id)).scalar() or 0
@@ -326,6 +335,7 @@ def overview(
     today_key = today.date().isoformat()
     today_downloads = daily[today_key]["downloads"]
     today_failed = daily[today_key]["failed"]
+    today_quota_refused = daily[today_key]["quota_refused"]
 
     # Top files: GROUP BY in SQL, LIMIT 10 -- no full-table materialisation.
     file_rows = db.query(
@@ -355,7 +365,8 @@ def overview(
     return {
         "users": {"total": int(total_users), "verified": int(verified_users), "new_today": int(new_today)},
         "downloads": {"today": today_downloads, "total": int(total_downloads),
-                      "failed_today": today_failed, "unclaimed_today": today_failed},
+                      "failed_today": today_failed, "unclaimed_today": today_failed,
+                      "quota_refused_today": today_quota_refused},
         "daily": list(daily.values()),
         "top_files": top_files,
         # No subject is stored in the production schema; omit rather than guess.
